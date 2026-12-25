@@ -86,7 +86,7 @@ const CASES: Case[] = [
   { args: ["stats", "--repo", "/nonexistent-code-graph-repo"], code: 1, shows: "nonexistent" },
   // impact
   { args: ["impact", "tax"], code: 0, shows: "total" },
-  { args: ["impact", "tax", "--may", "--depth", "1", "--limit", "1", "--offset", "0"], code: 0, shows: "total" },
+  { args: ["impact", "tax", "--include-possible", "--depth", "1", "--limit", "1", "--offset", "0"], code: 0, shows: "total" },
   { args: ["impact", "tax", "--json"], code: 0, shows: '"callers"' },
   { args: ["impact", "handle"], code: 0, shows: "src/handlers" },
   { args: ["impact", "handle", "--path", "src/handlers/a.ts"], code: 0, shows: "handle" },

@@ -4,7 +4,7 @@
     "title": "Map the repo",
     "group": "planning",
     "listedWhen": null,
-    "description": "Show the repo's directories and files from the code graph, with summaries and symbol counts. Use it when you start on a repo, to get the lie of it before reading files. Returns JSON: the directories under path to depth, each with its files, and whether the list was cut short. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "Show the repo's directories and files from the code graph, with summaries and symbol counts. Use it when you start on a repo, for an overview before reading files. Returns JSON: the directories under path to depth, each with its files, and whether the list was cut short. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -68,7 +68,7 @@
     "title": "Look up a symbol",
     "group": "coding",
     "listedWhen": null,
-    "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. May edges, possible but unproven calls such as to an override, are listed apart as mayCallers and mayCallees, labelled \"may, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. testsThrough lists the tests that reach it by running a script in its own process, or that read the file as text; with no test, notFollowed names the test files that load a module by a path the graph could not follow. Use it when you are about to change a symbol, to see what may break. Returns JSON: one card per symbol of that name, and how many more share it; leftOut counts the selectors and settings keys of that name left out when code has it, which their file as path reaches.",
+    "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. Possible (unproven) calls, such as to an override, are listed apart as possibleCallers and possibleCallees, labelled \"possible, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. testsThrough lists the tests that reach it by running a script in its own process, or that read the file as text; with no test, notFollowed names the test files that load a module by a path the graph could not follow. Use it when you are about to change a symbol, to see what may break. Returns JSON: one card per symbol of that name, and how many more share it; leftOut counts the selectors and settings keys of that name left out when code has it, which their file as path reaches.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -93,7 +93,7 @@
     "title": "Draft a change's scope",
     "group": "planning",
     "listedWhen": null,
-    "description": "Draft a change's scope from an objective and anchors: files and why, their tests, and concepts anchored there. It widens what it finds by callers, importers and tests, and by the file that defines a table it writes, or reads when the objective names the table, giving defines:<table> as the why. An anchor is a symbol, a file or a folder, which stands for every file under it. Use it when you plan a change, instead of reading files. Returns JSON: files and tests with why each is in scope, anchors not found, how many files of large folders were not widened, and concepts.",
+    "description": "Draft a change's scope from an objective and anchors: files and why, their tests, and the concepts anchored there, each a business rule or workflow. It widens what it finds by callers, importers and tests, and by the file that defines a table it writes, or reads when the objective names the table, giving defines:<table> as the why. An anchor is a symbol, a file or a folder, which stands for every file under it. Use it when you plan a change, instead of reading files. Returns JSON: files and tests with why each is in scope, anchors not found, how many files of large folders were not widened, and concepts.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -353,7 +353,7 @@
     "title": "List a change's impact",
     "group": "planning",
     "listedWhen": null,
-    "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. A caller or a test with through runs a script in its own process, or reads the file as text: no call. With may, callers reached only through may edges, possible but unproven calls, are listed apart as mayCallers, labelled, and never counted in callers. Use it when you size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers and of tests, nearest first, each with its total and how many more follow (more, testMore, mayTestMore); or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. A caller or a test with through runs a script in its own process, or reads the file as text: no call. With include_possible, callers reached only through possible (unproven) calls are listed apart as possibleCallers, labelled, and never counted in callers. Use it when you size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers and of tests, nearest first, each with its total and how many more follow (more, testMore, possibleTestMore); or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -372,9 +372,9 @@
           "minimum": 1,
           "maximum": 1000
         },
-        "may": {
+        "include_possible": {
           "type": "boolean",
-          "description": "Walk may edges too, listing the callers and tests they reach apart; false when left out."
+          "description": "Follow possible (unproven) calls too, listing the callers and tests they reach apart; false when left out."
         },
         "limit": {
           "type": "integer",
@@ -465,7 +465,7 @@
     "title": "List the repo's areas",
     "group": "planning",
     "listedWhen": "areas",
-    "description": "List the repo's areas, the named parts files belong to, with patterns, placements, file counts and whether each still matches, a placement whose symbol is gone marked gone, and the files in no area. Use it when you need the repo's parts, or the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files. code_graph_edges shows the calls and imports between areas. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List the repo's areas, the named parts files belong to, with patterns, the symbols each holds by name, file counts and whether each still matches, a symbol no longer in the code marked gone, and the files in no area. Use it when you need the repo's parts, or the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files. code_graph_edges shows the calls and imports between areas. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -485,7 +485,7 @@
     "title": "List calls and imports between areas",
     "group": "coding",
     "listedWhen": null,
-    "description": "List the calls and imports that cross from one area (a module, package or layer) into another. Use it when you check a module boundary or dependency rule, look for cross-module imports, or need to know which parts depend on which. With from and to: the file pairs, each with its count and sample edges. With one of them: the counts to or from each other area, files in no area as null. With neither: the counts between every pair. imports, from_lane and to_lane narrow each of these, such as to the test files of one area that load code of another; each sample import says in typeOnly whether it is type-only. Only resolved edges count, and those inside one area are left out. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals. It needs areas; with none declared, it says so. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
+    "description": "List the calls and imports that cross from one area (a module, package or layer) into another. Use it when you check a module boundary or dependency rule, look for cross-module imports, or need to know which parts depend on which. With from and to: the file pairs, each with its count and sample edges. With one of them: the counts to or from each other area, files in no area as null. With neither: the counts between every pair. imports, from_code_type and to_code_type narrow each of these, such as to the test files of one area that load code of another; each sample import says in typeOnly whether it is type-only. Only resolved edges count, and those inside one area are left out. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals. It needs areas; with none declared, it says so. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -515,7 +515,7 @@
             "loading"
           ]
         },
-        "from_lane": {
+        "from_code_type": {
           "type": "string",
           "description": "Only edges whose source file is test code, or product code.",
           "enum": [
@@ -523,7 +523,7 @@
             "product"
           ]
         },
-        "to_lane": {
+        "to_code_type": {
           "type": "string",
           "description": "Only edges whose target file is test code, or product code.",
           "enum": [
@@ -553,7 +553,7 @@
     "title": "List the code graph's concepts",
     "group": "planning",
     "listedWhen": "concepts",
-    "description": "List the code graph's concepts, the flows and rules that span files, or read one by name. Use it when you need to learn how something moves through the code, or what must always hold, before changing it. Returns JSON: each concept with its body, anchors, design page and whether they still exist, and total, more and nextOffset to page. Survey them with names_only, or find those anchored in a path or area. With gaps, list the files no concept anchors, or the anchors no product code calls, each a lead to check. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List the code graph's concepts, or read one by name. A concept is a business rule or workflow, with the code that carries it out. Use it when you need to learn how something moves through the code, or what must always hold, before changing it. Returns JSON: each concept with its body, anchors, design page and whether they still exist, and total, more and nextOffset to page. Survey them with names_only, or find those anchored in a path or area. With gaps, list the files no concept anchors, or the anchors no product code calls, each a lead to check. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -615,7 +615,7 @@
       "idempotentHint": true,
       "openWorldHint": false
     },
-    "description": "List the symbols a change added, removed and changed between two versions of the repo, named as git diff names them, with the callers, may callers and tests of each removed or changed symbol, the unresolved references to its name, which may or may not mean it, and the calls a changed one gained or lost. Use it when you review a change, to see at symbol level what git diff shows at file level. Returns JSON: each side's ref, commit and layer, the strategy, and the added, removed and changed lists with their totals. Not read-only: it writes only in the repo's .code-graph/ and git objects no ref names, never the index, branches or working files (docs/CODE_GRAPH.md, Consumers). Its first call on a commit can take minutes on a big repo. To debug or review, code_graph_path shows how one symbol reaches another.",
+    "description": "List the symbols a change added, removed and changed between two versions of the repo, named as git diff names them, with the callers, possible callers and tests of each removed or changed symbol, the unresolved references to its name, which may or may not mean it, and the calls a changed one gained or lost. Use it when you review a change, to see at symbol level what git diff shows at file level. Returns JSON: each side's ref, commit and layer, the strategy, and the added, removed and changed lists with their totals. Not read-only: it writes only in the repo's .code-graph/ and git objects no ref names, never the index, branches or working files (docs/CODE_GRAPH.md, Consumers). Its first call on a commit can take minutes on a big repo. To debug or review, code_graph_path shows how one symbol reaches another.",
     "inputSchema": {
       "type": "object",
       "properties": {

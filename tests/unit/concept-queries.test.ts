@@ -98,7 +98,7 @@ beforeAll(async () => {
     try {
       expect("area" in upsertArea(db, ACTOR, { name: "shop", purpose: "The shop.", include: ["src/shop/*.ts", "src/old.ts"], exclude: [] }, commit)).toBe(true);
       expect("area" in upsertArea(db, ACTOR, { name: "refunds", purpose: "Refunds.", include: ["src/shop/deep/**"], exclude: [], parent: "shop" }, commit)).toBe(true);
-      expect("area" in upsertArea(db, ACTOR, { name: "billing", purpose: "Charges.", include: [], exclude: [], placements: [{ path: "src/util.ts", qualifiedName: "chargeCard" }] }, commit)).toBe(true);
+      expect("area" in upsertArea(db, ACTOR, { name: "billing", purpose: "Charges.", include: [], exclude: [], symbols: [{ path: "src/util.ts", qualifiedName: "chargeCard" }] }, commit)).toBe(true);
       for (const [name, anchors] of Object.entries(CONCEPTS)) {
         const written = upsertConcept(db, ACTOR, { name, kind: "flow", body: `How ${name} goes.`, anchors: anchors.map(parseAnchor) }, { repoDir: repo, commit });
         expect(written.missing).toEqual([]);

@@ -382,7 +382,7 @@ const DESIGN_PAGE = "docs/pricing.md";
 
 /** Declares an area, a concept, with the design page `designPage` when given, and a database, each true of the shop at `commit`. */
 function declare(db: Database, commit: string, designPage?: string): void {
-  expect(upsertArea(db, HUMAN, { name: "shop", purpose: "The shop.", include: ["src/shop.ts"], exclude: [], placements: [{ path: "tests/shop.test.ts", qualifiedName: "totalTest" }] }, commit)).toHaveProperty("area");
+  expect(upsertArea(db, HUMAN, { name: "shop", purpose: "The shop.", include: ["src/shop.ts"], exclude: [], symbols: [{ path: "tests/shop.test.ts", qualifiedName: "totalTest" }] }, commit)).toHaveProperty("area");
   const concept = { name: "pricing", kind: "rule" as const, body: "How a total is made.", anchors: [{ path: "src/shop.ts", qualifiedName: "total" }], ...(designPage === undefined ? {} : { designPage }) };
   expect(upsertConcept(db, HUMAN, concept, { repoDir: repo, commit }).concept).not.toBeNull();
   expect(upsertDatabase(db, HUMAN, { name: "orders", purpose: "The orders.", include: ["db/**"] })).toHaveProperty("database");

@@ -3,6 +3,7 @@
 //! its target and each call its state, and resolves only on proof.
 pub mod builtins;
 mod follow;
+pub mod go_packages;
 pub mod import_config;
 pub mod json;
 pub mod paths;
@@ -19,6 +20,6 @@ pub use paths::{Paths, has_paths_to_settle};
 pub use resolver::{
     CallState, Candidate, FIELD_EDGES, How, NAME_ONLY_EDGES, PROOF_ONLY_EDGES, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, proof_only,
-    reads_member, resolve_import, resolve_python_import, short_name, unresolved_reason,
-    without_load,
+    reads_field_once, reads_member, resolve_import, resolve_python_import, short_name,
+    unresolved_reason, without_load,
 };

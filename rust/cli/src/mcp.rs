@@ -17,6 +17,7 @@ use crate::build_setup::strategy_of;
 use crate::commands::{self, Fail};
 use crate::concept_list;
 use crate::diff::{DIFF_FORMS, DiffForm, Revision, diff_form, diff_json};
+use crate::old_names::with_new_names;
 use crate::repo::{self, GraphRead, Source};
 use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
@@ -177,7 +178,8 @@ fn field_ok(field: &Value, value: &Value) -> bool {
     }
 }
 
-/// `validateInput(tool, schema, input)`: the input when it fits the schema, else what was wrong.
+/// `validateInput(tool, schema, input)`: the input when it fits the schema, its old names replaced by the new
+/// ones, else what was wrong.
 fn validate(tool: &Tool, input: &Value) -> Result<Map<String, Value>, String> {
     let fields = tool.fields();
     let Value::Object(given) = input else {
@@ -189,6 +191,7 @@ fn validate(tool: &Tool, input: &Value) -> Result<Map<String, Value>, String> {
         ));
     };
     let properties = tool.properties();
+    let given = with_new_names(given, &properties)?;
     let unknown: Vec<&str> = given
         .keys()
         .filter(|key| !properties.contains_key(*key))
@@ -219,7 +222,7 @@ fn validate(tool: &Tool, input: &Value) -> Result<Map<String, Value>, String> {
     if !missing.is_empty() {
         return Err(format!("{} needs {}", tool.name, missing.join(", ")));
     }
-    for (name, value) in given {
+    for (name, value) in &given {
         let field = &properties[name];
         if !field_ok(field, value) {
             return Err(format!(
@@ -229,7 +232,7 @@ fn validate(tool: &Tool, input: &Value) -> Result<Map<String, Value>, String> {
             ));
         }
     }
-    Ok(given.clone())
+    Ok(given)
 }
 
 /// How a tool answers: JSON, or text as the command line prints it.
@@ -269,32 +272,32 @@ fn fail_text(fail: Fail) -> String {
     }
 }
 
-/// An area's answer: each placement by path and name, marked gone when its
+/// An area's answer: each symbol it holds by name, with its path, marked gone when its
 /// symbol was not found, and how many it places.
 pub fn area_answer(area: Value) -> Value {
     let Value::Object(mut area) = area else {
         return area;
     };
-    let placements: Vec<Value> = area
-        .get("placements")
+    let symbols: Vec<Value> = area
+        .get("symbols")
         .and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()
                 .map(|p| {
-                    let mut placement = Map::new();
-                    placement.insert("path".into(), p["path"].clone());
-                    placement.insert("name".into(), p["qualifiedName"].clone());
+                    let mut symbol = Map::new();
+                    symbol.insert("path".into(), p["path"].clone());
+                    symbol.insert("name".into(), p["qualifiedName"].clone());
                     if p["present"] != Value::Bool(true) {
-                        placement.insert("gone".into(), Value::Bool(true));
+                        symbol.insert("gone".into(), Value::Bool(true));
                     }
-                    Value::Object(placement)
+                    Value::Object(symbol)
                 })
                 .collect()
         })
         .unwrap_or_default();
-    let placed = placements.len();
-    area.insert("placements".into(), Value::Array(placements));
+    let placed = symbols.len();
+    area.insert("symbols".into(), Value::Array(symbols));
     area.insert("placed".into(), json!(placed));
     Value::Object(area)
 }
@@ -428,7 +431,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
             let options = ImpactOptions {
                 path: text_of(input, "path"),
                 max_depth: number_of(input, "depth"),
-                may: input.get("may").and_then(Value::as_bool),
+                include_possible: input.get("include_possible").and_then(Value::as_bool),
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
@@ -468,8 +471,8 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 to: text_of(input, "to"),
                 kind: text_of(input, "kind"),
                 imports: text_of(input, "imports"),
-                from_lane: text_of(input, "from_lane"),
-                to_lane: text_of(input, "to_lane"),
+                from_code_type: text_of(input, "from_code_type"),
+                to_code_type: text_of(input, "to_code_type"),
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };

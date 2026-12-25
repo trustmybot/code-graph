@@ -194,11 +194,11 @@ beforeAll(async () => {
   const db = openGraphDb(dir);
   try {
     await buildLayer(db, dir, first, BASE_LAYER, { force: true });
-    written(upsertArea(db, PLANNER, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "Placed" }] }, first));
-    written(upsertArea(db, PLANNER, { name: "core-tax", purpose: "Tax.", include: ["src/core/tax.ts"], exclude: [], parent: "core", placements: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, first));
+    written(upsertArea(db, PLANNER, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [], symbols: [{ path: "src/misc/placed.ts", qualifiedName: "Placed" }] }, first));
+    written(upsertArea(db, PLANNER, { name: "core-tax", purpose: "Tax.", include: ["src/core/tax.ts"], exclude: [], parent: "core", symbols: [{ path: "src/core/tax.ts", qualifiedName: "tax" }] }, first));
     written(upsertArea(db, PLANNER, { name: "billing", purpose: "Invoices.", include: ["src/billing/**"], exclude: [] }, first));
     written(upsertArea(db, PLANNER, { name: "login", purpose: "Sign-in.", include: ["src/login"], exclude: ["src/login/old/**"] }, first));
-    written(upsertArea(db, PLANNER, { name: "placed-only", purpose: "One function.", include: [], exclude: [], placements: [{ path: "src/misc/placed.ts", qualifiedName: "other" }] }, first));
+    written(upsertArea(db, PLANNER, { name: "placed-only", purpose: "One function.", include: [], exclude: [], symbols: [{ path: "src/misc/placed.ts", qualifiedName: "other" }] }, first));
     written(upsertArea(db, PLANNER, { name: TESTS_AREA, purpose: "Test code.", include: ["qa/**"], exclude: [] }, first));
     const at = { repoDir: dir, commit: first };
     wroteConcept(upsertConcept(db, PLANNER, { name: "pricing", kind: "rule", body: "Prices are rounded.", anchors: [{ path: "src/core/price.ts", qualifiedName: "price" }], designPage: "README.md#prices" }, at));
@@ -240,7 +240,7 @@ beforeAll(async () => {
   const ownDb = openGraphDb(clone);
   try {
     await buildLayer(ownDb, clone, commit, BASE_LAYER, { force: true });
-    written(upsertArea(ownDb, PLANNER, { name: "knowledge", purpose: "Areas and concepts.", include: ["src/knowledge/**"], exclude: ["src/knowledge/index.ts"], placements: [{ path: "src/build.ts", qualifiedName: "callsOf" }] }, commit));
+    written(upsertArea(ownDb, PLANNER, { name: "knowledge", purpose: "Areas and concepts.", include: ["src/knowledge/**"], exclude: ["src/knowledge/index.ts"], symbols: [{ path: "src/build.ts", qualifiedName: "callsOf" }] }, commit));
     written(upsertArea(ownDb, PLANNER, { name: "rust", purpose: "The Rust core.", include: ["rust/**"], exclude: [] }, commit));
     written(upsertArea(ownDb, PLANNER, { name: "rust-knowledge", purpose: "The re-check in Rust.", include: ["rust/knowledge"], exclude: [], parent: "rust" }, commit));
     written(upsertArea(ownDb, PLANNER, { name: TESTS_AREA, purpose: "Test code.", include: ["scripts/test-*.ts"], exclude: ["tests/fixtures/**"] }, commit));

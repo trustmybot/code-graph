@@ -84,7 +84,7 @@ describe("impact", () => {
     expect(answer.callers.map((c) => c.qualifiedName)).toEqual(["mid", "ping", "pong", "top"]);
     expect(answer.callers.find((c) => c.qualifiedName === "top")).toMatchObject({ calls: "mid", callLine: 3, path: "src/core.ts" });
     // The may edge from viaMay is neither listed nor counted without may.
-    expect(answer.mayCallers).toBeUndefined();
+    expect(answer.possibleCallers).toBeUndefined();
     expect(answer.callers.some((c) => c.qualifiedName === "viaMay" || c.qualifiedName === "callsViaMay")).toBe(false);
   });
 
@@ -109,26 +109,26 @@ describe("impact", () => {
     const first = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 1 })));
     expect(first.tests.map((t) => t.test)).toEqual(["tests/core.test.ts"]);
     expect(first).toMatchObject({ testTotal: 2, testMore: 1 });
-    expect(first.mayTestTotal).toBeUndefined();
+    expect(first.possibleTestTotal).toBeUndefined();
     const second = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 1, offset: 1 })));
     expect(second.tests.map((t) => t.test)).toEqual(["tests/mid.test.ts"]);
     expect(second).toMatchObject({ testTotal: 2, testMore: 0 });
-    const may = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 1, may: true })));
-    expect(may).toMatchObject({ mayTests: [], mayTestTotal: 0, mayTestMore: 0 });
+    const may = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { limit: 1, includePossible: true })));
+    expect(may).toMatchObject({ possibleTests: [], possibleTestTotal: 0, possibleTestMore: 0 });
   });
 
-  test("with may, lists the callers reached only through may edges apart, labelled, and leaves the must list and counts as they are", () => {
+  test("with includePossible, lists the callers reached only through possible calls apart, labelled, and leaves the must list and counts as they are", () => {
     const plain = found(withDb((db) => impact(db, MAIN_LAYER, "leaf")));
-    const answer = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { may: true })));
+    const answer = found(withDb((db) => impact(db, MAIN_LAYER, "leaf", { includePossible: true })));
     expect(answer.callers).toEqual(plain.callers);
     expect(answer.total).toBe(plain.total);
     expect(answer.tests).toEqual(plain.tests);
-    expect(answer.mayCallers?.map((c) => [c.qualifiedName, c.depth, c.label])).toEqual([
-      ["viaMay", 1, "may, 1 of 2"],
-      ["callsViaMay", 2, "may"],
+    expect(answer.possibleCallers?.map((c) => [c.qualifiedName, c.depth, c.label])).toEqual([
+      ["viaMay", 1, "possible, 1 of 2"],
+      ["callsViaMay", 2, "possible"],
     ]);
-    expect(answer.mayTotal).toBe(2);
-    expect(answer.mayTests).toEqual([]);
+    expect(answer.possibleTotal).toBe(2);
+    expect(answer.possibleTests).toEqual([]);
   });
 
   test("a file's impact is the callers of each of its symbols, from outside it", () => {
@@ -433,16 +433,16 @@ describe("the command line and the MCP tools", () => {
 
   const text = (result: CallToolResult): string => (result.content[0]?.type === "text" ? result.content[0].text : "");
 
-  test("`code-graph impact` prints the callers by depth and the tests, may callers only with --may", async () => {
+  test("`code-graph impact` prints the callers by depth and the tests, possible callers only with --include-possible", async () => {
     const run = await cg(["impact", "leaf"]);
     expect(run.code).toBe(0);
     expect(run.out).toContain("Callers (4):");
     expect(run.out).toContain("   2  top  src/core.ts:3  calls mid");
     expect(run.out).toContain("Tests (2):");
     expect(run.out).not.toContain("viaMay");
-    const may = await cg(["impact", "leaf", "--may"]);
-    expect(may.out).toContain("May callers, reached only through a may edge (2):");
-    expect(may.out).toContain("viaMay  src/core.ts:7  calls leaf  [may, 1 of 2]");
+    const may = await cg(["impact", "leaf", "--include-possible"]);
+    expect(may.out).toContain("Possible callers, reached only through a possible, unproven call (2):");
+    expect(may.out).toContain("viaMay  src/core.ts:7  calls leaf  [possible, 1 of 2]");
     const json = JSON.parse((await cg(["impact", "leaf", "--depth", "1", "--json"])).out) as Found;
     expect(json.callers.map((c) => c.qualifiedName)).toEqual(["mid", "ping"]);
     const ambiguous = await cg(["impact", "twin"]);
@@ -533,17 +533,17 @@ describe("the command line and the MCP tools", () => {
         expect(tool?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
         expect(tool?.inputSchema.additionalProperties).toBe(false);
       }
-      expect(Object.keys(tools.find((t) => t.name === "code_graph_impact")?.inputSchema.properties ?? {})).toEqual(["name", "path", "depth", "may", "limit", "offset"]);
-      const impactAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_impact", arguments: { name: "leaf", may: true } })) as CallToolResult)) as Found;
+      expect(Object.keys(tools.find((t) => t.name === "code_graph_impact")?.inputSchema.properties ?? {})).toEqual(["name", "path", "depth", "include_possible", "limit", "offset"]);
+      const impactAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_impact", arguments: { name: "leaf", include_possible: true } })) as CallToolResult)) as Found;
       expect(impactAnswer.callers).toEqual(withDb((db) => found(impact(db, MAIN_LAYER, "leaf"))).callers);
-      expect(impactAnswer.mayCallers?.map((c) => c.label)).toEqual(["may, 1 of 2", "may"]);
+      expect(impactAnswer.possibleCallers?.map((c) => c.label)).toEqual(["possible, 1 of 2", "possible"]);
       const testsAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_tests_for", arguments: { names: ["mid", "leaf"] } })) as CallToolResult)) as TestsForAnswer;
       expect(testsAnswer.tests).toEqual(withDb((db) => testsFor(db, MAIN_LAYER, ["mid", "leaf"])).tests);
       const pathAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_path", arguments: { from: "top", to: "leaf", max_depth: 2 } })) as CallToolResult)) as PathAnswer;
       expect("paths" in pathAnswer && pathAnswer.paths.length).toBe(1);
-      const badMay = (await client.callTool({ name: "code_graph_impact", arguments: { name: "leaf", may: "yes" } })) as CallToolResult;
+      const badMay = (await client.callTool({ name: "code_graph_impact", arguments: { name: "leaf", include_possible: "yes" } })) as CallToolResult;
       expect(badMay.isError).toBe(true);
-      expect(text(badMay)).toBe('may must be true or false, got "yes"');
+      expect(text(badMay)).toBe('include_possible must be true or false, got "yes"');
       const noNames = (await client.callTool({ name: "code_graph_tests_for", arguments: { names: [] } })) as CallToolResult;
       expect(noNames.isError).toBe(true);
     } finally {

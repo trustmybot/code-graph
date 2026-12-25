@@ -144,7 +144,7 @@ fn input_of<T: serde::de::DeserializeOwned>(input: &str, shape: &str) -> Result<
 pub fn upsert_area(db: GraphRef, actor: String, input: String, commit: String) -> Result<String> {
     let input: knowledge::writes::AreaInput = input_of(
         &input,
-        "{ name, purpose, include, exclude, parent?, placements? }",
+        "{ name, purpose, include, exclude, parent?, symbols? }",
     )?;
     json_in_transaction(&db, |db| {
         knowledge::writes::upsert_area(db, &actor, &input, &commit)

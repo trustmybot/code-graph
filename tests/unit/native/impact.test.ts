@@ -130,7 +130,7 @@ beforeAll(async () => {
   const commit = git(project, "rev-parse", "HEAD");
   const db = openGraphDb(project);
   try {
-    const placed = upsertArea(db, HUMAN, { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], placements: [{ path: "src/selftest.ts", qualifiedName: "testLeaf" }] }, commit);
+    const placed = upsertArea(db, HUMAN, { name: TESTS_AREA, purpose: "The tests.", include: [], exclude: [], symbols: [{ path: "src/selftest.ts", qualifiedName: "testLeaf" }] }, commit);
     if ("reason" in placed) throw new Error(placed.reason);
   } finally {
     db.close();
@@ -232,27 +232,27 @@ describe("impact from the Rust addon: paging", () => {
 });
 
 describe("impact from the Rust addon: may edges", () => {
-  test("may: true lists the callers through dispatch may edges apart, labelled, with their tests", () => {
-    const answer = foundParity("FastRunner.run", { may: true });
+  test("includePossible lists the callers through possible dispatch calls apart, labelled, with their tests", () => {
+    const answer = foundParity("FastRunner.run", { includePossible: true });
     expect(answer.callers).toEqual([]);
-    expect(answer.mayCallers?.find((c) => c.qualifiedName === "go")?.label).toMatch(/^may, 1 of \d+$/);
-    expect(answer.mayCallers?.find((c) => c.qualifiedName === "start")).toMatchObject({ depth: 2, label: "may" });
-    expect(answer.mayTests?.map((t) => t.test)).toContain("tests/runners.test.ts");
-    expect(answer.mayTotal).toBe(answer.mayCallers?.length);
+    expect(answer.possibleCallers?.find((c) => c.qualifiedName === "go")?.label).toMatch(/^possible, 1 of \d+$/);
+    expect(answer.possibleCallers?.find((c) => c.qualifiedName === "start")).toMatchObject({ depth: 2, label: "possible" });
+    expect(answer.possibleTests?.map((t) => t.test)).toContain("tests/runners.test.ts");
+    expect(answer.possibleTotal).toBe(answer.possibleCallers?.length);
   });
 
-  test("without may, no may key is set", () => {
+  test("without includePossible, no possible key is set", () => {
     const answer = foundParity("FastRunner.run");
-    expect("mayCallers" in answer).toBe(false);
+    expect("possibleCallers" in answer).toBe(false);
   });
 
-  test("may callers page with the same limit and offset", () => {
-    const answer = foundParity("FastRunner.run", { may: true, limit: 1, offset: 1 });
-    expect(answer.mayCallers).toHaveLength(1);
-    expect(answer.mayMore).toBe(answer.mayTotal! - 2);
-    const tests = foundParity("FastRunner.run", { may: true, limit: 1 });
-    expect(tests.mayTests).toHaveLength(1);
-    expect(tests.mayTestMore).toBe(tests.mayTestTotal! - 1);
+  test("possible callers page with the same limit and offset", () => {
+    const answer = foundParity("FastRunner.run", { includePossible: true, limit: 1, offset: 1 });
+    expect(answer.possibleCallers).toHaveLength(1);
+    expect(answer.possibleMore).toBe(answer.possibleTotal! - 2);
+    const tests = foundParity("FastRunner.run", { includePossible: true, limit: 1 });
+    expect(tests.possibleTests).toHaveLength(1);
+    expect(tests.possibleTestMore).toBe(tests.possibleTestTotal! - 1);
   });
 });
 

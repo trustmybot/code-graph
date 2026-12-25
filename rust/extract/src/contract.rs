@@ -67,6 +67,21 @@ pub const WHOLE_READ: &str = "reads_module";
 /// module gives it under, or `WHOLE_MODULE`, and `hint` the module as written. It uses nothing.
 pub const RE_EXPORT: &str = "re_exports";
 
+/// The kind of an edge from a Go file to the package it is in: `dst_name` is its package clause's
+/// name, and `hint` its build constraint as written, when it has one. It makes no edge of its own.
+pub const GO_PACKAGE: &str = "in_package";
+/// The kind of an edge from a Go file to a package it imports: `dst_name` is the import path and
+/// `local` the name the import gives it. It makes no edge of its own.
+pub const GO_IMPORT: &str = "imports_package";
+/// The `bound` of a Go name read as a value that the file does not declare, which the package may:
+/// the file's own, or with a `hint` the one the file imports by that name.
+pub const PACKAGE_NAME: &str = "package";
+/// The same, of a selector's operand, which may be the name of an import instead.
+pub const PACKAGE_OPERAND: &str = "package-operand";
+/// The same, of `f` in `f[x]()`: a variable an element of which is called, and so read, or a generic
+/// function, which is called and not read.
+pub const PACKAGE_ELEMENT: &str = "package-element";
+
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ExtractedSymbol {
@@ -127,6 +142,28 @@ pub struct ExtractedSymbol {
     /// 1 on the getter of an accessor that has a setter too (`getter`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// What a lookup from another Java file asks of the symbol (`java`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub java: Option<Box<JavaFacts>>,
+}
+
+/// What a Java file says of one of its symbols to a name written in another file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaFacts {
+    /// On the file's own row: its package, '' for the unnamed one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<String>,
+    /// 1 on a type that is public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public: Option<u32>,
+    /// On a type, for each supertype it names, the canonical names that one may have, in the order
+    /// the language looks them up; none for one no lookup follows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supertypes: Vec<Vec<String>>,
+    /// 1 on a member that its name proves together with its type's: a constant, and a method that is
+    /// the one of its name its type has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub through_type: Option<u32>,
 }
 
 /// One reference of a file (`ExtractedEdge`), with the fields the languages ported so far write.
@@ -185,11 +222,32 @@ pub struct ExtractedEdge {
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,
+    /// On a constant or a method reference that a type of another Java file may declare: how the
+    /// file names that type (`java`). `key` holds the canonical names its first name may have.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub java: Option<Box<JavaUse>>,
     /// 1 on an `imports` or a `re_exports` edge whose statement says it takes a type alone and loads
     /// no code (`typeOnly`): `import type` in TypeScript, an import under `if TYPE_CHECKING:` in
     /// Python. It is read from the syntax, never from how the name is used.
     #[serde(rename = "typeOnly", skip_serializing_if = "Option::is_none")]
     pub type_only: Option<u32>,
+}
+
+/// How a Java file names a member of a type of another file, `Outer.Inner.NAME`, or `NAME` alone
+/// when a static import gives it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JavaUse {
+    /// The first name written, `Outer`, or `NAME`, which a type around it may inherit a member by.
+    pub name: String,
+    /// The names between it and the member, `Inner`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    /// 1 when the first name may be a package's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<u32>,
+    /// The rows of the types around it that name a supertype.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub within: Vec<usize>,
 }
 
 /// The default value of what a call calls (`HeldDefault`): a call that nothing resolves may run it,
@@ -260,6 +318,49 @@ pub enum ExtractedExport {
     Namespace { name: String, source: String },
     /// A Python module's `__all__`: its names, `None` when code builds it.
     All { names: Option<Vec<String>> },
+    /// What a module of a Rust file has under `name`: one entry for its values, when one item is
+    /// proven to give them, and one for each of its modules. `module` is the path of an inline
+    /// module from the file's own, '' for that one. The name `self` is the file's own module, which each file
+    /// that was read has.
+    Item {
+        module: String,
+        name: String,
+        is: ModuleItem,
+    },
+    /// A file a Rust `mod` line may make a module of at a place the lookup does not follow: `path`
+    /// as a `#[path]` attribute writes it, or as the line of a macro's input implies it. `module`
+    /// as in `Item`, an inline module that a `#[path]` moves by that path.
+    Placed { module: String, path: String },
+    /// A module of a Rust file calls a macro in an item's place, which may write a `mod` line of any
+    /// name: `module` as in `Placed`, for the folder that line looks for its file in, and `by_path`
+    /// when a `#[path]` moves it.
+    Macro { module: String, by_path: bool },
+}
+
+/// What a name of a Rust module is (`ExtractedExport::Item`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModuleItem {
+    /// A function, a tuple struct, a `const` or a `static`: its row in the file, and its candidate's
+    /// id once handed to the resolver.
+    Value(usize),
+    /// A module written in a file of its own, `mod m;`.
+    File,
+    /// A module written with a body, `mod m { … }`.
+    Inline,
+    /// What a `use` brings in: `original` of the module `source`, whose path starts at the file's
+    /// own module, `self`, or the crate's root, `crate`. `original` is `self` for that module itself.
+    Used { source: String, original: String },
+    /// The module of the name may be another one or none, in some build: two items declare it, as
+    /// `cfg` writes them, or one under `cfg` beside a glob or a macro. Alone, it is in the file a
+    /// `#[path]` attribute names. For a file's own module, the
+    /// file is under `cfg` as a whole.
+    Unproven,
+    /// The file may hold the `main` a binary starts at: an item, a glob or a macro gives it.
+    Entry,
+    /// Under the name `self`: the module has a `mod` line, and a glob import or a macro in an item's
+    /// place, which may give a name where the file of that line is left out.
+    Open,
 }
 
 /// One column of a table's shape (`ShapeColumn`).

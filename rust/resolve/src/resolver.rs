@@ -6,18 +6,21 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, IMPLEMENTS, LOADED, LOADED_VARIABLE, RE_EXPORT,
-    READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE,
-    WHOLE_READ, labels,
+    ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS, JavaFacts,
+    JavaUse, LOADED, LOADED_VARIABLE, RE_EXPORT, READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE,
+    UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
 use crate::builtins;
 use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
+use crate::go_packages::{GoPackages, is_go_package_edge};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
-use crate::rust_modules::{RUST_FILE, module_at};
+use crate::rust_modules::{ModuleTree, RUST_FILE};
+
+mod java;
 
 /// The edges that read or write a field of a class (`FIELD_EDGES`).
 pub const FIELD_EDGES: [&str; 2] = ["reads_field", "writes_field"];
@@ -28,7 +31,7 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
 /// stored nor counted as unresolved, but for an `IMPLEMENTS` edge, which is stored with no end.
-pub const PROOF_ONLY_EDGES: [&str; 8] = [
+pub const PROOF_ONLY_EDGES: [&str; 10] = [
     "reads_config",
     FIELD_EDGES[0],
     FIELD_EDGES[1],
@@ -37,6 +40,8 @@ pub const PROOF_ONLY_EDGES: [&str; 8] = [
     TYPE_USE,
     RE_EXPORT,
     IMPLEMENTS,
+    GO_PACKAGE,
+    GO_IMPORT,
 ];
 
 /// Whether an edge is kept only on proof: one of `PROOF_ONLY_EDGES`, a run of a script by its path,
@@ -69,6 +74,12 @@ fn is_module_base(edge: &ExtractedEdge) -> bool {
 
 /// How the name of a Java file ends.
 const JAVA_FILE: &str = ".java";
+
+/// Whether a symbol of `file` has one edge to a field it reads, at its first read, and not one for
+/// each line that reads it.
+pub fn reads_field_once(file: &str) -> bool {
+    file.ends_with(JAVA_FILE)
+}
 
 /// The hint of the edge an import has to the definition a re-exporting file leads it to, beside its
 /// edge to the file its statement names, whose hint is the specifier as written. No package name or
@@ -114,6 +125,9 @@ pub struct Candidate {
     /// 1 on the getter of an accessor that has a setter too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// What a name written in another Java file asks of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java: Option<Box<JavaFacts>>,
 }
 
 impl Candidate {
@@ -398,14 +412,17 @@ pub struct Resolver {
     settings: HashMap<String, HashMap<String, u64>>,
     packages: RefCell<HashMap<String, bool>>,
     config: ImportConfig,
+    go: GoPackages,
     exports: HashMap<String, Vec<ExtractedExport>>,
+    java_packages: java::JavaPackages,
+    rust_modules: ModuleTree,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
     pub unresolved_imports: usize,
 }
 
 impl Resolver {
     /// `tree_files` is every file path of the commit, those left out by rule included; it moves only
-    /// `unresolved_imports`.
+    /// `unresolved_imports` and what a Go, a Java or a Rust name of another file is.
     pub fn new(
         candidates: Vec<Candidate>,
         pending: &[Pending],
@@ -413,7 +430,9 @@ impl Resolver {
         exports: HashMap<String, Vec<ExtractedExport>>,
         tree_files: &HashSet<String>,
     ) -> Self {
+        let go = GoPackages::new(&candidates, pending, config.go_modules(), tree_files);
         let mut resolver = Self {
+            java_packages: java::JavaPackages::new(&candidates, tree_files),
             candidates,
             by_name: HashMap::new(),
             by_id: HashMap::new(),
@@ -432,6 +451,8 @@ impl Resolver {
             settings: HashMap::new(),
             packages: RefCell::new(HashMap::new()),
             config,
+            rust_modules: ModuleTree::default(),
+            go,
             exports,
             unresolved_imports: 0,
         };
@@ -470,6 +491,8 @@ impl Resolver {
                 }
             }
         }
+        let files = resolver.file_set.union(tree_files).cloned();
+        resolver.rust_modules = ModuleTree::new(&resolver.exports, files);
         for Pending { from, edge } in pending {
             if edge.kind == "imports" {
                 let ImportTarget {
@@ -639,7 +662,7 @@ impl Resolver {
             return resolve_python_import(from, Some(spec), &self.file_set);
         }
         if from.ends_with(RUST_FILE) {
-            return module_at(from, spec, &self.file_set);
+            return self.rust_modules.module_at(from, spec);
         }
         if spec.starts_with('.') {
             return resolve_import(from, Some(spec), &self.file_set);
@@ -721,8 +744,12 @@ impl Resolver {
                     None => Step::end(None),
                 },
                 ExtractedExport::Name { original, .. } => Step::end(declared(original)),
-                ExtractedExport::Star { .. } | ExtractedExport::All { .. } => {
-                    unreachable!("neither exports a name by name")
+                ExtractedExport::Star { .. }
+                | ExtractedExport::All { .. }
+                | ExtractedExport::Item { .. }
+                | ExtractedExport::Placed { .. }
+                | ExtractedExport::Macro { .. } => {
+                    unreachable!("none exports a name by name")
                 }
             };
         }
@@ -872,7 +899,10 @@ impl Resolver {
                             ahead.push(given);
                         }
                     }
-                    ExtractedExport::All { .. } => {}
+                    ExtractedExport::All { .. }
+                    | ExtractedExport::Item { .. }
+                    | ExtractedExport::Placed { .. }
+                    | ExtractedExport::Macro { .. } => {}
                 }
             }
         }
@@ -1658,6 +1688,16 @@ impl Resolver {
         Ok(held.and_then(|held| self.declared_symbol(held, true)))
     }
 
+    /// The symbol a Rust value read of the module at the path `module` names. In a macro's input it is no tuple
+    /// struct, whose name is as often written there as a type.
+    fn rust_value(&self, from: &str, module: &str, edge: &ExtractedEdge) -> Option<u64> {
+        self.rust_modules
+            .value_of(from, module, &edge.dst_name)
+            .and_then(|id| self.candidate(id))
+            .filter(|c| edge.in_macro != Some(1) || c.kind != labels::TYPE)
+            .map(|c| c.id)
+    }
+
     /// The symbol a name a module holds is, when it is one: a function or a class, or with `data`
     /// a global variable too.
     fn declared_symbol(&self, held: Held, data: bool) -> Option<u64> {
@@ -1713,8 +1753,14 @@ impl Resolver {
         if NAME_ONLY_EDGES.contains(&kind) {
             return Ok(None);
         }
+        if is_go_package_edge(edge) {
+            return Ok(exact(self.go.target(from, edge)));
+        }
         if kind == "reads_config" {
             return Ok(exact(self.setting_target(from, edge)));
+        }
+        if edge.java.is_some() {
+            return Ok(exact(self.java_member(from, edge)));
         }
         if FIELD_EDGES.contains(&kind) {
             return Ok(exact(self.field_target(from, edge)?));
@@ -1765,6 +1811,12 @@ impl Resolver {
         }
         if kind == VALUE_REFERENCE && from.ends_with(".py") {
             return Ok(exact(self.python_value(from, edge)?));
+        }
+        if let Some(module) = edge.hint.as_deref()
+            && kind == VALUE_REFERENCE
+            && from.ends_with(RUST_FILE)
+        {
+            return Ok(exact(self.rust_value(from, module, edge)));
         }
         // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
         // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.
@@ -2025,6 +2077,7 @@ mod tests {
             fields: None,
             data: None,
             getter: None,
+            java: None,
         }
     }
 

@@ -102,7 +102,7 @@ const users = (name: string, file: string): string[] =>
 /** The may edges into the selector `name` of `file`, each with its label and rule. */
 const mayUsers = (name: string, file: string): string[] =>
   lookupSymbol(db, LAYER, name, file)
-    .cards.flatMap((card) => card.mayCallers)
+    .cards.flatMap((card) => card.possibleCallers)
     .map((user) => `${user.path} ${user.qualifiedName} ${user.label} ${user.rule}`);
 
 test("a class or an id written as text in TSX, JSX and HTML links its owner to the selector of that name", () => {
@@ -132,7 +132,7 @@ test("symbol on a selector lists its users in place of the sentence that none is
   const card = lookupSymbol(db, LAYER, ".card", "src/site.css").cards[0]!;
   expect(cardLinesNative(card)).toEqual(["selector .card  src/site.css:1-1", "  used by:", "    pages/index.html  pages/index.html:2", "    Card  src/Card.tsx:4", "  tests:", "    tests/card.test.tsx"]);
   const row = lookupSymbol(db, LAYER, ".row", "src/site.css").cards[0]!;
-  expect(cardLinesNative(row)).toEqual(["selector .row  src/site.css:2-2", "  may be used by:", "    Card  src/Card.tsx:5  may, 1 of 2 (selector-name)", "    Rows  src/Tile.jsx:5  may, 1 of 2 (selector-name)"]);
+  expect(cardLinesNative(row)).toEqual(["selector .row  src/site.css:2-2", "  possible users:", "    Card  src/Card.tsx:5  possible, 1 of 2 (selector-name)", "    Rows  src/Tile.jsx:5  possible, 1 of 2 (selector-name)"]);
   const unused = lookupSymbol(db, LAYER, ".shared", "src/wide.css").cards[0]!;
   expect(cardLinesNative(unused)).toEqual(["selector .shared  src/wide.css:1-1", "  used by: the graph links no markup or code to a selector; search the files for its name."]);
 });
@@ -149,18 +149,18 @@ test("a must edge needs the file to load the stylesheet, or one stylesheet alone
   // Two stylesheets define `.note`: Card.tsx loads print.css, so its `note` is that one's; the page loads neither.
   expect(users(".note", "src/print.css")).toEqual(["src/Card.tsx Card"]);
   expect(users(".note", "src/site.css")).toEqual([]);
-  expect(mayUsers(".note", "src/print.css")).toEqual(["pages/index.html pages/index.html may, 1 of 2 selector-name"]);
-  expect(mayUsers(".note", "src/site.css")).toEqual(["pages/index.html pages/index.html may, 1 of 2 selector-name"]);
+  expect(mayUsers(".note", "src/print.css")).toEqual(["pages/index.html pages/index.html possible, 1 of 2 selector-name"]);
+  expect(mayUsers(".note", "src/site.css")).toEqual(["pages/index.html pages/index.html possible, 1 of 2 selector-name"]);
 });
 
 test("a name several stylesheets define and the file loads none of is a may edge to each, up to three", () => {
   for (const file of ["src/site.css", "src/dark.css"]) {
     expect(users(".row", file)).toEqual([]);
-    expect(mayUsers(".row", file)).toEqual(["src/Card.tsx Card may, 1 of 2 selector-name", "src/Tile.jsx Rows may, 1 of 2 selector-name"]);
+    expect(mayUsers(".row", file)).toEqual(["src/Card.tsx Card possible, 1 of 2 selector-name", "src/Tile.jsx Rows possible, 1 of 2 selector-name"]);
   }
   for (const file of ["src/site.css", "src/dark.css", "src/wide.css"]) {
     expect(users(".lit", file)).toEqual([]);
-    expect(mayUsers(".lit", file)).toEqual(["src/Card.tsx Card may, 1 of 3 selector-name"]);
+    expect(mayUsers(".lit", file)).toEqual(["src/Card.tsx Card possible, 1 of 3 selector-name"]);
   }
   // Four stylesheets define `.shared`: no edge at all, though Card.tsx loads one of them and names it.
   expect(users(".shared", "src/print.css")).toEqual(["src/Card.tsx Card"]);

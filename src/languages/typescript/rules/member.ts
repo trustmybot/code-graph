@@ -7,7 +7,7 @@
  *
  * Example: `interface Deps { log: (s: string) => void }`, `const a: Deps = { log: alpha }` and
  * `const b: Deps = { log: beta }`: `deps.log(x)` with `deps: Deps` has may edges to `alpha` and
- * `beta`, each "may, 1 of 2".
+ * `beta`, each "possible, 1 of 2".
  *
  * Rule: CODE_GRAPH.md, "Edges on proof", the fourth may edges, read for TypeScript in README.md
  * beside the TypeScript rules, "May edges". The compiler's symbol of the member is its identity: no

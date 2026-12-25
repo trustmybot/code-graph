@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The most symbols each of the added, removed and changed lists shows.
 pub const SYMBOLS_MAX: usize = 200;
-/// The most rows each list of one symbol shows: its callers, may callers, test callers, readers,
+/// The most rows each list of one symbol shows: its callers, possible callers, test callers, readers,
 /// writers, unresolved references, tests, gained and lost.
 pub const ROWS_MAX: usize = 50;
 
@@ -88,7 +88,7 @@ pub struct EdgeTarget {
 
 /// A removed symbol, with its callers, test callers, readers, writers and tests on the base layer.
 /// `callers` holds the code that uses it as a type too, its edge `uses_type`.
-/// `callers`, `mayCallers`, `readers` and `writers` are production code; every must reference from
+/// `callers`, `possibleCallers`, `readers` and `writers` are production code; every must reference from
 /// test code is in `testCallers`. `unresolved` is the references on the base layer to the symbol's
 /// short name that the graph could not prove to mean it or any other symbol, from production and test
 /// code alike: the ones the symbol's card counts. With some, no callers means not known.
@@ -97,7 +97,7 @@ pub struct EdgeTarget {
 pub struct Removed {
     pub symbol: DiffSymbol,
     pub callers: Cut<Caller>,
-    pub may_callers: Cut<MayCaller>,
+    pub possible_callers: Cut<MayCaller>,
     pub test_callers: Cut<Caller>,
     pub readers: Cut<Caller>,
     pub writers: Cut<Caller>,
@@ -117,7 +117,7 @@ pub struct Changed {
     pub candidate: DiffSymbol,
     pub why: Vec<&'static str>,
     pub callers: Cut<Caller>,
-    pub may_callers: Cut<MayCaller>,
+    pub possible_callers: Cut<MayCaller>,
     pub test_callers: Cut<Caller>,
     pub readers: Cut<Caller>,
     pub writers: Cut<Caller>,
@@ -444,7 +444,7 @@ fn may_callers_of(
                 line: r.get(3)?,
                 edge: r.get(4)?,
                 rule: r.get(5)?,
-                label: format!("may, 1 of {candidates}"),
+                label: format!("possible, 1 of {candidates}"),
             };
             Ok((caller, r.get(7)?))
         })?
@@ -638,7 +638,7 @@ pub fn diff(
         let references = references_of(db, &mut judge, base, old.row.id)?;
         changed.push(Changed {
             callers: Cut::of(references.callers, ROWS_MAX),
-            may_callers: Cut::of(may_callers_of(db, &mut judge, base, old.row.id)?, ROWS_MAX),
+            possible_callers: Cut::of(may_callers_of(db, &mut judge, base, old.row.id)?, ROWS_MAX),
             test_callers: Cut::of(references.test_callers, ROWS_MAX),
             readers: Cut::of(references.readers, ROWS_MAX),
             writers: Cut::of(references.writers, ROWS_MAX),
@@ -658,7 +658,10 @@ pub fn diff(
             let references = references_of(db, &mut judge, base, row.row.id)?;
             Ok(Removed {
                 callers: Cut::of(references.callers, ROWS_MAX),
-                may_callers: Cut::of(may_callers_of(db, &mut judge, base, row.row.id)?, ROWS_MAX),
+                possible_callers: Cut::of(
+                    may_callers_of(db, &mut judge, base, row.row.id)?,
+                    ROWS_MAX,
+                ),
                 test_callers: Cut::of(references.test_callers, ROWS_MAX),
                 readers: Cut::of(references.readers, ROWS_MAX),
                 writers: Cut::of(references.writers, ROWS_MAX),
@@ -1152,7 +1155,7 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
             "",
         );
         f.edge("old", old_test, gone, "calls", 2);
-        // A may edge from test code is no may caller.
+        // A may edge from test code is no possible caller.
         f.may_edge("old", old_test, edited, 3, 2);
         f.file("new", "tests/test_shop.py", "", "test");
         let new_test = f.symbol(
@@ -1189,10 +1192,10 @@ INSERT INTO layers (layer) VALUES ('old'), ('new');
         let changed = &answer.changed.items[0];
         assert_eq!(changed.callers.total, 1);
         assert_eq!(changed.callers.items[0].edge, "calls");
-        assert_eq!(changed.may_callers.total, 1);
-        assert_eq!(changed.may_callers.items[0].qualified_name, "main");
-        assert_eq!(changed.may_callers.items[0].label, "may, 1 of 3");
-        assert_eq!(changed.may_callers.items[0].rule, "override");
+        assert_eq!(changed.possible_callers.total, 1);
+        assert_eq!(changed.possible_callers.items[0].qualified_name, "main");
+        assert_eq!(changed.possible_callers.items[0].label, "possible, 1 of 3");
+        assert_eq!(changed.possible_callers.items[0].rule, "override");
         assert_eq!(names(changed.tests.items.iter()), ["tests/test_shop.py"]);
     }
 

@@ -325,7 +325,7 @@ fn remove<T>(
 }
 
 /// Each `--place <path#Qualified.name>`; `None` when none is given.
-fn placements(values: &Parsed) -> Result<Option<Vec<Placement>>, Fail> {
+fn symbols(values: &Parsed) -> Result<Option<Vec<Placement>>, Fail> {
     let Some(given) = values.texts("place") else {
         return Ok(None);
     };
@@ -362,20 +362,20 @@ fn area_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         include: list(&values, "include"),
         exclude: list(&values, "exclude"),
         parent: values.text("parent").map(str::to_string),
-        placements: placements(&values)?,
+        symbols: symbols(&values)?,
         name,
     };
     write(&values, cwd, |db, checked| {
         let existing = area_list::area_answer(db, &input.name).map_err(failure)?;
         let existed = existing.is_some();
-        // `upsert_area` replaces the placements with those given, so the ones to keep are given again.
-        if input.placements.is_none() {
-            input.placements = existing.map(|area| {
-                area.placements
+        // `upsert_area` replaces the symbols placed by name with those given, so the ones to keep are given again.
+        if input.symbols.is_none() {
+            input.symbols = existing.map(|area| {
+                area.symbols
                     .into_iter()
-                    .map(|placement| Placement {
-                        path: placement.path,
-                        qualified_name: placement.qualified_name,
+                    .map(|symbol| Placement {
+                        path: symbol.path,
+                        qualified_name: symbol.qualified_name,
                     })
                     .collect()
             });
@@ -383,7 +383,7 @@ fn area_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         match upsert_area(db, &actor(), &input, &checked.commit).map_err(failure)? {
             Written::Area { area } => {
                 let files = counted(usize::try_from(area.files).unwrap_or(0), "file", "files");
-                let what = match area.placements.len() {
+                let what = match area.symbols.len() {
                     0 => files,
                     n => format!("{files} and {} by name", counted(n, "symbol", "symbols")),
                 };

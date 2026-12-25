@@ -113,19 +113,19 @@ describe("a file's lane is the tests area's file rule", () => {
   test("an include pattern makes a file test code, and an exclude pattern production code, in find, scope and a symbol's tests, without a rebuild", async () => {
     await onGraph((db, sha) => {
       // Before: the test rule alone.
-      expect(fileHit(db, "src/checks/smoke.ts")).toMatchObject({ lane: "product" });
-      expect(fileHit(db, "tests/legacy/old.ts")).toMatchObject({ lane: "test" });
+      expect(fileHit(db, "src/checks/smoke.ts")).toMatchObject({ codeType: "product" });
+      expect(fileHit(db, "tests/legacy/old.ts")).toMatchObject({ codeType: "test" });
       expect(card(db, "charge").tests).toEqual(["tests/legacy/old.ts"]);
 
       writeTests(db, sha, { include: ["src/checks"], exclude: ["tests/legacy"] });
 
-      expect(fileHit(db, "src/checks/smoke.ts")).toMatchObject({ lane: "test" });
-      expect(fileHit(db, "tests/legacy/old.ts")).toMatchObject({ lane: "product" });
-      expect(card(db, "src/checks/smoke.ts").lane).toBe("test");
-      expect(card(db, "tests/legacy/old.ts").lane).toBe("product");
+      expect(fileHit(db, "src/checks/smoke.ts")).toMatchObject({ codeType: "test" });
+      expect(fileHit(db, "tests/legacy/old.ts")).toMatchObject({ codeType: "product" });
+      expect(card(db, "src/checks/smoke.ts").codeType).toBe("test");
+      expect(card(db, "tests/legacy/old.ts").codeType).toBe("product");
       expect(card(db, "charge").tests).toEqual(["src/checks/smoke.ts"]);
-      expect(symbolHit(db, "smoke", "src/checks/smoke.ts")).toMatchObject({ lane: "test" });
-      expect(symbolHit(db, "old", "tests/legacy/old.ts")).toMatchObject({ lane: "product" });
+      expect(symbolHit(db, "smoke", "src/checks/smoke.ts")).toMatchObject({ codeType: "test" });
+      expect(symbolHit(db, "old", "tests/legacy/old.ts")).toMatchObject({ codeType: "product" });
       const scoped = scope(db, BASE_LAYER, { objective: "", anchors: ["charge"] });
       expect(scoped.tests.map((f) => f.path)).toEqual(["src/checks/smoke.ts"]);
       expect(scoped.files.map((f) => f.path)).toContain("tests/legacy/old.ts");
@@ -146,7 +146,7 @@ describe("a file's lane is the tests area's file rule", () => {
     await onGraph(async (db, sha) => {
       const other = taskLayer("x");
       await buildLayer(db, project, sha, other);
-      writeTests(db, sha, { include: ["src/checks"], placements: [{ path: "src/money.ts", qualifiedName: "testRound" }] });
+      writeTests(db, sha, { include: ["src/checks"], symbols: [{ path: "src/money.ts", qualifiedName: "testRound" }] });
       for (const layer of [BASE_LAYER, other]) {
         expect(lanesOf(db, layer)).toMatchObject({ "src/checks/smoke.ts": "test", "src/money.ts": "product", "src/billing.ts": "product", "tests/legacy/old.ts": "test" });
       }
@@ -158,20 +158,20 @@ describe("a function or a class is test code when tests is among its areas", () 
   test("a function placed in tests inside a production file, and a member of a placed class, answer test; the file and its other functions answer product", async () => {
     await onGraph((db, sha) => {
       writeTests(db, sha, {
-        placements: [
+        symbols: [
           { path: "src/money.ts", qualifiedName: "testRound" },
           { path: "src/money.ts", qualifiedName: "MoneyTests" },
         ],
       });
-      expect(card(db, "testRound").lane).toBe("test");
-      expect(symbolHit(db, "testRound", "src/money.ts")).toMatchObject({ lane: "test" });
-      expect(card(db, "MoneyTests").lane).toBe("test");
-      expect(card(db, "MoneyTests.checkTotal").lane).toBe("test");
-      expect(symbolHit(db, "MoneyTests.checkTotal", "src/money.ts")).toMatchObject({ lane: "test" });
-      expect(card(db, "round").lane).toBe("product");
-      expect(symbolHit(db, "round", "src/money.ts")).toMatchObject({ lane: "product" });
-      expect(card(db, "src/money.ts").lane).toBe("product");
-      expect(fileHit(db, "src/money.ts")).toMatchObject({ lane: "product" });
+      expect(card(db, "testRound").codeType).toBe("test");
+      expect(symbolHit(db, "testRound", "src/money.ts")).toMatchObject({ codeType: "test" });
+      expect(card(db, "MoneyTests").codeType).toBe("test");
+      expect(card(db, "MoneyTests.checkTotal").codeType).toBe("test");
+      expect(symbolHit(db, "MoneyTests.checkTotal", "src/money.ts")).toMatchObject({ codeType: "test" });
+      expect(card(db, "round").codeType).toBe("product");
+      expect(symbolHit(db, "round", "src/money.ts")).toMatchObject({ codeType: "product" });
+      expect(card(db, "src/money.ts").codeType).toBe("product");
+      expect(fileHit(db, "src/money.ts")).toMatchObject({ codeType: "product" });
       // A function of a test file is test code by its file.
       expect(lanesOfSymbols(db, BASE_LAYER, [{ path: "tests/legacy/old.ts", qualifiedName: "old" }, { path: "src/money.ts", qualifiedName: "total" }])).toEqual(["test", "product"]);
       // The test function is a test of what it calls, by name, and the card's tests reach as deep as
@@ -184,11 +184,11 @@ describe("a function or a class is test code when tests is among its areas", () 
   test("a function of a test file placed by name in another area stays test code, on its card, in tests-for, the dead-code list and diff", async () => {
     const OLD = "tests/legacy/old.ts";
     const first = await onGraph((db, sha) => {
-      const written = upsertArea(db, PLANNER, { name: "billing", purpose: "the bills", include: [], exclude: [], placements: [{ path: OLD, qualifiedName: "old" }] }, sha);
+      const written = upsertArea(db, PLANNER, { name: "billing", purpose: "the bills", include: [], exclude: [], symbols: [{ path: OLD, qualifiedName: "old" }] }, sha);
       expect(written).toHaveProperty("area");
       expect(card(db, "old").areas).toContain("billing");
-      expect(card(db, "old").lane).toBe("test");
-      expect(symbolHit(db, "old", OLD)).toMatchObject({ lane: "test" });
+      expect(card(db, "old").codeType).toBe("test");
+      expect(symbolHit(db, "old", OLD)).toMatchObject({ codeType: "test" });
       expect(card(db, "charge").tests).toEqual([OLD]);
       expect(testsFor(db, BASE_LAYER, ["src/billing.ts#charge"]).tests.map((t) => t.test)).toEqual([OLD]);
       // Nothing calls it, and it is no unused production code.
@@ -211,7 +211,7 @@ describe("a function or a class is test code when tests is among its areas", () 
     await onGraph((db, sha) => {
       // Before the placement, testOnly is production code, so the test file calling it reaches onlyTested.
       expect(card(db, "onlyTested").tests).toEqual(["src/money.test.ts"]);
-      writeTests(db, sha, { placements: [{ path: "src/money.ts", qualifiedName: "testOnly" }] });
+      writeTests(db, sha, { symbols: [{ path: "src/money.ts", qualifiedName: "testOnly" }] });
       const onlyTested = card(db, "onlyTested");
       expect(onlyTested.callers.map((c) => c.qualifiedName)).toEqual(["testOnly"]);
       expect(onlyTested.tests).toEqual(["src/money.ts#testOnly"]);
@@ -230,12 +230,12 @@ describe("a function or a class is test code when tests is among its areas", () 
       const [inProduction, byPattern, byRule] = bodies as [(typeof bodies)[number], (typeof bodies)[number], (typeof bodies)[number]];
       expect(lanesOfSymbols(db, BASE_LAYER, bodies)).toEqual(["product", "product", "test"]);
 
-      writeTests(db, sha, { include: ["db/*_check.cc"], placements: [inProduction] });
+      writeTests(db, sha, { include: ["db/*_check.cc"], symbols: [inProduction] });
 
       expect(lanesOfSymbols(db, BASE_LAYER, [inProduction, byPattern, byRule])).toEqual(["test", "test", "test"]);
-      expect(card(db, inProduction.qualifiedName, "db/db.cc").lane).toBe("test");
-      expect(card(db, "Open", "db/db.cc").lane).toBe("product");
-      expect(card(db, "db/db.cc").lane).toBe("product");
+      expect(card(db, inProduction.qualifiedName, "db/db.cc").codeType).toBe("test");
+      expect(card(db, "Open", "db/db.cc").codeType).toBe("product");
+      expect(card(db, "db/db.cc").codeType).toBe("product");
       expect(card(db, "Open", "db/db.cc").tests).toEqual([`db/db.cc#${inProduction.qualifiedName}`]);
     });
   });
@@ -244,13 +244,13 @@ describe("a function or a class is test code when tests is among its areas", () 
 describe("the tests area across a rebuild and an upgrade", () => {
   test("placements on the built-in tests area are accepted and kept across a rebuild; a layer built after the patterns stores the area's lane", async () => {
     await onGraph((db, sha) => {
-      writeTests(db, sha, { include: ["src/checks"], exclude: ["tests/legacy"], placements: [{ path: "src/money.ts", qualifiedName: "testRound" }] });
-      expect(getArea(db, TESTS_AREA)).toMatchObject({ builtin: true, placements: [{ path: "src/money.ts", qualifiedName: "testRound", present: true }] });
+      writeTests(db, sha, { include: ["src/checks"], exclude: ["tests/legacy"], symbols: [{ path: "src/money.ts", qualifiedName: "testRound" }] });
+      expect(getArea(db, TESTS_AREA)).toMatchObject({ builtin: true, symbols: [{ path: "src/money.ts", qualifiedName: "testRound", present: true }] });
     });
     await indexProject(project, store, { rebuild: true });
     await onGraph(async (db, sha) => {
-      expect(getArea(db, TESTS_AREA)).toMatchObject({ builtin: true, status: "ok", include: ["src/checks"], exclude: ["tests/legacy"], placements: [{ path: "src/money.ts", qualifiedName: "testRound", present: true }] });
-      expect(card(db, "testRound").lane).toBe("test");
+      expect(getArea(db, TESTS_AREA)).toMatchObject({ builtin: true, status: "ok", include: ["src/checks"], exclude: ["tests/legacy"], symbols: [{ path: "src/money.ts", qualifiedName: "testRound", present: true }] });
+      expect(card(db, "testRound").codeType).toBe("test");
       const later = taskLayer("later");
       await buildLayer(db, project, sha, later);
       for (const layer of [BASE_LAYER, later]) {

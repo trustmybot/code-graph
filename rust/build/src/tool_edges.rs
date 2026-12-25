@@ -469,6 +469,7 @@ fn make_nodes(
             fields: None,
             data: None,
             getter: None,
+            java: None,
         });
     }
 }

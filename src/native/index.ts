@@ -115,7 +115,7 @@ export type MapOptions = { path?: string; depth?: number };
 export type ScopeOptions = { objective: string; anchors: string[]; path?: string; k?: number } & AreaOptions;
 
 /** What an impact is asked besides the name, as `impact` takes it. */
-export type ImpactOptions = { path?: string; maxDepth?: number; may?: boolean; limit?: number; offset?: number };
+export type ImpactOptions = { path?: string; maxDepth?: number; includePossible?: boolean; limit?: number; offset?: number };
 
 /** What `lookupSymbol` answers: cards, or the calls to an undefined name, or the nearest names. */
 export type SymbolLookup = ReturnType<typeof lookupSymbol>;
@@ -330,7 +330,7 @@ export function scopeNative(db: GraphArg, layer: string, options: ScopeOptions):
 /**
  * The callers of the symbol `name` in `layer` of the graph `db`, opened read-only, at every depth,
  * a page of them by `offset` and `limit`, and the tests that cover it: the Rust twin of `impact`. With
- * `may`, the callers reached only through may edges come apart; a name that resolves to no single
+ * `includePossible`, the callers reached only through possible, unproven calls come apart; a name that resolves to no single
  * symbol answers its miss.
  */
 export function impactNative(db: GraphArg, layer: string, name: string, options: ImpactOptions = {}): ImpactAnswer {
@@ -379,7 +379,7 @@ export function listAreasNative(db: GraphArg): Area[] {
 
 /**
  * The files of `layer` of the graph `db`, opened read-only, that no area holds by pattern or
- * placement, and how many there are, at most `limit` listed (50 when absent): the Rust twin of unplacedFiles.
+ * by one of its symbols, and how many there are, at most `limit` listed (50 when absent): the Rust twin of unplacedFiles.
  */
 export function unplacedFilesNative(db: GraphArg, layer: string, limit?: number): UnplacedFiles {
   return knowledgeAddon().unplacedFiles(db, layer, limit);
@@ -615,7 +615,7 @@ function knowledgeWritesAddon(): KnowledgeWritesAddon {
   return loadAddon() as NativeAddon & KnowledgeWritesAddon;
 }
 
-/** Writes an area on the graph `db`, replacing the one of the same name and its placements: the Rust twin of upsertArea. */
+/** Writes an area on the graph `db`, replacing the one of the same name and the symbols it holds by name: the Rust twin of upsertArea. */
 export function upsertAreaNative(db: GraphArg, actor: import("../types.ts").Actor, input: Parameters<Knowledge["upsertArea"]>[2], commit: string): ReturnType<Knowledge["upsertArea"]> {
   return JSON.parse(knowledgeWritesAddon().upsertArea(db, JSON.stringify(actor), JSON.stringify(input), commit));
 }
@@ -698,15 +698,15 @@ export function importKnowledgeNative(db: GraphArg, actor: import("../types.ts")
 }
 
 type LanesAddon = {
-  laneOf(path: string): import("../types.ts").Lane;
+  laneOf(path: string): import("../types.ts").CodeType;
   areasOfSymbols(db: GraphArg, layer: string, symbols: string): string[][];
-  lanesOfSymbols(db: GraphArg, layer: string, symbols: string): import("../types.ts").Lane[];
+  lanesOfSymbols(db: GraphArg, layer: string, symbols: string): import("../types.ts").CodeType[];
 };
 
 const lanesAddon = (): LanesAddon => loadAddon() as unknown as LanesAddon;
 
 /** "test" or "product" for a path by the test rule alone: the Rust twin of laneOf. */
-export function laneOfNative(path: string): import("../types.ts").Lane {
+export function laneOfNative(path: string): import("../types.ts").CodeType {
   return lanesAddon().laneOf(path);
 }
 
@@ -716,7 +716,7 @@ export function areasOfSymbolsNative(db: GraphArg, layer: string, symbols: reado
 }
 
 /** The lane of each symbol of `layer` of the graph `db`, in the order given: the Rust twin of lanesOfSymbols. */
-export function lanesOfSymbolsNative(db: GraphArg, layer: string, symbols: readonly import("../types.ts").Placement[]): import("../types.ts").Lane[] {
+export function lanesOfSymbolsNative(db: GraphArg, layer: string, symbols: readonly import("../types.ts").Placement[]): import("../types.ts").CodeType[] {
   return lanesAddon().lanesOfSymbols(db, layer, JSON.stringify(symbols));
 }
 

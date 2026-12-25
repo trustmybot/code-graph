@@ -102,7 +102,7 @@ test("60 distinct callers give 50 rows and 10 more", async () => {
     expect(card!.callers.every((c) => c.lines.length === 1 && c.moreLines === 0)).toBe(true);
     expect(card!.more.callers).toBe(10);
     // A graph with no may edges gives empty may lists, counted zero.
-    expect([card!.mayCallers, card!.mayCallees, card!.more.mayCallers, card!.more.mayCallees]).toEqual([[], [], 0, 0]);
+    expect([card!.possibleCallers, card!.possibleCallees, card!.more.possibleCallers, card!.more.possibleCallees]).toEqual([[], [], 0, 0]);
   } finally {
     view.db.close();
   }

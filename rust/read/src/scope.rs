@@ -46,7 +46,7 @@ const DEFINES_WEIGHT_MAX: usize = SEARCH_WEIGHT;
 #[serde(rename_all = "camelCase")]
 pub struct ScopeFile {
     pub path: String,
-    pub lane: String,
+    pub code_type: String,
     pub summary: String,
     pub via: Vec<String>,
     pub areas: Vec<String>,
@@ -509,7 +509,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         via.sort_by(|a, b| utf16_compare(a, b));
         entries.push(ScopeFile {
             path: path.clone(),
-            lane,
+            code_type: lane,
             summary,
             via,
             areas: areas_by_path.remove(path.as_str()).unwrap_or_default(),
@@ -533,8 +533,9 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             .cmp(&weight(a))
             .then_with(|| locale_compare(&a.path, &b.path))
     });
-    let (tests, files): (Vec<ScopeFile>, Vec<ScopeFile>) =
-        entries.into_iter().partition(|file| file.lane == TEST_LANE);
+    let (tests, files): (Vec<ScopeFile>, Vec<ScopeFile>) = entries
+        .into_iter()
+        .partition(|file| file.code_type == TEST_LANE);
     let file_paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
     let concepts = concepts_on(db, &file_paths)?;
     let draft = ScopeDraft {

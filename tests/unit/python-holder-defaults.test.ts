@@ -218,10 +218,10 @@ describe("a call through a holder whose default names a function: a may edge to 
 
   test("the function's card lists the calling functions among its possible callers", () => {
     const card = lookupSymbol(db, LAYER, "alpha", "app/clocks.py").cards[0]!;
-    const callers = card.mayCallers.map((r) => [r.qualifiedName, r.label]);
-    expect(callers).toContainEqual(["parameter", "may, 1 of 1"]);
-    expect(callers).toContainEqual(["Client.send", "may, 1 of 1"]);
-    expect(callers).toContainEqual(["Job.run", "may, 1 of 1"]);
+    const callers = card.possibleCallers.map((r) => [r.qualifiedName, r.label]);
+    expect(callers).toContainEqual(["parameter", "possible, 1 of 1"]);
+    expect(callers).toContainEqual(["Client.send", "possible, 1 of 1"]);
+    expect(callers).toContainEqual(["Job.run", "possible, 1 of 1"]);
   });
 });
 

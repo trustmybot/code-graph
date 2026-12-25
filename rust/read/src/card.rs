@@ -204,8 +204,8 @@ pub struct CardMore {
     pub type_users: Option<i64>,
     pub importers: i64,
     pub callees: i64,
-    pub may_callers: i64,
-    pub may_callees: i64,
+    pub possible_callers: i64,
+    pub possible_callees: i64,
     pub table_readers: i64,
     pub settings_read: i64,
     pub setting_readers: i64,
@@ -252,8 +252,8 @@ pub struct SymbolCard {
     pub type_users: Option<Vec<RefRow>>,
     pub importers: Vec<RefRow>,
     pub callees: Vec<CalleeRow>,
-    pub may_callers: Vec<MayEdgeRow>,
-    pub may_callees: Vec<MayEdgeRow>,
+    pub possible_callers: Vec<MayEdgeRow>,
+    pub possible_callees: Vec<MayEdgeRow>,
     pub table_readers: Vec<TableReaderRow>,
     pub settings_read: Vec<SettingReadRow>,
     pub setting_readers: Vec<SettingReaderRow>,
@@ -270,7 +270,7 @@ pub struct SymbolCard {
     pub unresolved: Unresolved,
     pub concepts: Vec<CardConcept>,
     pub areas: Vec<String>,
-    pub lane: String,
+    pub code_type: String,
 }
 
 to_js_in_order!(SymbolCard {
@@ -280,8 +280,8 @@ to_js_in_order!(SymbolCard {
     type_users: "typeUsers" present,
     importers: "importers",
     callees: "callees",
-    may_callers: "mayCallers",
-    may_callees: "mayCallees",
+    possible_callers: "possibleCallers",
+    possible_callees: "possibleCallees",
     table_readers: "tableReaders",
     settings_read: "settingsRead",
     setting_readers: "settingReaders",
@@ -298,7 +298,7 @@ to_js_in_order!(SymbolCard {
     unresolved: "unresolved",
     concepts: "concepts",
     areas: "areas",
-    lane: "lane",
+    code_type: "codeType",
 });
 
 /// The callers of a name in one call state: `CallsToState`.
@@ -579,7 +579,7 @@ fn may_edge_rows(refs: Vec<MayEdgeRef>) -> Vec<MayEdgeRow> {
             more_lines,
             edge: first.edge,
             rule: first.rule,
-            label: format!("may, 1 of {}", first.candidates),
+            label: format!("possible, 1 of {}", first.candidates),
             candidates: first.candidates,
         }
     })
@@ -1248,8 +1248,8 @@ pub fn symbol_card(
             type_users: has_type_users.then(|| past(type_user_rows.len(), CARD_LIST_MAX)),
             importers: past(importer_rows.len(), CARD_LIST_MAX),
             callees: past(callees.len(), CARD_LIST_MAX),
-            may_callers: past(may_caller_rows.len(), CARD_LIST_MAX),
-            may_callees: past(may_callee_rows.len(), CARD_LIST_MAX),
+            possible_callers: past(may_caller_rows.len(), CARD_LIST_MAX),
+            possible_callees: past(may_callee_rows.len(), CARD_LIST_MAX),
             table_readers: past(table_readers.len(), CARD_LIST_MAX),
             settings_read: past(settings_read.len(), CARD_LIST_MAX),
             setting_readers: past(setting_readers.len(), CARD_LIST_MAX),
@@ -1263,8 +1263,8 @@ pub fn symbol_card(
         type_users: has_type_users.then(|| cut(type_user_rows, CARD_LIST_MAX)),
         importers: cut(importer_rows, CARD_LIST_MAX),
         callees: cut(callees, CARD_LIST_MAX),
-        may_callers: cut(may_caller_rows, CARD_LIST_MAX),
-        may_callees: cut(may_callee_rows, CARD_LIST_MAX),
+        possible_callers: cut(may_caller_rows, CARD_LIST_MAX),
+        possible_callees: cut(may_callee_rows, CARD_LIST_MAX),
         table_readers: cut(table_readers, CARD_LIST_MAX),
         settings_read: cut(settings_read, CARD_LIST_MAX),
         setting_readers: cut(setting_readers, CARD_LIST_MAX),
@@ -1283,7 +1283,7 @@ pub fn symbol_card(
         },
         concepts,
         areas,
-        lane: lane.to_string(),
+        code_type: lane.to_string(),
     })
 }
 
