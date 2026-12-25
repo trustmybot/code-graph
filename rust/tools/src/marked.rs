@@ -288,6 +288,7 @@ mod tests {
     fn input<'a>(calls: Vec<ToolCall>) -> ToolInput<'a> {
         ToolInput {
             files: vec![("a".into(), "é\nf()\ng()".into())],
+            too_deep: Vec::new(),
             configs: vec![],
             read: &|_| None,
             nodes: vec![],

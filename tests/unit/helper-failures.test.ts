@@ -162,6 +162,25 @@ describe.skipIf(!HAS_GO || process.platform === "win32")("Go's helper", () => {
     expect(note).toContain("3 calls in 1 file got no answer and are stored unresolved, such as `tie` at b.go:7 (knotted)");
   });
 
+  test.each([
+    ["", "b.go"],
+    ["under a //line directive that names a file of no Go code, ", "b.go"],
+    ["under a //line directive that names another file of the package, ", "a.go"],
+  ])("so when only its bodies use the file's imports, %sas in %s", async (directive, named) => {
+    await patched([CHECKED, atBody("tie")]);
+    const head = directive === "" ? [] : [`//line ${directive.includes("no Go") ? "knots.y" : named}:40`];
+    const b = lines("package loom", "", 'import "strings"', "", ...head, "type Wool struct{}", "", "func (w Wool) Spin() int { return 1 }", "", "func knot() int { return tie(2) }", "", 'func tie(n int) int { return len(strings.Repeat("x", n)) }');
+    const { calls, may, note } = await index({ ...LOOM, "b.go": b });
+    expect(calls).toEqual([...WHOLE.slice(0, 2), "b.go knot > tie: unresolved (tool-error)", "b.go tie > len: unresolved (tool-error)", "b.go tie > Repeat: unresolved (tool-error)"]);
+    expect(may).toEqual(MAY);
+    expect(note).toContain(`3 calls in 1 file got no answer and are stored unresolved, such as \`tie\` at b.go:${9 + head.length} (knotted)`);
+  });
+
+  test("a call into generated code goes to the file on disk, whatever its //line directives name", async () => {
+    const b = LOOM["b.go"].replace("type Wool", "//line knots.y:40\ntype Wool");
+    expect(await index({ ...LOOM, "b.go": b })).toEqual({ calls: WHOLE, may: MAY, note: null });
+  });
+
   test("a package it panics at whatever is left out costs that package; the others keep their answers", async () => {
     await patched([CHECKED, 'if strings.HasSuffix(path, "/dye") { panic("knotted") }']);
     const { calls, note } = await index({ ...LOOM, "dye/dye.go": lines("package dye", "", "func Dip() int { return red() }", "", "func red() int { return 1 }") });
@@ -282,6 +301,75 @@ jdkDescribe("javac's adapter", () => {
     const { calls, note } = await index({ ...HARBOR, "Cave.java": cave, "Digger.java": lines("class Digger {", "  int go() { return Cave.dig() + stop(); }", "  int stop() { return 0; }", "}") });
     expect(calls).toEqual([...WHOLE.slice(0, 3), "Digger.java Digger.go > dig: unresolved", "Digger.java Digger.go > stop: Digger.stop", ...WHOLE.slice(3)].sort((a, b) => (a.split(" ")[0]! < b.split(" ")[0]! ? -1 : a.split(" ")[0]! > b.split(" ")[0]! ? 1 : 0)));
     expect(note).toBe(`${HEAD}1 file could not be read, so calls into it are unresolved, such as Cave.java (StackOverflowError)`);
+  });
+
+  test.skipIf(process.platform === "win32")("a repo javac reads whole is read once", async () => {
+    const readings = path.join(scratch, "readings");
+    patched("for (CompilationUnitTree cu : task.parse()) units.add(cu);", `Files.write(Paths.get(${JSON.stringify(readings)}), List.of("read"), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);`);
+    expect(await index(HARBOR)).toEqual({ calls: WHOLE, may: MAY, note: null });
+    expect(readFileSync(readings, "utf8")).toBe("read\n");
+  });
+
+  /** A file whose types have names that other packages, or the repo, use too; `body` is in one of its methods. */
+  const listOf = (body: string): string =>
+    lines(
+      "package p;",
+      "// class Remark {",
+      '@SuppressWarnings({"class Quoted {", "x"})',
+      "public class List<T> extends java.util.ArrayList<T> {",
+      "  static List<?> of() { return null; }",
+      `  static int deep() { return ${body}; }`,
+      "  public static class Node { static void tie() {} }",
+      "  private static class Entry { static void tie() {} }",
+      "}",
+      "class Objects { static int hash() { return 1; } }",
+    );
+  const USER = lines(
+    "package p;",
+    "import java.util.*;",
+    "class User {",
+    "  void a() { List.of(); }",
+    "  void b() { new List(); }",
+    "  void c() { Objects.hash(); }",
+    "  void d(List l) { l.size(); }",
+    "  void e(List l) { put(l); }",
+    "  void f() { new ArrayList<String>().size(); f(); }",
+    "  void put(Object o) {}",
+    "  void put(Collection<?> o) {}",
+    "}",
+    "class Below extends List {",
+    "  void g() { Node.tie(); }",
+    "  void h() { Entry.tie(); }",
+    "}",
+    "class Node { static void tie() {} }",
+    "class Entry { static void tie() {} }",
+  );
+  /** Every call that names a type of the file is unresolved, though another type has that name; `Entry` is private to it. */
+  const UNREAD = [
+    "p/User.java User.a > of: unresolved",
+    "p/User.java User.b > List: unresolved",
+    "p/User.java User.c > hash: unresolved",
+    "p/User.java User.d > size: unresolved",
+    "p/User.java User.e > put: unresolved",
+    "p/User.java User.f > ArrayList: external",
+    "p/User.java User.f > size: external",
+    "p/User.java User.f > f: User.f",
+    "p/User.java Below.g > tie: unresolved",
+    "p/User.java Below.h > tie: Entry.tie",
+  ];
+  const parentheses = (n: number): string => `${"(".repeat(n)}1${")".repeat(n)}`;
+
+  test("a call that names a type of a file it cannot parse is unresolved, though another type has that name", async () => {
+    smallStack();
+    const { calls, note } = await index({ "p/List.java": listOf(parentheses(900)), "p/User.java": USER });
+    expect(calls).toEqual(UNREAD);
+    expect(note).toBe(`${HEAD}1 file could not be read, so calls into it are unresolved, such as p/List.java (StackOverflowError)`);
+  });
+
+  test("so is one that names a type of a file nested deeper than code-graph reads", async () => {
+    const { calls, note } = await index({ "p/List.java": listOf(parentheses(1100)), "p/User.java": USER });
+    expect(calls).toEqual(UNREAD);
+    expect(note).toBe("1 file is nested deeper than 1000 levels; not parsed: p/List.java");
   });
 
   test.skipIf(process.platform === "win32")("an error at one call costs that call, and one in the search for may edges costs those", async () => {

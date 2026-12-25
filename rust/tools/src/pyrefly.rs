@@ -1278,14 +1278,15 @@ fn reason_of(
 
 /// What a Pyrefly run read: its report on the files; the site-packages folders it read from, but for
 /// the commit's own; whether its settings name a folder of packages; the file under no settings file
-/// for which those folders were not read; and why it read no environment's packages, when it read
-/// none.
+/// for which those folders were not read; why it read no environment's packages, when it read none;
+/// and each file of mypy's or pyright's settings it could not read, with why.
 pub struct Checked {
     pub report: Report,
     pub site_packages: Vec<String>,
     pub settings_name_packages: bool,
     pub folders_not_read_for: Option<String>,
     pub no_environment: Option<String>,
+    pub settings_not_taken: Vec<String>,
 }
 
 /// The site-packages folders the environment gives a type checker, or why it gives none.
@@ -1323,7 +1324,7 @@ impl SettingsFile {
     /// Pyrefly runs with every settings file of its own in full or not at all: not when one names a
     /// program for it to start, nor when one that is its own or may hold settings it takes is not
     /// read as TOML 1.0. mypy's and pyright's files have no setting that makes it start one or read
-    /// another settings file, and Pyrefly itself says when it cannot read one ([`NOT_TAKEN`]).
+    /// another settings file, and Pyrefly goes on without one it cannot read ([`NOT_TAKEN`]).
     fn read(rel: String, text: String) -> Result<SettingsFile, String> {
         let name = name_of(&rel);
         if [MYPY_SETTINGS, PYRIGHT_SETTINGS].contains(&name) {
@@ -1595,27 +1596,65 @@ fn may_hold_settings(file: &str, text: &str) -> bool {
         || SETTINGS_TOOLS.iter().any(|tool| text.contains(tool))
 }
 
+/// What Pyrefly says, each file named by its path in the repo: Pyrefly names one by its path in the
+/// repo's copy, at one of `roots`.
+fn in_repo(said: &str, roots: [&Path; 2]) -> String {
+    let mut said = said.to_string();
+    for root in roots {
+        said = said.replace(&format!("{}/", root.display()), "");
+    }
+    said.replace(OWN_SETTINGS, ".toml")
+}
+
 /// The first settings file Pyrefly says it cannot read, and why: it checked the code under that one
-/// without its settings. Pyrefly names it by its path in the repo's copy, at one of `roots`.
+/// without its settings. Those it takes from mypy's and pyright's are in [`settings_not_taken`].
 fn unread_settings(stderr: &str, roots: [&Path; 2]) -> Option<String> {
     let is_of_settings = |line: &&str| {
         let mut names = CONFIG_FILES.iter();
         line.starts_with("ERROR ") && names.any(|name| line.contains(&format!("{name}: ")))
     };
-    let not_taken = |line: &str| {
+    let said = stderr.lines().map(str::trim).find(is_of_settings)?;
+    Some(in_repo(said.trim_start_matches("ERROR "), roots))
+}
+
+/// Each file of mypy's or pyright's settings that Pyrefly says it would take and cannot read, a
+/// `pyproject.toml` among them, and why. It checks the code under that one as with no settings, in
+/// the repo itself too.
+fn settings_not_taken(stderr: &str, roots: [&Path; 2]) -> Vec<String> {
+    each_once(stderr.lines().filter_map(|line| {
         // `…: While parsing pyright config at <path>: <why>`.
         let (_, said) = line.split_once(NOT_TAKEN)?.1.split_once(" at ")?;
-        Some(said.to_string())
-    };
-    let mut lines = stderr.lines().map(str::trim);
-    let mut said = lines.find_map(|line| match is_of_settings(&line) {
-        true => Some(line.trim_start_matches("ERROR ").to_string()),
-        false => not_taken(line),
-    })?;
-    for root in roots {
-        said = said.replace(&format!("{}/", root.display()), "");
+        Some(in_repo(said.trim(), roots))
+    }))
+}
+
+/// Leaves out of pyright's settings files the folders Pyrefly does not read, as it takes no setting
+/// of a file it cannot read. Pyrefly is asked only when one names a folder: the run is given those as
+/// arguments, before it can say so itself.
+fn drop_folders_not_taken(
+    configs: &mut [SettingsFile],
+    program: &str,
+    repo: &Path,
+    own: &Path,
+    python: &[&(String, String)],
+) -> Result<(), String> {
+    let names_folders = |f: &SettingsFile| !f.is_pyreflys && !own_packages(own, f).is_empty();
+    if !configs.iter().any(names_folders) {
+        return Ok(());
     }
-    Some(said.replace(OWN_SETTINGS, ".toml"))
+    let output = command_in(program, repo)
+        .args(["dump-config", "--verbose", "--skip-interpreter-query", "--"])
+        .args(python.iter().map(|(rel, _)| rel.as_str()))
+        .output()
+        .map_err(|error| format!("Pyrefly failed: {}", spawn_failure(program, &error)))?;
+    let not_taken = settings_not_taken(&String::from_utf8_lossy(&output.stderr), [own, repo]);
+    for file in configs {
+        let is_named = |said: &String| said.starts_with(&format!("{}: ", file.rel));
+        if not_taken.iter().any(is_named) {
+            file.folders.clear();
+        }
+    }
+    Ok(())
 }
 
 fn run_in(
@@ -1628,7 +1667,7 @@ fn run_in(
 ) -> Result<Checked, String> {
     let repo = scratch.join("repo");
     let out = scratch.join("pysa");
-    let configs: Vec<SettingsFile> = configs_of(files, &CONFIG_FILES, read)
+    let mut configs: Vec<SettingsFile> = configs_of(files, &CONFIG_FILES, read)
         .into_iter()
         .map(|(rel, text)| SettingsFile::read(rel, text))
         .collect::<Result<_, _>>()?;
@@ -1637,6 +1676,7 @@ fn run_in(
     // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
     // file in one is a second module, outside the repo.
     let own = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+    drop_folders_not_taken(&mut configs, program, &repo, &own, &python)?;
     let projects: Vec<(&SettingsFile, Vec<String>)> = projects_of(&configs)
         .into_iter()
         .map(|settings| (settings, own_packages(&own, settings)))
@@ -1700,7 +1740,8 @@ fn run_in(
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    if let Some(said) = unread_settings(&String::from_utf8_lossy(&output.stderr), [&own, &repo]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(said) = unread_settings(&stderr, [&own, &repo]) {
         return Err(format!("Pyrefly could not read its settings in {said}"));
     }
     let report = Report::read(&out, &repo, files, named || !stubs.is_empty())?;
@@ -1715,6 +1756,7 @@ fn run_in(
         settings_name_packages: named,
         folders_not_read_for,
         no_environment: packages.as_ref().err().cloned(),
+        settings_not_taken: settings_not_taken(&stderr, [&own, &repo]),
     })
 }
 
@@ -1799,6 +1841,16 @@ impl OpenedTool for OpenedPyrefly {
         if let Some(file) = &checked.folders_not_read_for {
             sink.note(&format!(
                 "the folders site-package-path names were not read: {file} is under no settings file of Pyrefly's, so all code reads the environment's packages alone"
+            ));
+        }
+        if let Some(said) = checked.settings_not_taken.first() {
+            let others = match checked.settings_not_taken.len() {
+                1 => String::new(),
+                2 => " (and those in 1 other file)".to_string(),
+                n => format!(" (and those in {} other files)", n - 1),
+            };
+            sink.note(&format!(
+                "Pyrefly goes on without the settings for mypy or pyright that it could not read, as it does in the repo itself, in {said}{others}"
             ));
         }
         sink.read_from(&checked.site_packages);
@@ -2349,10 +2401,14 @@ mod tests {
             said(dotted).unwrap(),
             ".pyrefly.toml: While loading extended config `.pyrefly.toml`: no"
         );
-        let taken = "DEBUG Failed to migrate nearby mypy/pyright config; falling back to Basic preset: While trying to read mypy config at /s/repo/a/mypy.ini: line 1: no closing bracket\n";
+        let not_taken = "DEBUG Failed to migrate nearby mypy/pyright config; falling back to Basic preset: While trying to read mypy config at /s/repo/a/mypy.ini: line 1: no closing bracket\n";
+        assert_eq!(said(not_taken), None);
         assert_eq!(
-            said(taken).unwrap(),
-            "a/mypy.ini: line 1: no closing bracket"
+            settings_not_taken(
+                &not_taken.repeat(2),
+                [Path::new("/r/s/repo"), Path::new("/s/repo")]
+            ),
+            ["a/mypy.ini: line 1: no closing bracket"]
         );
     }
 

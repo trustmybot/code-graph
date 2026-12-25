@@ -237,9 +237,13 @@ pub fn pyright_stub_path(text: &str) -> Option<String> {
 }
 
 /// The interpreter a `mypy.ini` names in `python_executable`, relative to the file's folder: the last
-/// one its `[mypy]` section sets, a comment after it left out.
+/// one its `[mypy]` section sets, a comment after it left out. None when Pyrefly 1.5.3 takes nothing
+/// of the file, as it cannot read a section left open or a key with no name.
 fn mypy_interpreter(text: &str) -> Option<String> {
     let ini = read_ini(text);
+    if ini.sections.iter().any(|s| s.name.is_none()) || ini.keys.iter().any(|k| k.key.is_empty()) {
+        return None;
+    }
     let is_mypys = |key: &&IniKey| {
         let section = key.section.and_then(|at| ini.sections[at].name.as_deref());
         section.is_some_and(|name| name.trim().eq_ignore_ascii_case("mypy"))

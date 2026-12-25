@@ -181,11 +181,13 @@ pub enum MadeNode {
     },
 }
 
-/// What a repo gives its tool: the text of every file of the tool's languages at the commit, the
-/// project's settings files, any other file of the commit on request, and the graph's nodes, calls,
-/// fields and field accesses in those files.
+/// What a repo gives its tool: the text of every file of the tool's languages at the commit, but for
+/// those nested too deep for a tool to walk, which are apart; the project's settings files, any other
+/// file of the commit on request, and the graph's nodes, calls, fields and field accesses in the
+/// files.
 pub struct ToolInput<'a> {
     pub files: Vec<(String, String)>,
+    pub too_deep: Vec<(String, String)>,
     pub configs: Vec<(String, String)>,
     pub read: &'a dyn Fn(&str) -> Option<String>,
     pub nodes: Vec<ToolNode>,

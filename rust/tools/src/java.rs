@@ -178,27 +178,36 @@ fn version_in(report: &str) -> Option<String> {
     None
 }
 
-/// Writes the repo's Java files, but a module declaration, and the adapter under `scratch`, runs it
-/// and reads its answer.
-fn run_in(
-    scratch: &Path,
-    files: &[(String, String)],
-    program: &str,
-) -> Result<AdapterOutput, String> {
-    let io = |error: std::io::Error| error.to_string();
-    let repo = scratch.join("repo");
+/// Writes the Java files, but a module declaration, under `folder`, which it makes.
+fn write_java(folder: &Path, files: &[(String, String)]) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
     for (rel, text) in files {
         let base = rel.rsplit('/').next().unwrap_or(rel);
         if !rel.ends_with(".java") || base == MODULE_DECLARATION {
             continue;
         }
-        let file = Path::new(&join(&[&repo.to_string_lossy(), rel])).to_path_buf();
+        let file = Path::new(&join(&[&folder.to_string_lossy(), rel])).to_path_buf();
         if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
+            std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&file, text).map_err(io)?;
+        std::fs::write(&file, text)?;
     }
-    std::fs::create_dir_all(&repo).map_err(io)?;
+    Ok(())
+}
+
+/// Writes the repo's Java files, those nested too deep for javac apart, and the adapter under
+/// `scratch`, runs it and reads its answer.
+fn run_in(
+    scratch: &Path,
+    files: &[(String, String)],
+    too_deep: &[(String, String)],
+    program: &str,
+) -> Result<AdapterOutput, String> {
+    let io = |error: std::io::Error| error.to_string();
+    let repo = scratch.join("repo");
+    write_java(&repo, files).map_err(io)?;
+    let not_read = scratch.join("not-read");
+    write_java(&not_read, too_deep).map_err(io)?;
     // The class path: an empty folder.
     let classes = scratch.join("classes");
     std::fs::create_dir(&classes).map_err(io)?;
@@ -209,20 +218,24 @@ fn run_in(
     command
         .arg(adapter.join(ADAPTER_FILE))
         .arg(&repo)
-        .arg(&classes);
+        .arg(&classes)
+        .arg(&not_read);
     let heard =
         run_marked(command, program).map_err(|why| format!("the javac adapter failed: {why}"))?;
     output_of(heard.lines, heard.ended)
 }
 
 /// Runs the adapter on the repo's Java files, written to a scratch folder, and returns its answer.
+/// Of a file nested too deep, only the types it declares are read: a call that names one is
+/// unresolved.
 pub fn run_adapter(
     files: &[(String, String)],
+    too_deep: &[(String, String)],
     program: &str,
     place: &ScratchPlace,
 ) -> Result<AdapterOutput, String> {
     let scratch = place.make()?;
-    run_in(scratch.path(), files, program)
+    run_in(scratch.path(), files, too_deep, program)
 }
 
 /// A node of one file, by its index among all the input's nodes.
@@ -351,7 +364,7 @@ struct OpenedJavac {
 
 impl OpenedTool for OpenedJavac {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let out = run_adapter(&input.files, &self.program, &self.scratch)?;
+        let out = run_adapter(&input.files, &input.too_deep, &self.program, &self.scratch)?;
         let failed = out.calls.iter().filter_map(|c| {
             let error = c.error.as_deref()?;
             Some(((c.file.as_str(), c.pos, c.name.as_str()), error))

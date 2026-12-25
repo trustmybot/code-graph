@@ -474,16 +474,49 @@ describe("a settings file Pyrefly cannot be given in full", () => {
     expect(note).toContain(`Pyrefly could not read its settings in ${file}: `);
   });
 
-  test.each([
-    ["mypy.ini", "[mypy\nmypy_path = libs\n"],
-    ["pyrightconfig.json", '{ "extraPaths": ["libs"]'],
-    ["pyrightconfig.json", '{ "extraPaths": "libs" }'],
-    ["tools/mypy.ini", "[mypy\nmypy_path = libs\n"],
-  ])("%s of the text %j, which Pyrefly cannot read: its answers are not used, and the note names the file", async (file, text) => {
-    environmentOf(["reqs"]);
-    const { calls, note } = await indexed(rootNames(file, text));
-    expect(goOf(calls)).toEqual(["unresolved", "unresolved"]);
-    expect(note).toContain(`Pyrefly could not read its settings in ${file}: `);
+  describe("settings for mypy or pyright that Pyrefly cannot read cost themselves alone", () => {
+    const NOTE = "Pyrefly goes on without the settings for mypy or pyright that it could not read, as it does in the repo itself, in";
+    /** Only types answer `of_typed`. */
+    const TYPED = { "app/__init__.py": "", "app/box.py": "class Box:\n    def go(self) -> None:\n        return None\n\n\ndef build():\n    return Box()\n", "app/use.py": "from app.box import build\n\n\ndef of_typed() -> None:\n    build().go()\n" };
+    const FLOAT = { mypy: "[tool.mypy]\npython_version = 3.11\n", pyright: "[tool.pyright]\npythonVersion = 3.11\n" };
+    const toTyped = { path: "app/use.py", src: "typed", state: "resolved", dst: "app/box.py" };
+
+    test.each([
+      ["pyproject.toml", FLOAT.mypy],
+      ["pyproject.toml", FLOAT.pyright],
+      ["pyproject.toml", FLOAT.pyright.replace("pyright", "basedpyright")],
+      ["mypy.ini", "[mypy\npython_version = 3.11\n"],
+      ["pyrightconfig.json", '{ "pythonVersion": 3.11 }'],
+      ["pyrightconfig.json", '{ "extraPaths": ["libs"]'],
+      ["app/mypy.ini", "[mypy\nmypy_path = libs\n"],
+    ])("%s of the text %j: the answers are kept, and the note names the file", async (file, text) => {
+      const { calls, note } = await indexed({ ...TYPED, [file]: text });
+      expect(calls.filter((c) => c.src === "typed" && c.dst !== "app/use.py")).toContainEqual(toTyped);
+      expect(note).toContain(`${NOTE} ${file}: `);
+      expect(note).not.toContain("name-based");
+    });
+
+    test("of several files the note names one and counts the others", async () => {
+      const { calls, note } = await indexed({ ...TYPED, "app/mypy.ini": "[mypy\n", "one/pyrightconfig.json": "{", "one/a.py": "x = 1\n" });
+      expect(calls).toContainEqual(toTyped);
+      expect(note).toContain(`${NOTE} `);
+      expect(note).toContain("(and those in 1 other file)");
+    });
+
+    test("no import path of the file is followed, as none is in the repo itself", async () => {
+      const { calls } = await index({ "pyrightconfig.json": '{ "extraPaths": ["libs"], "pythonVersion": 3.11 }', "libs/reqs.py": THING }, ["reqs"]);
+      expect(calls).toEqual({ reqs: "unresolved" });
+    });
+
+    test.each([
+      ["for all the code", ""],
+      ["for a part of the code", "one/"],
+    ])("nor is the folder its stubPath names, %s", async (_, dir) => {
+      environmentOf(["reqs"]);
+      const { calls, note } = await index({ [`${dir}pyrightconfig.json`]: '{ "stubPath": "stubs", "pythonVersion": 3.11 }', [`${dir}stubs/reqs/__init__.py`]: THING, "one/a.py": "x = 1\n" }, ["reqs"]);
+      expect(calls).toEqual({ reqs: "external" });
+      expect(note).toContain(`${NOTE} ${dir}pyrightconfig.json: `);
+    });
   });
 
   test("one Pyrefly does not take, as its own settings file comes first, stops nothing", async () => {

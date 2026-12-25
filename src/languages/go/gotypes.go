@@ -532,7 +532,7 @@ func (r *run) check(id string) *checked {
 			c.files = append(c.files, f)
 		}
 	}
-	// Whether the type checker reported an error as it checked.
+	// Whether the type checker reported an error as it checked, one that is left out below too.
 	reported := false
 	// The files whose function bodies this check leaves out.
 	var emptied map[string]string
@@ -556,15 +556,15 @@ func (r *run) check(id string) *checked {
 			return d.pkg, nil
 		}),
 		Error: func(err error) {
+			reported = true
 			if te, ok := err.(types.Error); ok {
 				// A file with no bodies uses none of its imports, and says so by a soft error: one that
-				// leaves every declaration as it is (types.Error, Soft).
-				if _, out := emptied[r.fset.Position(te.Pos).Filename]; out && te.Soft {
+				// leaves every declaration as it is (types.Error, Soft). It is no failure of the check.
+				if _, out := emptied[r.place(te.Pos).Filename]; out && te.Soft {
 					return
 				}
 				c.errs = append(c.errs, te)
 			}
-			reported = true
 			c.broken = true
 			r.error(err.Error())
 		},
@@ -667,6 +667,10 @@ func (r *run) checkWithout(c *checked, first string, attempt func(map[string]str
 
 // The path of a parsed file on disk.
 func (r *run) pathOf(f *ast.File) string { return r.fset.File(f.FileStart).Name() }
+
+// Where a place is on disk. A `//line` directive, as in generated code, names another file and line,
+// which the repo may not hold.
+func (r *run) place(pos token.Pos) token.Position { return r.fset.PositionFor(pos, false) }
 
 // A file with its declarations and no function bodies.
 func declarationsOf(f *ast.File) *ast.File {
@@ -774,7 +778,7 @@ func (r *run) calls(rel, abs string, f *ast.File, c *checked) ([]call, error) {
 				kind = "builtin"
 			}
 		}
-		p := r.fset.Position(at)
+		p := r.place(at)
 		var a answer
 		failure := guarded(func() { a = r.answer(ce, ident, f, c, own) })
 		if failure != "" {
@@ -859,7 +863,7 @@ func (r *run) answer(ce *ast.CallExpr, ident *ast.Ident, f *ast.File, c *checked
 			return answer{Unresolved: "a promoted method, in a package with errors", Reason: toolError}
 		}
 	}
-	at := r.fset.Position(obj.Pos())
+	at := r.place(obj.Pos())
 	rel, in := r.rel(at.Filename)
 	if !in {
 		return answer{External: what(obj)}
@@ -1079,7 +1083,7 @@ func (r *run) collectRepoTypes() {
 		if !ok || types.IsInterface(named) {
 			return
 		}
-		if _, in := r.rel(r.fset.Position(tn.Pos()).Filename); !in {
+		if _, in := r.rel(r.place(tn.Pos()).Filename); !in {
 			return
 		}
 		r.repoTypes = append(r.repoTypes, named)
@@ -1163,7 +1167,7 @@ func (r *run) implementers(ce *ast.CallExpr, c *checked) []declared {
 		if sig, _ := fn.Type().(*types.Signature); sig == nil || sig.Recv() == nil || types.IsInterface(sig.Recv().Type()) {
 			continue
 		}
-		at := r.fset.Position(fn.Pos())
+		at := r.place(fn.Pos())
 		rel, in := r.rel(at.Filename)
 		if !in {
 			continue
