@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::spawn::once_written;
+
 /// Why a tool of a stopped build is not started, and why its build gives no answer.
 pub const STOPPED: &str = "stopped, as the program was interrupted or the build beside it failed";
 
@@ -196,8 +198,14 @@ pub struct RunningTool {
     ended_by_adapter: bool,
 }
 
-/// Starts `command` as a tool of this thread's run; refused once the run is stopped.
+/// Starts `command` as a tool of this thread's run; refused once the run is stopped. Nothing is
+/// locked while it waits for a program still being written, so a stop or another start goes on.
 pub fn start(command: &mut Command) -> std::io::Result<RunningTool> {
+    once_written(|| start_now(command))
+}
+
+/// One try of [`start`].
+fn start_now(command: &mut Command) -> std::io::Result<RunningTool> {
     let mut running = locked(&RUNNING);
     if stopped() {
         return Err(Error::new(ErrorKind::Interrupted, STOPPED));

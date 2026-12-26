@@ -244,20 +244,27 @@ pub fn choose_python_tool(
     } else {
         String::new()
     };
-    let has_pyrefly = set_pyrefly || user_copy(pyrefly().copy(), places).is_some();
-    let has_ty = set_ty || user_copy(ty().copy(), places).is_some();
-    let install_choice = |found: &str| match astral_sign(places, repo) {
-        Some(sign) => (ty(), sign),
-        None => (pyrefly(), format!("no {found} found")),
+    // Here the settings name both or neither; both named, neither is asked for its version.
+    let users = |tool: &dyn LanguageTool| match set_pyrefly {
+        true => Ok(None),
+        false => user_copy(tool.copy(), places),
+    };
+    let (user_pyrefly, user_ty) = (users(pyrefly()), users(ty()));
+    let has_pyrefly = set_pyrefly || matches!(user_pyrefly, Ok(Some(_)));
+    let has_ty = set_ty || matches!(user_ty, Ok(Some(_)));
+    // Why a tool is not used: a copy that is there and does not run is never "not found".
+    let unused = |name: &str, copy: &Result<Option<String>, String>| match copy {
+        Err(fails) => fails.clone(),
+        Ok(_) => format!("{name} not found"),
     };
     match (has_pyrefly, has_ty) {
         (true, false) => PythonChoice {
             tool: pyrefly(),
-            why: format!("ty not found{named}"),
+            why: unused("ty", &user_ty),
         },
         (false, true) => PythonChoice {
             tool: ty(),
-            why: format!("Pyrefly not found{named}"),
+            why: unused("Pyrefly", &user_pyrefly),
         },
         (true, true) => {
             let configured = |signs: &RepoSigns| repo.and_then(|repo| repo_sign(repo, signs));
@@ -276,7 +283,10 @@ pub fn choose_python_tool(
                     } else {
                         "neither"
                     };
-                    let (tool, why) = install_choice("uv or ruff");
+                    let (tool, why) = match astral_sign(places, repo) {
+                        Some(sign) => (ty(), sign),
+                        None => (pyrefly(), "no uv or ruff found".to_string()),
+                    };
                     PythonChoice {
                         tool,
                         why: format!(
@@ -287,14 +297,30 @@ pub fn choose_python_tool(
             }
         }
         (false, false) => {
-            let (tool, why) = install_choice("Pyrefly, ty, uv or ruff");
+            let mut why = Vec::new();
+            let mut absent = Vec::new();
+            for (name, copy) in [("Pyrefly", user_pyrefly), ("ty", user_ty)] {
+                match copy {
+                    Err(fails) => why.push(fails),
+                    Ok(_) => absent.push(name),
+                }
+            }
+            let sign = astral_sign(places, repo);
+            if sign.is_none() {
+                absent.extend(["uv", "ruff"]);
+            }
+            if let Some((last, others)) = absent.split_last() {
+                why.push(if others.is_empty() {
+                    format!("no {last} found")
+                } else {
+                    format!("no {} or {last} found", others.join(", "))
+                });
+            }
+            let tool = if sign.is_some() { ty() } else { pyrefly() };
+            why.extend(sign);
             PythonChoice {
                 tool,
-                why: if why.starts_with("no ") {
-                    why
-                } else {
-                    format!("no Pyrefly or ty found; {why}")
-                },
+                why: why.join("; "),
             }
         }
     }
@@ -946,6 +972,38 @@ mod choice_tests {
             chosen(&m.choose()),
             ("Pyrefly", "no Pyrefly, ty, uv or ruff found")
         );
+    }
+
+    #[test]
+    fn a_user_copy_that_cannot_start_is_named_with_why_and_never_as_not_found() {
+        let m = Machine::new();
+        // Run by a folder, which no system permits.
+        let broken = |program: &str| {
+            let file = m.program("bin", program, "");
+            std::fs::write(&file, "#!/\n").unwrap();
+            format!(
+                "the `{program}` at {file} does not run (EACCES: permission denied, posix_spawn '{file}')"
+            )
+        };
+        let pyrefly = broken("pyrefly");
+        m.program("bin", "ty", "ty 1.5.0");
+        assert_eq!(chosen(&m.choose()), ("ty", pyrefly.as_str()));
+        std::fs::remove_file(m.at("bin").join("ty")).unwrap();
+        let why = format!("{pyrefly}; no ty, uv or ruff found");
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", why.as_str()));
+        let ty = broken("ty");
+        let why = format!("{pyrefly}; {ty}; no uv or ruff found");
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", why.as_str()));
+        m.program("bin", "uv", "uv 1.0.0");
+        let choice = m.choose();
+        assert_eq!(choice.tool.name(), "ty");
+        assert!(
+            choice.why.starts_with(&format!("{pyrefly}; {ty}; ")) && !choice.why.contains("found;"),
+            "{}",
+            choice.why
+        );
+        m.program("bin", "pyrefly", "pyrefly 1.5.3");
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", ty.as_str()));
     }
 
     #[test]

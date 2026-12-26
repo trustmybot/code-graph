@@ -359,21 +359,29 @@ fn command(program: &str, env: &Env, more: &[(&str, &str)], folder: Option<&Path
 /// settings files of the folder it starts in and of each above it, so `rustc` is asked in the state
 /// folder `state_dir`, above the run's scratch folder, and answers with the toolchain the run uses;
 /// where no scratch folder can be, in its own folder. It has the tool's environment. No rustc: one
-/// line, `toolchain: none`.
+/// line, `toolchain: none`; one that is there and cannot start: one line, `toolchain: does not run`
+/// with why.
 pub fn rust_toolchain(env: &Env, state_dir: &str) -> Vec<String> {
     let program = toolchain_program(env, "rustc");
     let folder = folder_to_ask_in(state_dir);
-    let ask = |args: &[&str]| {
-        output_of(command(&program, env, &[], folder.as_deref()).args(args))
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let run = |args: &[&str]| {
+        output_of(command(&program, env, &[], folder.as_deref()).args(args)).map(|out| {
+            match out.status.success() {
+                true => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                false => String::new(),
+            }
+        })
     };
-    let Some(version) = ask(&["--version"]).filter(|v| !v.is_empty()) else {
-        return vec!["toolchain: none".to_string()];
+    let version = match run(&["--version"]) {
+        Ok(version) if !version.is_empty() => version,
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            let why = spawn_failure(&program, &error);
+            return vec![format!("{TOOLCHAIN_DOES_NOT_RUN} ({why})")];
+        }
+        _ => return vec!["toolchain: none".to_string()],
     };
     let mut lines = vec![format!("toolchain: {version}")];
-    let root = ask(&["--print", "sysroot"]).unwrap_or_default();
+    let root = run(&["--print", "sysroot"]).unwrap_or_default();
     if root.is_empty() {
         lines.push("sysroot: none".to_string());
         return lines;
@@ -558,6 +566,9 @@ fn capped(reason: String) -> String {
     }
 }
 
+/// The start of the toolchain's line when `rustc` is there and cannot start; why follows.
+const TOOLCHAIN_DOES_NOT_RUN: &str = "toolchain: does not run";
+
 /// Said after a failure's reason when no Rust toolchain is found.
 const NO_TOOLCHAIN_HINT: &str = "; cargo and rustc were not found, so rust-analyzer cannot load the crate: install Rust (https://rustup.rs) and index again";
 
@@ -628,7 +639,8 @@ const SCRATCH_REPO: &str = "repo";
 
 /// Runs rust-analyzer on the repo's files at the commit, written to the scratch folder `scratch`
 /// with Cargo's manifests: `scip` and `diagnostics` in each workspace's folder. When a run fails,
-/// `toolchain` (asked at most once) tells whether to add that no Rust toolchain was found.
+/// `toolchain` (asked at most once) tells whether to add that no Rust toolchain was found, or that
+/// the one there cannot start.
 pub fn run_rust_analyzer(
     scratch: &Path,
     input: &ToolInput,
@@ -636,15 +648,21 @@ pub fn run_rust_analyzer(
     env: &Env,
     toolchain: &dyn Fn() -> Vec<String>,
 ) -> Result<RustAnalyzerOutput, String> {
-    let mut hint: Option<&str> = None;
+    let mut hint: Option<String> = None;
     let mut hint_on_failure = || {
-        *hint.get_or_insert_with(|| {
-            if toolchain().iter().any(|l| l == "toolchain: none") {
-                NO_TOOLCHAIN_HINT
-            } else {
-                ""
+        hint.get_or_insert_with(|| {
+            let lines = toolchain();
+            if lines.iter().any(|l| l == "toolchain: none") {
+                return NO_TOOLCHAIN_HINT.to_string();
             }
+            let why = lines
+                .iter()
+                .find_map(|l| l.strip_prefix(TOOLCHAIN_DOES_NOT_RUN));
+            why.map_or_else(String::new, |why| {
+                format!("; rustc does not run{why}, so rust-analyzer cannot load the crate")
+            })
         })
+        .clone()
     };
     let repo = scratch.join(SCRATCH_REPO);
     std::fs::create_dir(&repo).map_err(|e| e.to_string())?;
@@ -981,6 +999,46 @@ mod tests {
         let env = Env::from([("RUSTC".to_string(), rustc.program.clone())]);
         assert_eq!(rust_toolchain(&env, "")[0], "toolchain: rustc 1.92.0");
         rustc.assert_started_in_own_folder(2);
+    }
+
+    #[test]
+    fn a_rustc_that_cannot_start_is_told_from_one_that_is_not_there() {
+        let rustc = crate::spawn::recorder::Recorder::new("rustc-broken", "");
+        // Run by a folder, which no system permits.
+        std::fs::write(&rustc.program, "#!/\n").unwrap();
+        let env = Env::from([("RUSTC".to_string(), rustc.program.clone())]);
+        let why = format!(
+            "(EACCES: permission denied, posix_spawn '{}')",
+            rustc.program
+        );
+        let lines = rust_toolchain(&env, "");
+        assert_eq!(lines, [format!("toolchain: does not run {why}")]);
+        let gone = Env::from([("RUSTC".to_string(), "/nowhere/rustc".to_string())]);
+        assert_eq!(rust_toolchain(&gone, ""), ["toolchain: none"]);
+        let input = ToolInput {
+            files: vec![("src/lib.rs".to_string(), String::new())],
+            configs: vec![("Cargo.toml".to_string(), "[package]\n".to_string())],
+            read: &|_| None,
+            nodes: vec![],
+            calls: vec![],
+            fields: None,
+            accesses: None,
+        };
+        let own = crate::scratch::testing::PrivateFolder::new("broken-rustc");
+        let failed = |toolchain: &dyn Fn() -> Vec<String>| {
+            let scratch = own.place().make().unwrap();
+            run_rust_analyzer(scratch.path(), &input, "/nowhere/ra", &env, toolchain)
+                .unwrap()
+                .failed
+                .remove(0)
+        };
+        let told = failed(&|| lines.clone());
+        assert!(
+            told.contains(&format!("; rustc does not run {why}")),
+            "{told}"
+        );
+        assert!(!told.contains("not found"), "{told}");
+        assert!(failed(&|| rust_toolchain(&gone, "")).contains("rustc were not found"));
     }
 
     /// rustup's way to choose: the nearest `rust-toolchain` file, from the folder it starts in up.

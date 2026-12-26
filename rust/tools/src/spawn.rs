@@ -10,8 +10,13 @@
 //! a failed `spawn` or `spawnSync`, which names the system's error code, its description and the
 //! program. Every adapter words a failed start with this one helper, so both halves give the same
 //! reason.
+//!
+//! A program written a moment ago may be refused for a moment ([`once_written`]); every start waits
+//! that moment out.
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use crate::kit::{PATH_DELIMITER, SEP, on_path};
 
@@ -19,6 +24,33 @@ use crate::kit::{PATH_DELIMITER, SEP, on_path};
 /// code. The repo's own files decide, whoever runs the command. No other tool reads it, so it is
 /// removed from every start, here where all starts pass.
 const PYREFLY_CONFIG_VARIABLE: &str = "PYREFLY_CONFIG";
+
+/// How long a start waits for a program still open for writing.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(1);
+
+/// The longest wait between two tries of such a start.
+const LONGEST_PAUSE: Duration = Duration::from_millis(50);
+
+/// What `start` gives, tried again for at most [`WRITTEN_WITHIN`] while the system refuses it
+/// because the program's file is open for writing (ETXTBSY, on Linux); then that refusal. Whoever
+/// wrote the file may have closed it: a process another thread began in the meantime holds a copy
+/// of the open file until it runs its own program. Any other error is given at once.
+pub(crate) fn once_written<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let began = Instant::now();
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match start() {
+            Err(error)
+                if error.kind() == ErrorKind::ExecutableFileBusy
+                    && began.elapsed() < WRITTEN_WITHIN =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(LONGEST_PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
 
 /// A path made absolute against the caller's working folder.
 pub fn absolute(path: &str) -> String {
@@ -113,6 +145,7 @@ fn code_of(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
         12 => Some(("ENOMEM", "not enough memory")),
         13 => Some(("EACCES", "permission denied")),
         20 => Some(("ENOTDIR", "not a directory")),
+        26 => Some(("ETXTBSY", "text file is busy")),
         _ => None,
     }
 }
@@ -121,7 +154,7 @@ fn code_of(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
 /// "Executable not found in $PATH"; any other failure names the code, its description and the
 /// program, as `posix_spawn` reports it.
 pub fn spawn_failure(program: &str, error: &std::io::Error) -> String {
-    if error.kind() == std::io::ErrorKind::NotFound && !program.contains('/') {
+    if error.kind() == ErrorKind::NotFound && !program.contains('/') {
         return format!("Executable not found in $PATH: \"{program}\"");
     }
     match code_of(error) {
@@ -248,6 +281,85 @@ mod tests {
         for program in ["/nowhere/at/all", "code-graph-no-such-program"] {
             assert_eq!(words(program), failure(program));
         }
+    }
+
+    /// The system's refusal of a program open for writing.
+    #[cfg(unix)]
+    fn busy() -> std::io::Error {
+        std::io::Error::from_raw_os_error(libc::ETXTBSY)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_start_refused_while_its_program_is_written_is_tried_again_until_it_starts() {
+        let mut tries = 0;
+        let started = once_written(|| {
+            tries += 1;
+            if tries < 4 {
+                Err(busy())
+            } else {
+                Ok("started")
+            }
+        });
+        assert_eq!((started.unwrap(), tries), ("started", 4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_written_past_the_bound_is_refused_by_that_cause() {
+        let began = Instant::now();
+        let error = once_written(|| Err::<(), _>(busy())).unwrap_err();
+        assert!(began.elapsed() >= WRITTEN_WITHIN);
+        for program in ["/bin/tool", "tool"] {
+            assert_eq!(
+                spawn_failure(program, &error),
+                format!("ETXTBSY: text file is busy, posix_spawn '{program}'")
+            );
+        }
+    }
+
+    #[test]
+    fn a_start_that_fails_for_another_reason_is_not_tried_again() {
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            let mut tries = 0;
+            let error = once_written(|| {
+                tries += 1;
+                Err::<(), _>(std::io::Error::from(kind))
+            });
+            assert_eq!((error.unwrap_err().kind(), tries), (kind, 1));
+        }
+    }
+
+    /// The condition itself: the file is held open for writing while it is started. Only a system
+    /// that refuses such a start, as Linux does, can show it; macOS allows it.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_held_open_for_writing_starts_once_it_is_closed() {
+        use crate::running::output_of;
+        let tool = recorder::Recorder::new("held-open", "echo ran");
+        let hold = || {
+            let mut open = std::fs::OpenOptions::new();
+            open.append(true).open(&tool.program).unwrap()
+        };
+        let start = || output_of(&mut command_in_own_folder(&tool.program));
+        let held = hold();
+        let Err(error) = start() else {
+            eprintln!("skipped: this system starts a program that is open for writing");
+            return;
+        };
+        assert_eq!(
+            spawn_failure(&tool.program, &error),
+            format!("ETXTBSY: text file is busy, posix_spawn '{}'", tool.program)
+        );
+        drop(held);
+        let held = hold();
+        let closes = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        assert_eq!(start().unwrap().stdout, b"ran\n");
+        closes.join().unwrap();
+        tool.assert_started_in_own_folder(1);
     }
 
     #[test]
