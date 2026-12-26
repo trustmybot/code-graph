@@ -271,8 +271,8 @@ A host calls the same as `exportKnowledge(db)` and `importKnowledge(db, actor, t
 same groups as the commands, listed in this order, each tool's group in its `_meta["trustmybot/group"]`:
 
 - `planning`: `code_graph_map`, `code_graph_find`, `code_graph_scope` (the lead), `code_graph_stats`,
-  `code_graph_impact`, `code_graph_tests_for`, and `code_graph_area_list` and `code_graph_concept_list`
-  when the graph holds areas or concepts.
+  `code_graph_impact`, `code_graph_tests_for`, `code_graph_area_list` and `code_graph_concept_list`; the
+  last two say so when no area or no concept is declared.
 - `coding`: `code_graph_symbol` (the lead), `code_graph_duplicates`, and `code_graph_edges`, which
   compares areas and says so when none are declared.
 - `debugging-review`: `code_graph_path` (the lead), `code_graph_unresolved`, `code_graph_dead`.
@@ -308,7 +308,7 @@ From a checkout, use `"command": "node"` with `"args": ["/path/to/code-graph/bin
 A host that runs its own MCP server, such as tmb, serves the same tools without starting
 `code-graph mcp`: a `GraphSession` answers its `tools/list` with `listTools()` and its
 `tools/call` with `call(name, arguments)`. `listTools()` is the list `code-graph mcp` serves,
-`code_graph_area_list` and `code_graph_concept_list` only when the graph holds areas or concepts; `call()` returns the MCP `CallToolResult`,
+the same for every graph; `call()` returns the MCP `CallToolResult`,
 a fixable failure as `isError` with what to do. The tool descriptions are the tools' documentation.
 Every tool listed carries `annotations.readOnlyHint: true`; a host that must serve read tools only
 should filter `listTools()` on `annotations.readOnlyHint`, so a tool added later that writes is left

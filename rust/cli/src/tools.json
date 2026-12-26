@@ -3,7 +3,6 @@
     "name": "code_graph_map",
     "title": "Map the repo",
     "group": "planning",
-    "listedWhen": null,
     "description": "Show the repo's directories and files from the code graph, with summaries and symbol counts. Use it when you start on a repo, for an overview before reading files. Returns JSON: the directories under path to depth, each with its files, and whether the list was cut short. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
@@ -27,7 +26,6 @@
     "name": "code_graph_find",
     "title": "Find code",
     "group": "planning",
-    "listedWhen": null,
     "description": "Find where something lives: a symbol by name, a file or folder by its name or the end of its path (case ignored), or words in names, docs and summaries, each word also by its other endings (closing finds close). Exact matches come first, a settings key's full path and a file's name without extension included, then matches of every word, then of any word; in each, product code comes before test code. Use it when you know a name or a topic, instead of searching files. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
@@ -67,7 +65,6 @@
     "name": "code_graph_symbol",
     "title": "Look up a symbol",
     "group": "coding",
-    "listedWhen": null,
     "description": "Look up a symbol, or a file by path, in the code graph: definition, callers or importers, calls and tests; references link only on proof. Possible (unproven) calls, such as to an override, are listed apart as possibleCallers and possibleCallees, labelled \"possible, 1 of N\". tableReaders lists the symbols that read a table it writes, with the table's name. settingsRead lists the keys it reads, with file and line. settingReaders lists the readers of a setting or a key below it. A name with no definition that the project calls, such as a library function, returns its callers as callsTo, grouped by call state. testsThrough lists the tests that reach it by running a script in its own process, or that read the file as text; with no test, notFollowed names the test files that load a module by a path the graph could not follow. Use it when you are about to change a symbol, to see what may break. Returns JSON: one card per symbol of that name, and how many more share it; leftOut counts the selectors and settings keys of that name left out when code has it, which their file as path reaches.",
     "inputSchema": {
       "type": "object",
@@ -92,7 +89,6 @@
     "name": "code_graph_scope",
     "title": "Draft a change's scope",
     "group": "planning",
-    "listedWhen": null,
     "description": "Draft a change's scope from an objective and anchors: files and why, their tests, and the concepts anchored there, each a business rule or workflow. It widens what it finds by callers, importers and tests, and by the file that defines a table it writes, or reads when the objective names the table, giving defines:<table> as the why. An anchor is a symbol, a file or a folder, which stands for every file under it. Use it when you plan a change, instead of reading files. Returns JSON: files and tests with why each is in scope, anchors not found, how many files of large folders were not widened, and concepts.",
     "inputSchema": {
       "type": "object",
@@ -141,7 +137,6 @@
     "name": "code_graph_stats",
     "title": "Show the code graph's stats",
     "group": "planning",
-    "listedWhen": null,
     "description": "Show what the code graph holds: the commit it was built from, its counts of files, symbols and references, its languages, its calls by state and its notes. Use it when you need to judge how far to trust the graph's answers for this repo. Returns text, as `code-graph stats` prints it. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
@@ -154,7 +149,6 @@
     "name": "code_graph_unresolved",
     "title": "List unresolved calls",
     "group": "debugging-review",
-    "listedWhen": null,
     "description": "List the project's unresolved calls, those the graph could not prove go to the project or outside it, grouped by the reason the language's tool gave or by the called name, with counts and sample call sites. Use it when you need to tell a defect of the graph from an expected miss, such as a dynamic import or a runtime global, without a name to start from. Returns JSON: one page of groups, the most calls first, each with its count, its top names or its reasons, and its first 5 call sites (more with sites) with how many more; and the total groups and calls. To debug or review, code_graph_path shows how one symbol reaches another.",
     "inputSchema": {
       "type": "object",
@@ -226,7 +220,6 @@
     "name": "code_graph_duplicates",
     "title": "List duplicate symbols",
     "group": "coding",
-    "listedWhen": null,
     "description": "List named symbols that look like copies: the same short name defined in two or more files (functions and methods as one family), or the same signature once parameter names are set aside, such as `(value: unknown): value is Record<string, unknown>` under several names. Use it when you scope removing duplicated helpers without knowing their names. Returns JSON: groups, name groups first; in each, identical bodies of 3 or more lines across files lead, the most duplicated lines first, then the rest by count; each with its key, count, how many members share a body (sameBody), its lines (bodyLines), members (qualified name, kind, file, lines) and how many more; the total and how many groups are past this page. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
     "inputSchema": {
       "type": "object",
@@ -293,7 +286,6 @@
     "name": "code_graph_dead",
     "title": "List dead code",
     "group": "debugging-review",
-    "listedWhen": null,
     "description": "List dead code without knowing a name first: production functions, methods and classes nothing references (unused), those only test code reaches (test-only; testOnlyLeftOut counts those it would list if unresolved same-name uses were ignored, and that no list has with them), exported ones used only in their own file (file-local), and tables the repo creates and production code reads but never writes (unwritten-table; unwrittenTablesHeldBack counts those not listed because production code writes a table whose name it makes at run time). unusedLeftOut counts the same for unused: methods that implement an interface's or an abstract one. outsideBaseLeftOut counts the TypeScript and JavaScript methods left out because a base class outside the repo may call them. Types, interfaces and test code are never listed; entry points are. Each row has lineCount and reachability: unused, re-export-only (unused, but a file re-exports it), test-only, test-only-chain (production code uses it, but tests alone reach every such user) or production; and it counts the unresolved calls that share its short name: the higher the count, the likelier a call the graph could not prove reaches it, a false positive. Use it when you prepare a cleanup or a review, to find unused or test-only code. Returns JSON: totals per list, totalLineCount over every matching row, a line two rows share counted once, and a page of rows, each list surest first. To debug or review, code_graph_path shows how one symbol reaches another.",
     "inputSchema": {
       "type": "object",
@@ -352,7 +344,6 @@
     "name": "code_graph_impact",
     "title": "List a change's impact",
     "group": "planning",
-    "listedWhen": null,
     "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. A caller or a test with through runs a script in its own process, or reads the file as text: no call. With include_possible, callers reached only through possible (unproven) calls are listed apart as possibleCallers, labelled, and never counted in callers. Use it when you size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers and of tests, nearest first, each with its total and how many more follow (more, testMore, possibleTestMore); or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
@@ -399,7 +390,6 @@
     "name": "code_graph_tests_for",
     "title": "List the tests for a change",
     "group": "planning",
-    "listedWhen": null,
     "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it when you have made a change, to pick the tests to run instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names; through marks a test that runs a script in its own process or reads the file as text, which is no call; when a symbol has no test, notFollowed names the test files that load a module by a path the graph could not follow, which may test it. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
@@ -427,7 +417,6 @@
     "name": "code_graph_path",
     "title": "List call paths",
     "group": "debugging-review",
-    "listedWhen": null,
     "description": "List the call paths from one symbol to another over proven calls and constructions, shortest first, at most 10, each as its symbols with file, line and the line of each call. With no path within max_depth calls, says so and gives the cap. Use it when you need to learn how a request reaches a function, or to check that one part does not reach another, without reading the code between. Returns JSON: from, to, the paths and whether more were cut; or the names that matched no single symbol.",
     "inputSchema": {
       "type": "object",
@@ -464,7 +453,6 @@
     "name": "code_graph_area_list",
     "title": "List the repo's areas",
     "group": "planning",
-    "listedWhen": "areas",
     "description": "List the repo's areas, the named parts files belong to, with patterns, the symbols each holds by name, file counts and whether each still matches, a symbol no longer in the code marked gone, and the files in no area. Use it when you need the repo's parts, or the names the area fields of find and scope take. Returns JSON: the areas, and the unplaced files' count and first files. code_graph_edges shows the calls and imports between areas. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
@@ -484,7 +472,6 @@
     "name": "code_graph_edges",
     "title": "List calls and imports between areas",
     "group": "coding",
-    "listedWhen": null,
     "description": "List the calls and imports that cross from one area (a module, package or layer) into another. Use it when you check a module boundary or dependency rule, look for cross-module imports, or need to know which parts depend on which. With from and to: the file pairs, each with its count and sample edges. With one of them: the counts to or from each other area, files in no area as null. With neither: the counts between every pair. imports, from_code_type and to_code_type narrow each of these, such as to the test files of one area that load code of another; each sample import says in typeOnly whether it is type-only. Only resolved edges count, and those inside one area are left out. Returns JSON: the pairs or rows, most first, paged by limit and offset, with their totals. It needs areas; with none declared, it says so. While coding, code_graph_symbol shows one symbol's callers, calls and tests before you change it.",
     "inputSchema": {
       "type": "object",
@@ -552,7 +539,6 @@
     "name": "code_graph_concept_list",
     "title": "List the code graph's concepts",
     "group": "planning",
-    "listedWhen": "concepts",
     "description": "List the code graph's concepts, or read one by name. A concept is a business rule or workflow, with the code that carries it out. Use it when you need to learn how something moves through the code, or what must always hold, before changing it. Returns JSON: each concept with its body, anchors, design page and whether they still exist, and total, more and nextOffset to page. Survey them with names_only, or find those anchored in a path or area. With gaps, list the files no concept anchors, or the anchors no product code calls, each a lead to check. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
@@ -608,7 +594,6 @@
     "name": "code_graph_diff",
     "title": "Diff two versions by symbol",
     "group": "debugging-review",
-    "listedWhen": null,
     "annotations": {
       "readOnlyHint": false,
       "destructiveHint": false,

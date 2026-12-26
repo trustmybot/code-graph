@@ -1169,6 +1169,9 @@ pub fn concept_list_lines(answer: &Value) -> Vec<String> {
     if answer.get("files").is_some() {
         let files = list(answer, "files");
         lines.push(format!("Files with no concept: {}", text(answer, "total")));
+        if truthy(answer.get("note")) {
+            lines.push(text(answer, "note"));
+        }
         lines.extend(
             files
                 .iter()
@@ -1201,7 +1204,9 @@ pub fn concept_list_lines(answer: &Value) -> Vec<String> {
         lines.push(text(answer, "note"));
     } else {
         let concepts = list(answer, "concepts");
-        if concepts.is_empty() {
+        if truthy(answer.get("note")) {
+            lines.push(text(answer, "note"));
+        } else if concepts.is_empty() {
             lines.push("No concepts.".to_string());
         }
         for concept in concepts {
@@ -1299,11 +1304,8 @@ pub fn area_list_lines(answer: &Value) -> Vec<String> {
             ));
         }
     }
-    if areas.iter().all(|area| truthy(area.get("builtin"))) {
-        lines.push(
-            "No area is declared; add one with `code-graph area set <name> --purpose <text> --include <glob>`."
-                .to_string(),
-        );
+    if truthy(answer.get("note")) {
+        lines.push(text(answer, "note"));
     }
     let unplaced = answer.get("unplaced").unwrap_or(&Value::Null);
     let files = list(unplaced, "files");

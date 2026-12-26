@@ -24,7 +24,7 @@ use code_graph_read::GraphCache;
 use code_graph_read::{
     self as read, AreaEdgesOptions, ConceptPageOptions, DeadCodeOptions, DuplicatesOptions,
     GraphError, ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list,
-    concepts, dead_code, duplicates, js_json, text as lines, unresolved,
+    dead_code, duplicates, js_json, text as lines, unresolved,
 };
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -47,7 +47,7 @@ const PROTOCOL_VERSIONS: [&str; 5] = [
 /// The tools' groups in the order they are listed.
 const TOOL_GROUPS: [&str; 3] = ["planning", "coding", "debugging-review"];
 
-/// Each tool, in the order they are listed: name, group, when it is listed, its
+/// Each tool, in the order they are listed: name, group, its
 /// description with its group lead's pointer, and its input schema. tests/unit/native compares this
 /// file with `TOOLS`, so the two cannot drift.
 const TOOLS_JSON: &str = include_str!("tools.json");
@@ -57,7 +57,6 @@ pub struct Tool {
     pub name: String,
     title: String,
     group: String,
-    listed_when: Option<String>,
     description: String,
     input_schema: Value,
     /// tools.json's `annotations`, when the tool overrides `READ_ONLY_ANNOTATIONS`.
@@ -100,7 +99,6 @@ pub static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             name: item["name"].as_str().unwrap_or_default().to_string(),
             title: item["title"].as_str().unwrap_or_default().to_string(),
             group: item["group"].as_str().unwrap_or_default().to_string(),
-            listed_when: item["listedWhen"].as_str().map(str::to_string),
             description: item["description"].as_str().unwrap_or_default().to_string(),
             input_schema: item["inputSchema"].clone(),
             annotations: item.get("annotations").filter(|v| v.is_object()).cloned(),
@@ -303,30 +301,21 @@ pub fn area_answer(area: Value) -> Value {
 }
 
 /// Every area as `area_answer` gives it and the files of the layer in none, at most `unplaced`
-/// listed, 50 when absent: what code_graph_area_list and `code-graph area list` answer.
+/// listed, 50 when absent: what code_graph_area_list and `code-graph area list` answer. With only
+/// the built-in areas, a `note` says that none is declared.
 pub fn area_list_answer(read: &GraphRead, unplaced: Option<f64>) -> Result<Value, LookupError> {
-    let areas: Vec<Value> = area_list::list_areas_of(&read.graph)?
+    let areas = area_list::list_areas_of(&read.graph)?;
+    let declared = areas.iter().any(|area| !area.builtin);
+    let areas: Vec<Value> = areas
         .into_iter()
         .map(|area| area_answer(json!(area)))
         .collect();
     let files = area_list::unplaced_files(&read.graph, &read.layer, unplaced)?;
-    Ok(json!({ "areas": areas, "unplaced": files }))
-}
-
-/// Whether the graph holds an area of its own, not only the built-in ones.
-fn has_own_areas(read: &GraphRead) -> Result<bool, String> {
-    let areas = to_value(area_list::list_areas_of(&read.graph).map_err(|e| e.message)?)?;
-    Ok(areas.as_array().is_some_and(|areas| {
-        areas
-            .iter()
-            .any(|area| area["builtin"] != Value::Bool(true))
-    }))
-}
-
-fn has_concepts(read: &GraphRead) -> Result<bool, String> {
-    Ok(!concepts::list_concepts(&read.graph, None)
-        .map_err(|e| e.message)?
-        .is_empty())
+    let mut answer = json!({ "areas": areas, "unplaced": files });
+    if !declared {
+        answer["note"] = json!(area_list::NO_AREAS_NOTE);
+    }
+    Ok(answer)
 }
 
 fn areas_of(input: &Map<String, Value>) -> read::AreaOptions {
@@ -622,34 +611,11 @@ impl Session {
         Ok(result)
     }
 
-    /// The names of the tools listed now; with no graph to read, those for every graph.
-    fn listed_now(&self) -> Result<Vec<&'static Tool>, String> {
-        let always = || {
-            TOOLS
-                .iter()
-                .filter(|tool| tool.listed_when.is_none())
-                .collect()
-        };
-        let Ok(held) =
-            self.with_read(|read| Ok::<_, String>((has_own_areas(read)?, has_concepts(read)?)))
-        else {
-            return Ok(always());
-        };
-        let (areas, concepts) = held?;
-        Ok(TOOLS
-            .iter()
-            .filter(|tool| match tool.listed_when.as_deref() {
-                None => true,
-                Some("areas") => areas,
-                Some("concepts") => concepts,
-                Some(_) => false,
-            })
-            .collect())
-    }
-
-    /// `listTools()`: the tools to list, ordered by group, each with its group in `_meta`.
+    /// `listTools()`: every tool, ordered by group, each with its group in `_meta`. What the graph
+    /// holds never changes the list: many clients read it once, and a host may serve one list for
+    /// several repos. A tool with nothing to answer from says so in its answer.
     pub fn list_tools(&self) -> Result<Value, String> {
-        let mut listed = self.listed_now()?;
+        let mut listed: Vec<&Tool> = TOOLS.iter().collect();
         let rank = |tool: &Tool| {
             TOOL_GROUPS
                 .iter()
@@ -1019,7 +985,11 @@ mod tests {
         let session = super::Session::new("/nowhere".into(), super::Source::default());
         let listed = session.list_tools().unwrap();
         let tools = listed["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|t| t["name"] == "code_graph_diff"));
+        assert_eq!(
+            tools.len(),
+            TOOLS.len(),
+            "every tool is listed, with no graph too"
+        );
         for tool in tools {
             let expected = if tool["name"] == "code_graph_diff" {
                 json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false })

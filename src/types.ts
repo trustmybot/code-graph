@@ -992,6 +992,8 @@ export type ConceptPaging = {
   more: number;
   /** Left out on the last page. */
   nextOffset?: number;
+  /** That no concept is declared, and the command that declares one; left out when the graph has one. */
+  note?: string;
 };
 /** What a page of concepts is asked: those anchored in both `path` and `area`, when given. */
 export type ConceptPageOptions = {
@@ -1014,7 +1016,7 @@ export type UncalledAnchors = ConceptPaging & {
   anchors: UncalledAnchor[];
   /** The anchors not judged: on a file, gone from the graph, test code or of a kind the dead-code listing never has, or counted there since an unproven use may reach them. */
   notJudged: { files: number; gone: number; otherKinds: number; unproven: number };
-  /** That a row is a lead to check, not proof. */
+  /** That a row is a lead to check, not proof; with no concept declared, that none is. */
   note: string;
 };
 /**
@@ -1597,13 +1599,8 @@ export declare class GraphSession {
   readonly repo: string;
   readonly source: GraphSource;
   constructor(repo: string, source?: GraphSource);
-  /**
-   * The tools to list: those for every graph, and those whose part the repo's graph holds now, such as its concepts;
-   * ordered by group, each tool's group in `_meta` under TOOL_GROUP_KEY.
-   */
+  /** The tools to list: every tool, whatever the repo's graph holds, ordered by group, each tool's group in `_meta` under TOOL_GROUP_KEY. */
   listTools(): Tool[];
-  /** The names of the tools listed now; with no graph to read, those for every graph. */
-  private listedNow;
   /** The answer of the tool `name` to `args`: the MCP `CallToolResult`, a fixable failure as `isError` with what to do. */
   call(name: string, args: Record<string, unknown> | undefined, options?: CallOptions): Promise<CallToolResult>;
 }
@@ -1637,8 +1634,6 @@ export type ReadTool = {
   group: ToolGroup;
   description: string;
   inputSchema: InputSchema;
-  /** Listed only when this holds of the graph, such as a graph that holds concepts; always listed when absent. */
-  listedWhen?: (db: Database) => boolean;
   /** Answers from the graph `read`, inside one read transaction, for the checked input. */
   answer(read: GraphRead, input: Record<string, unknown>): ToolAnswer;
 };

@@ -7,6 +7,9 @@ use std::collections::HashSet;
 /// How many unplaced files `unplacedFiles` lists when no limit is given.
 const DEFAULT_UNPLACED_LIMIT: f64 = 50.0;
 
+/// What the list says when the graph has no area but the built-in ones.
+pub const NO_AREAS_NOTE: &str = "No area is declared; add one with `code-graph area set <name> --purpose <text> --include <glob>`.";
+
 /// A function or a class an area holds by name, with whether the last re-check found it.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]

@@ -23,6 +23,9 @@ const GAP_ANCHORS: &str = "anchors";
 /// What a list of anchors without a product caller says of its rows, as the dead-code listing does.
 const LEAD: &str = "A row is a lead to check, not proof: the graph links a call only on proof, so an entry point, a handler a framework calls or a function reached through a call it could not prove is listed too. The higher unresolvedSameName, the likelier a false positive.";
 
+/// What an answer says when no concept is declared: an empty list alone reads like a repo with none to find.
+pub const NO_CONCEPTS_NOTE: &str = "No concept is declared; add one with `code-graph concept set <name> --kind flow|rule --body <text> --anchor <path[#symbol]>`.";
+
 /// What the list is asked: the concepts holding each word of `query`, those with an anchor in both
 /// `path` and `area`, or, with `gaps`, what the concepts leave out there.
 #[derive(Clone, Debug, Default)]
@@ -91,16 +94,23 @@ pub enum ConceptPage {
         concepts: Vec<ConceptAnswer>,
         #[serde(flatten)]
         paging: Paging,
+        /// `NO_CONCEPTS_NOTE`, only when the graph has no concept.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<&'static str>,
     },
     Names {
         concepts: Vec<ConceptName>,
         #[serde(flatten)]
         paging: Paging,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<&'static str>,
     },
     Files {
         files: Vec<String>,
         #[serde(flatten)]
         paging: Paging,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        note: Option<&'static str>,
     },
     #[serde(rename_all = "camelCase")]
     Anchors {
@@ -108,6 +118,7 @@ pub enum ConceptPage {
         #[serde(flatten)]
         paging: Paging,
         not_judged: NotJudged,
+        /// `LEAD`, or `NO_CONCEPTS_NOTE` when the graph has no concept.
         note: &'static str,
     },
 }
@@ -309,6 +320,10 @@ fn page_of(
         path: options.path.as_deref().map_or("", bare_path),
         area,
     };
+    let declared: bool = db.query_row("SELECT EXISTS (SELECT 1 FROM concepts)", [], |row| {
+        row.get(0)
+    })?;
+    let note = (!declared).then_some(NO_CONCEPTS_NOTE);
     let mut all = concepts(db, options.query.as_deref())?;
     if !place.path.is_empty() || options.gaps.is_some() {
         let files = layer_files(db, layer)?;
@@ -329,7 +344,11 @@ fn page_of(
         match options.gaps.as_deref() {
             Some(GAP_FILES) => {
                 let (files, paging) = paged(files_without_concept(&place, files, &all), options);
-                return Ok(ConceptPage::Files { files, paging });
+                return Ok(ConceptPage::Files {
+                    files,
+                    paging,
+                    note,
+                });
             }
             Some(_) => {
                 let (anchors, not_judged) = anchors_without_caller(&place, &all)?;
@@ -338,7 +357,7 @@ fn page_of(
                     anchors,
                     paging,
                     not_judged,
-                    note: LEAD,
+                    note: note.unwrap_or(LEAD),
                 });
             }
             None => {}
@@ -358,7 +377,11 @@ fn page_of(
     }
     let (concepts, paging) = paged(all, options);
     if !options.names_only {
-        return Ok(ConceptPage::Whole { concepts, paging });
+        return Ok(ConceptPage::Whole {
+            concepts,
+            paging,
+            note,
+        });
     }
     let concepts = concepts
         .into_iter()
@@ -369,7 +392,11 @@ fn page_of(
             anchor_count: concept.anchors.len(),
         })
         .collect();
-    Ok(ConceptPage::Names { concepts, paging })
+    Ok(ConceptPage::Names {
+        concepts,
+        paging,
+        note,
+    })
 }
 
 /// Why the list was refused.
