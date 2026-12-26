@@ -623,7 +623,7 @@ impl Session {
     /// `listTools()`: every tool, ordered by group, each with its group in `_meta`. What the graph
     /// holds never changes the list: many clients read it once, and a host may serve one list for
     /// several repos. A tool with nothing to answer from says so in its answer.
-    pub fn list_tools(&self) -> Result<Value, String> {
+    pub fn list_tools(&self) -> Value {
         let mut listed: Vec<&Tool> = TOOLS.iter().collect();
         let rank = |tool: &Tool| {
             TOOL_GROUPS
@@ -645,7 +645,7 @@ impl Session {
                 })
             })
             .collect();
-        Ok(json!({ "tools": tools }))
+        json!({ "tools": tools })
     }
 
     /// `call(name, args, { freshness })`: the tool's answer, or an isError answer saying what was
@@ -818,7 +818,7 @@ fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) 
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => session.list_tools().map_err(|message| (-32603, message)),
+        "tools/list" => Ok(session.list_tools()),
         "tools/call" => match call_params(params) {
             Ok((name, args)) => Ok(session.call(&name, args.as_ref(), true)),
             Err(issues) => Err((
@@ -1024,7 +1024,7 @@ mod tests {
     #[test]
     fn every_tool_but_diff_is_listed_read_only_and_diff_as_writing() {
         let session = super::Session::new("/nowhere".into(), super::Source::default());
-        let listed = session.list_tools().unwrap();
+        let listed = session.list_tools();
         let tools = listed["tools"].as_array().unwrap();
         assert_eq!(
             tools.len(),
@@ -1442,9 +1442,7 @@ mod tests {
             diff.input_schema["properties"]["strategy"]["enum"],
             json!(["type-based", "name-based"])
         );
-        let listed = super::Session::new("/nowhere".into(), super::Source::default())
-            .list_tools()
-            .unwrap();
+        let listed = super::Session::new("/nowhere".into(), super::Source::default()).list_tools();
         let entry = listed["tools"]
             .as_array()
             .unwrap()

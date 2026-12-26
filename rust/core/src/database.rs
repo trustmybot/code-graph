@@ -72,7 +72,7 @@ pub fn graph_db_open(file: String, program: Option<String>) -> Result<String> {
 #[serde(untagged)]
 enum SymbolInput {
     DataSource { data_source: String, name: String },
-    Symbol(write::SymbolRow),
+    Symbol(Box<write::SymbolRow>),
 }
 
 /// One layer's rows, in the order the build writes them: its folders, files, symbols, table

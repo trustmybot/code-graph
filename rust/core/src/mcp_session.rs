@@ -44,12 +44,8 @@ pub fn open_graph_session(repo: String, source: Option<GraphSource>) -> External
 
 /// `listTools()` of `session` as the JSON text of the tools listed now, ordered by group.
 #[napi(js_name = "graphSessionListTools")]
-pub fn graph_session_list_tools(session: GraphSessionHandle) -> Result<String> {
-    let listed = session
-        .0
-        .list_tools()
-        .map_err(|message| Error::new(Status::GenericFailure, message))?;
-    Ok(js_json::stringify(&listed["tools"]))
+pub fn graph_session_list_tools(session: GraphSessionHandle) -> String {
+    js_json::stringify(&session.0.list_tools()["tools"])
 }
 
 /// `call(name, args, { freshness })` of `session` as the JSON text of its result, the arguments

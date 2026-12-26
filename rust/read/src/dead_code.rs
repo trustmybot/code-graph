@@ -1078,6 +1078,9 @@ enum SameNameUses {
     Ignored,
 }
 
+/// The list a symbol is in, by its name, and who reaches the symbol.
+type Placed = (&'static str, Reachability);
+
 /// The list each symbol of `uses` is in, in their order, with who reaches it, and the symbols that
 /// tests alone reach. A symbol of `from_outside` ends a test's chain, but is not taken out of its
 /// own list here.
@@ -1089,7 +1092,7 @@ fn classify(
     re_exported: &HashSet<i64>,
     same_name: SameNameUses,
     judge: &mut TestJudge,
-) -> rusqlite::Result<(Vec<Option<(&'static str, Reachability)>>, HashSet<i64>)> {
+) -> rusqlite::Result<(Vec<Option<Placed>>, HashSet<i64>)> {
     let mut direct = Vec::new();
     let mut users: HashMap<i64, Vec<User>> = HashMap::new();
     for of in uses {
