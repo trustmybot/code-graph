@@ -1573,8 +1573,19 @@ pub fn tests_for_lines(answer: &Value) -> Vec<String> {
     lines.extend(tests.iter().map(line));
     let possible = list(answer, "possibleTests");
     if !possible.is_empty() {
-        lines.push(format!("Possible tests ({}):", possible.len()));
+        let more = number(answer, "possibleTestMore");
+        let more = if more > 0.0 { more } else { 0.0 };
+        lines.push(format!(
+            "Possible tests ({}):",
+            number_text(possible.len() as f64 + more)
+        ));
         lines.extend(possible.iter().map(line));
+        if more > 0.0 {
+            lines.push(format!(
+                "  …and {} more; pass a higher --limit.",
+                number_text(more)
+            ));
+        }
     }
     lines.extend(not_followed_lines(answer, "a symbol with no test above"));
     lines

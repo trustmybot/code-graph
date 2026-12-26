@@ -438,8 +438,14 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 return Err("code_graph_tests_for needs at least one name in names, got []".into());
             }
             to_value(
-                read::tests_for(graph, layer, &names, text_of(input, "path").as_deref())
-                    .map_err(|e| e.message)?,
+                read::tests_for(
+                    graph,
+                    layer,
+                    &names,
+                    text_of(input, "path").as_deref(),
+                    number_of(input, "limit"),
+                )
+                .map_err(|e| e.message)?,
             )?
         }
         "code_graph_path" => {

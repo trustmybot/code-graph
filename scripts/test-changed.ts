@@ -98,7 +98,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/linguist": ["linguist/detect-index", "native/file-choice"],
 
   "rust/read": ["native/lookup-symbol", "native/find", "native/text-lookups"],
-  "rust/read/src/answer_cap": ["native/answer-cap"],
+  "rust/read/src/answer_cap": ["native/answer-cap", "long-answers"],
   "rust/read/src/area_edges": ["area-edges", "native/area-edges", "type-only-imports"],
   "rust/read/src/area_list": ["native/knowledge"],
   "rust/read/src/areas": ["area-symbols", "native/rest-knowledge", "rust-test-marks", "test-code-from-areas"],
@@ -110,7 +110,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
   "rust/read/src/find": ["find-ranking", "native/find", "setting-order", "signature-search", "impact", "stylesheets"],
   "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
-  "rust/read/src/impact": ["impact", "native/impact", "type-uses", "python-possible-bindings"],
+  "rust/read/src/impact": ["impact", "native/impact", "long-answers", "type-uses", "python-possible-bindings"],
   "rust/read/src/language_counts": ["native/language-counts", "language-counts"],
   "rust/read/src/layer": ["native/layer-reads", "type-uses", ...SAVED_VERSION],
   "rust/read/src/map": ["native/project-map"],

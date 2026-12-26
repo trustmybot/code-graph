@@ -263,16 +263,17 @@ pub fn impact_of(
 }
 
 /// The tests to run for a change to the symbols `names` in `layer`, each in the file `path` when
-/// given, as `testsFor(db, layer, names, path)` answers them, the names that resolve to no single symbol as misses.
+/// given, as `testsFor(db, layer, names, path, limit)` answers them, the names that resolve to no single symbol as misses.
 #[napi(js_name = "testsFor")]
 pub fn tests_for(
     db: crate::handle::GraphRef,
     layer: String,
     names: Vec<String>,
     path: Option<String>,
+    limit: Option<f64>,
 ) -> Result<Js<read::TestsForAnswer>> {
     with_graph(&db, |graph| {
-        read::tests_for(graph, &layer, &names, path.as_deref())
+        read::tests_for(graph, &layer, &names, path.as_deref(), limit)
     })
 }
 

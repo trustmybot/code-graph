@@ -826,7 +826,7 @@ fn concept(args: &[String], cwd: &Path) -> Result<Out, Fail> {
 }
 
 fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
-    let values = parse(args, &[REF, text("path")])?;
+    let values = parse(args, &[REF, text("path"), text("limit")])?;
     if values.flag("help") {
         return help(usage::TESTS_FOR_USAGE);
     }
@@ -841,6 +841,7 @@ fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
             "tests-for needs at least one symbol name or file path",
         ));
     }
+    let limit = whole_number("limit", values.text("limit"), 1.0, Some(500.0))?;
     answer_read(
         &values,
         cwd,
@@ -850,6 +851,7 @@ fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
                 &read.layer,
                 &names,
                 values.text("path"),
+                limit,
             )?)
         },
         lines::tests_for_lines,

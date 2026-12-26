@@ -246,14 +246,15 @@ pub const SYMBOL_USAGE: &str = r#"Usage: code-graph symbol <name or file> [--pat
   --json         print machine output
   --help         print this help"#;
 
-pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>... [--path <file>]
+pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>... [--path <file>] [--limit <n>]
   List the tests to run for a change: those that cover each named symbol (or file) directly or
   through its callers at any depth, over proven calls, each once, with the symbol it reaches and
   how many calls away it is. A test that runs a script in a process of its own covers what the
   script loads and calls, and one that reads a file as text covers the file; the line says so. The tests that only a
-  possible, unproven use leads to are listed apart. When a symbol has no test, the test files that load a module by a path
+  possible, unproven use leads to are listed apart, up to --limit, with the count of the rest. When a symbol has no test, the test files that load a module by a path
   the graph could not follow are named too.
   --path <file>  the file of every symbol named, when several share a name (or write path#name for each)
+  --limit <n>    the most possible tests to list, 1 to 500; default 50; the proven ones are all listed
   --ref <ref>    the commit to compare the graph to; default HEAD
   --repo <dir>   the repo: its top folder is found from <dir>; default the git repo holding the current folder
   --json         print machine output

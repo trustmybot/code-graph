@@ -459,16 +459,17 @@ pub fn impact(
 }
 
 /// The tests to run for a change to the symbols `names` in `layer`, each in the file `path` when
-/// given, as `testsFor(db, layer, names, path)` answers them, the names that resolve to no single symbol as misses.
+/// given, as `testsFor(db, layer, names, path, limit)` answers them, the names that resolve to no single symbol as misses.
 pub fn tests_for(
     graph: &Graph,
     layer: &str,
     names: &[String],
     path: Option<&str>,
+    limit: Option<f64>,
 ) -> Result<TestsForAnswer, LookupError> {
     graph.read(|db| {
         one_file_each(db, graph, layer, names.iter().map(String::as_str), path)?;
-        impact::tests_for(db, layer, names, path)
+        impact::tests_for(db, layer, names, path, limit)
             .map_err(|error| LookupError::read(graph.file(), error))
     })
 }

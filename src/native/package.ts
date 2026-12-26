@@ -275,7 +275,7 @@ export const symbolCard: Lookups["symbolCard"] = (db, layer, row) => withOldFiel
 export const symbolsInFile: Lookups["symbolsInFile"] = (db, layer, filePath) => native.symbolsInFileNative(on(db), layer, filePath);
 export const callPaths: Impact["callPaths"] = (db, layer, from, to, maxDepth, filePath) => classifying(() => native.callPathsNative(on(db), layer, from, to, maxDepth, filePath));
 export const impact: Impact["impact"] = (db, layer, name, options = {}) => withOldFields("impact", classifying(() => native.impactNative(on(db), layer, name, withNewNames(options))));
-export const testsFor: Impact["testsFor"] = (db, layer, names, filePath) => classifying(() => native.testsForNative(on(db), layer, names, filePath));
+export const testsFor: Impact["testsFor"] = (db, layer, names, filePath, limit) => classifying(() => native.testsForNative(on(db), layer, names, filePath, limit));
 export const layerNotRead: NotRead["layerNotRead"] = (db, layer) => native.layerNotReadNative(on(db), layer);
 export const notReadNote: NotRead["notReadNote"] = (db, layer, asked) => native.notReadNoteNative(on(db), layer, asked);
 export const notReadLines: NotRead["notReadLines"] = (note) => native.notReadLinesNative(note);
