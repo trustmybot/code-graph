@@ -250,7 +250,8 @@ pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>.
   List the tests to run for a change: those that cover each named symbol (or file) directly or
   through its callers at any depth, over proven calls, each once, with the symbol it reaches and
   how many calls away it is. A test that runs a script in a process of its own covers what the
-  script loads and calls, and one that reads a file as text covers the file; the line says so. When a symbol has no test, the test files that load a module by a path
+  script loads and calls, and one that reads a file as text covers the file; the line says so. The tests that only a
+  possible, unproven use leads to are listed apart. When a symbol has no test, the test files that load a module by a path
   the graph could not follow are named too.
   --path <file>  the file of every symbol named, when several share a name (or write path#name for each)
   --ref <ref>    the commit to compare the graph to; default HEAD

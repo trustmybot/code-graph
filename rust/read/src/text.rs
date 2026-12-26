@@ -1569,11 +1569,13 @@ pub fn tests_for_lines(answer: &Value) -> Vec<String> {
     if tests.is_empty() {
         lines.push("  none found".to_string());
     }
-    lines.extend(
-        tests
-            .iter()
-            .map(|t| format!("{}, for {}", test_line(t), text(t, "symbol"))),
-    );
+    let line = |t: &Value| format!("{}, for {}", test_line(t), text(t, "symbol"));
+    lines.extend(tests.iter().map(line));
+    let possible = list(answer, "possibleTests");
+    if !possible.is_empty() {
+        lines.push(format!("Possible tests ({}):", possible.len()));
+        lines.extend(possible.iter().map(line));
+    }
     lines.extend(not_followed_lines(answer, "a symbol with no test above"));
     lines
 }

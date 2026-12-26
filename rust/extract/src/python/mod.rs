@@ -17,7 +17,7 @@ use tree_sitter::{Node, Tree};
 use crate::collector::Collector;
 use crate::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction, HeldDefault,
-    RE_EXPORT, labels,
+    Meaning, RE_EXPORT, labels,
 };
 use crate::js::{DOC_MAX, clip, one_line};
 use crate::kit::{hash_file_row, member_hint};
@@ -924,6 +924,9 @@ struct Py<'t> {
     rebound: HashSet<String>,
     /// Each value read already written.
     read: HashSet<ValueRead>,
+    /// Each value read of a name with several bindings already written: its symbol, its name and
+    /// what it may be.
+    several_reads: HashSet<(usize, String, Vec<Meaning>)>,
     globals: HashSet<String>,
     class_names: RefCell<HashMap<usize, Rc<BodyNames>>>,
     /// The defaults of each function's parameters and of each class's attributes a call reads.
@@ -1225,7 +1228,7 @@ impl<'t> Py<'t> {
                 self.several_names.defines(name)
             }
             Use::Of(_) => false,
-            Use::Unproven => true,
+            Use::Unproven(_) => true,
         }
     }
 
@@ -1244,6 +1247,7 @@ impl<'t> Py<'t> {
     ) {
         let mut kind = kind;
         let mut call = call;
+        let mut several = None;
         let (dst, module, bound) = match self.module_use(node, name) {
             Use::Only => {
                 let module = self.sources.get(name).cloned();
@@ -1267,22 +1271,27 @@ impl<'t> Py<'t> {
                 }
                 (name.to_string(), Some(line.to_string()), Some("function"))
             }
-            Use::Of(_) | Use::Unproven => (name.to_string(), None, Some("value")),
+            Use::Of(_) => (name.to_string(), None, Some("value")),
+            Use::Unproven(may) => {
+                several = Some(may);
+                (name.to_string(), None, Some("value"))
+            }
         };
-        self.edge(
-            scope,
-            Edge {
-                kind,
-                dst,
-                line,
-                hint: module,
-                bound,
-                local: None,
-                call,
-                at,
-                key: None,
-            },
-        );
+        let edge = Edge {
+            kind,
+            dst,
+            line,
+            hint: module,
+            bound,
+            local: None,
+            call,
+            at,
+            key: None,
+        };
+        self.out.push_edge(ExtractedEdge {
+            several,
+            ..written(scope, edge)
+        });
     }
 
     /// What a name is on proof, where it is written: what the scopes around it bind it to, else what
@@ -1332,9 +1341,13 @@ impl<'t> Py<'t> {
         if let Some(edge) = self.name_value(node) {
             return self.read_once(scope, edge);
         }
-        // A name a function or a class defines more than once may mean each definition.
         let name = self.text(node);
-        if let Some((Binding::Value, holder)) = self.binding_where(true, node, &name) {
+        let around = self.binding_where(true, node, &name);
+        if around.is_none() {
+            return self.several_read(node, name, scope);
+        }
+        // A name a function or a class defines more than once may mean each definition.
+        if let Some((Binding::Value, holder)) = around {
             let known = self.several.get(&holder.id()).cloned();
             let several = known.unwrap_or_else(|| {
                 let found = defined_more_than_once(holder, self.src, &|d| self.is_stub(d));
@@ -1344,6 +1357,32 @@ impl<'t> Py<'t> {
             for line in several.get(&name).into_iter().flatten() {
                 self.read_once(scope, self.definition_read(node, *line));
             }
+        }
+    }
+
+    /// A name the module binds to more than one thing, read as a value: a `references` edge that
+    /// names each it may be there, once per symbol and what they are.
+    fn several_read(&mut self, node: Node<'_>, name: String, scope: usize) {
+        let may = self
+            .several_names
+            .may_be(node, &name, self.src, &|d| self.is_stub(d));
+        let Some(may) = may.filter(|may| !may.is_empty()) else {
+            return;
+        };
+        if self
+            .several_reads
+            .insert((scope, name.clone(), may.clone()))
+        {
+            self.out.push_edge(ExtractedEdge {
+                src: scope,
+                kind: "references".to_string(),
+                dst_name: name,
+                line: start_line(node),
+                bound: Some("value".to_string()),
+                pos: Some(start(node)),
+                several: Some(may),
+                ..Default::default()
+            });
         }
     }
 
@@ -1954,8 +1993,13 @@ impl<'t> Py<'t> {
 
     /// `pyExports`: the names a module gives other modules without declaring them.
     fn exports(&mut self) {
-        for (name, line) in self.several_names.settled() {
-            self.out.export(ExtractedExport::Settled { name, line });
+        for (name, is) in self.several_names.settled() {
+            let (line, may) = match is {
+                Ok(line) => (Some(line), Vec::new()),
+                Err(may) => (None, may),
+            };
+            self.out
+                .export(ExtractedExport::Settled { name, line, may });
         }
         for stmt in named(self.root) {
             if stmt.kind() != "import_from_statement" {
@@ -2472,6 +2516,7 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         several_names: Several::default(),
         rebound: rebound_globals(root, &source),
         read: HashSet::new(),
+        several_reads: HashSet::new(),
         globals: global_names(root, &source),
         class_names: RefCell::default(),
         parameter_defaults: RefCell::default(),

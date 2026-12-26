@@ -1,8 +1,10 @@
 // A test over a saved answer of a pinned repo (pinned-repo.ts) runs only where the repo and all the
 // answer was saved with are on the machine: the crates it uses, its compile database.
 // Without them the language's tool answers differently and the comparison fails for no defect, so the
-// test is skipped, and prints the repo and what is missing. With them it compares strictly. The
-// language tools themselves are no such need: a test that needs one fails without it.
+// test is skipped, and prints the repo and what is missing. With them it compares strictly. A language
+// tool itself is no such need, and a test that needs one fails without it; but a repo that needs its
+// crates is skipped too when no `rustc` runs, or `cargo metadata` fails for whatever reason, since
+// nothing then says that the crates are there.
 import { test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
@@ -22,7 +24,7 @@ export const compileDatabaseNeed: Need = (folder) =>
     ? null
     : `no ${DATABASE_PLACES.join(" or ")}; run \`cmake -S ${folder} -B ${path.join(folder, "build")} -DCMAKE_EXPORT_COMPILE_COMMANDS=ON\``;
 
-/** rust-analyzer's: every crate this platform needs, by Cargo's own word, asked offline. It builds nothing and writes no Cargo.lock. */
+/** rust-analyzer's: every crate this platform needs, by Cargo's own word, asked offline. It builds nothing and writes no Cargo.lock. Missing too when no `rustc` runs, and when Cargo fails for another reason than a crate, whose first line it gives. */
 export const cratesNeed: Need = (folder) => {
   const cargo = findCargo();
   const env = { ...process.env, PATH: [path.dirname(cargo), process.env.PATH ?? ""].join(path.delimiter), CARGO_TERM_COLOR: "never" };

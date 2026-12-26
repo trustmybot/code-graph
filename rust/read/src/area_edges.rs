@@ -35,7 +35,7 @@ const CALL_EDGES: [&str; 5] = ["calls", "instantiates", "runs", "sources", "refe
 const IMPORT_EDGE: &str = "imports";
 /// The hint of an import's edge to the definition a re-exporting file leads to: `RE_EXPORTED_IMPORT`
 /// of rust/resolve. The layering judges an import by the file its statement names, which has its own edge.
-const RE_EXPORTED_IMPORT: &str = "<re-exported>";
+pub(crate) const RE_EXPORTED_IMPORT: &str = "<re-exported>";
 
 /// What the listing is asked: `AreaEdgesOptions`.
 #[derive(Clone, Debug, Default)]

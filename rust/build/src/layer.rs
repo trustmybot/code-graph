@@ -49,6 +49,9 @@ const MAX_ERROR_CHARS: usize = 200;
 const MACRO_INPUT_RULE: &str = "macro-input";
 /// The rule of a may edge to an export of a module the code reads as a whole, as `m[key]` does.
 const WHOLE_MODULE_RULE: &str = "whole-module";
+/// The rule of a may edge to a definition a Python name may mean, where the module binds the name to
+/// more than one thing and no one of them is proven to hold.
+const SEVERAL_BINDINGS_RULE: &str = "several-bindings";
 /// How an unresolved call with no reason is counted: `REASON_NOT_STATED`.
 const REASON_NOT_STATED: &str = "not-stated";
 
@@ -972,6 +975,8 @@ fn apply_layer(
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each value read in a macro's input stored as a may edge, by its source and candidate.
     let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each value read of a name with several bindings stored as a may edge, by its source and candidate.
+    let mut several_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each export a read of its module as a whole may use, stored as a may edge, by its source and
     // the export.
     let mut whole_reads: HashSet<(usize, u64)> = HashSet::new();
@@ -1174,6 +1179,29 @@ fn apply_layer(
             } else if kind == IMPLEMENTS {
                 // That the method is some trait's is known, so it is told apart from one of none.
                 write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
+            } else {
+                let may = resolver.possible(file, edge);
+                for dst in may.iter().copied() {
+                    if kind == VALUE_REFERENCE
+                        && (value_reads.contains(&(*symbol_index, dst))
+                            || !several_reads.insert((*symbol_index, dst)))
+                    {
+                        continue;
+                    }
+                    write::write_may_edge(
+                        db,
+                        layer,
+                        &MayEdgeRow {
+                            src_id: ids[*symbol_index],
+                            dst_id: ids[dst as usize],
+                            kind: edge.kind.clone(),
+                            line: Some(i64::from(edge.line)),
+                            pos: edge.pos.map(|p| p as i64),
+                            candidates: may.len() as i64,
+                            rule: SEVERAL_BINDINGS_RULE.to_string(),
+                        },
+                    )?;
+                }
             }
             continue;
         }
@@ -1303,7 +1331,8 @@ fn apply_layer(
             )?;
         }
         // The call's may edges, in their own table: one row per candidate of each rule. With no tool's
-        // answer, the default of the holder it calls is its one candidate.
+        // answer, the default of the holder it calls is its one candidate, or else each definition a
+        // name with several bindings may mean; an import of one ends at the module's file as well.
         let held: Option<MayEdgeGroup>;
         let may = match answer {
             Some(
@@ -1318,14 +1347,23 @@ fn apply_layer(
                 });
                 held.as_slice()
             }
-            None if state == Some(CallState::Unresolved) => {
-                held = resolver
+            None => {
+                let default = resolver
                     .held_default(file, edge)
+                    .filter(|_| state == Some(CallState::Unresolved))
                     .zip(edge.held.as_ref())
                     .map(|(node, default)| MayEdgeGroup {
                         rule: default.rule.clone(),
                         nodes: vec![node as usize],
                     });
+                held = default.or_else(|| {
+                    let asked = target.is_none() || kind == "imports";
+                    let may = asked.then(|| resolver.possible(file, edge))?;
+                    (!may.is_empty()).then(|| MayEdgeGroup {
+                        rule: SEVERAL_BINDINGS_RULE.to_string(),
+                        nodes: may.into_iter().map(|dst| dst as usize).collect(),
+                    })
+                });
                 held.as_slice()
             }
             _ => &[],

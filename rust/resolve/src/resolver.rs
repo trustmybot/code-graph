@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS, JavaFacts,
-    JavaUse, LOADED, LOADED_VARIABLE, RE_EXPORT, READS_FILE, RUNS, TYPE_USE, TYPE_USE_OF_VALUE,
-    UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
+    JavaUse, LOADED, LOADED_VARIABLE, Meaning, RE_EXPORT, READS_FILE, RUNS, TYPE_USE,
+    TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -339,16 +339,31 @@ fn bind(names: &mut HashMap<String, Option<ImportBinding>>, name: String, bindin
     names.insert(name, next);
 }
 
+/// What a name a Python module's top binds to more than one thing is in the end: the one function or
+/// class of its line on proof, else each thing it may be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Settled {
+    Is(Meaning),
+    May(Vec<Meaning>),
+}
+
+/// A name of a module: the module's file, and the name.
+type NameAt = (String, String);
+
 /// Each file's names that are bound to more than one thing, as `Resolver::settled` holds them.
 fn settled_names(
     exports: &HashMap<String, Vec<ExtractedExport>>,
-) -> HashMap<String, HashMap<String, Option<u32>>> {
-    let mut settled: HashMap<String, HashMap<String, Option<u32>>> = HashMap::new();
+) -> HashMap<String, HashMap<String, Settled>> {
+    let mut settled: HashMap<String, HashMap<String, Settled>> = HashMap::new();
     for (path, list) in exports {
         for export in list {
-            if let ExtractedExport::Settled { name, line } = export {
+            if let ExtractedExport::Settled { name, line, may } = export {
                 let names = settled.entry(path.clone()).or_default();
-                names.insert(name.clone(), *line);
+                let is = match line {
+                    Some(line) => Settled::Is(Meaning::Defined { line: *line }),
+                    None => Settled::May(may.clone()),
+                };
+                names.insert(name.clone(), is);
             }
         }
     }
@@ -430,9 +445,13 @@ pub struct Resolver {
     config: ImportConfig,
     go: GoPackages,
     exports: HashMap<String, Vec<ExtractedExport>>,
-    /// Each Python file's names its top binds to more than one thing, with the line of the function
-    /// or class each is in the end, if it is one on proof (`ExtractedExport::Settled`).
-    settled: HashMap<String, HashMap<String, Option<u32>>>,
+    /// Each Python file's names its top binds to more than one thing, with what each is in the end
+    /// (`ExtractedExport::Settled`).
+    settled: HashMap<String, HashMap<String, Settled>>,
+    /// What `possible` takes names of `settled` that are not proven to be, while it asks.
+    taken: RefCell<HashMap<NameAt, Meaning>>,
+    /// The first name not proven that a lookup came to, for `possible`.
+    open: RefCell<Option<NameAt>>,
     java_packages: java::JavaPackages,
     rust_modules: ModuleTree,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
@@ -473,6 +492,8 @@ impl Resolver {
             rust_modules: ModuleTree::default(),
             go,
             settled: settled_names(&exports),
+            taken: RefCell::default(),
+            open: RefCell::default(),
             exports,
             unresolved_imports: 0,
         };
@@ -717,6 +738,17 @@ impl Resolver {
                 name: name.to_string(),
             })
         };
+        let settled = self.settled(path, name);
+        if let Some(Some(Meaning::Imported {
+            name: original,
+            module,
+        })) = &settled
+        {
+            return match self.module_file(path, module) {
+                Some(file) => Step::through((file, original.clone()), None),
+                None => Step::end(None),
+            };
+        }
         // A script gives only what it exports: a name it declares may be private, or exported as
         // another while that name is given to something else.
         if !builtins::is_script(path)
@@ -724,7 +756,7 @@ impl Resolver {
         {
             return Step::end(Some(own));
         }
-        if self.settled(path, name).is_some() {
+        if settled.is_some() {
             return Step::end(None);
         }
         let entries: &[ExtractedExport] = self.exports.get(path).map_or(&[], Vec::as_slice);
@@ -964,10 +996,130 @@ impl Resolver {
         Ok(None)
     }
 
-    /// What a name the top of the Python file `path` binds to more than one thing is in the end: the
-    /// line of a function or a class, or nothing proven. None for any other name.
-    fn settled(&self, path: &str, name: &str) -> Option<Option<u32>> {
-        self.settled.get(path)?.get(name).copied()
+    /// Whether the top of the Python file `path` binds `name` to more than one thing.
+    fn is_several(&self, path: &str, name: &str) -> bool {
+        self.settled
+            .get(path)
+            .is_some_and(|names| names.contains_key(name))
+    }
+
+    /// What a name the top of the Python file `path` binds to more than one thing is in the end: a
+    /// function or a class, or what `possible` takes it to be, or nothing proven. None for any other
+    /// name.
+    fn settled(&self, path: &str, name: &str) -> Option<Option<Meaning>> {
+        match self.settled.get(path)?.get(name)? {
+            Settled::Is(one) => Some(Some(one.clone())),
+            Settled::May(_) => {
+                let at = (path.to_string(), name.to_string());
+                let taken = self.taken.borrow().get(&at).cloned();
+                if taken.is_none() {
+                    self.open.borrow_mut().get_or_insert(at);
+                }
+                Some(taken)
+            }
+        }
+    }
+
+    /// The symbols a use of a name written in the Python file `from` may mean where no one is proven,
+    /// because the name, or one it leads to in another module, is bound to more than one thing: the
+    /// definition each of those things leads to, in the order of the graph. None when the use has a
+    /// target on proof, or rests on no such name.
+    pub fn possible(&self, from: &str, edge: &ExtractedEdge) -> Vec<u64> {
+        let kind = edge.kind.as_str();
+        let used = ["calls", "instantiates", "imports", VALUE_REFERENCE].contains(&kind);
+        if !used || !from.ends_with(".py") || self.settled.is_empty() {
+            return Vec::new();
+        }
+        let mut found = Vec::new();
+        if let Some(several) = &edge.several {
+            for meaning in several {
+                match meaning {
+                    Meaning::Value => found.extend(self.variable_at(from, &edge.dst_name)),
+                    // No symbol of the repo is a module.
+                    Meaning::Module { .. } => {}
+                    Meaning::Defined { line } => {
+                        found.extend(self.defined_at(from, &edge.dst_name, Some(&line.to_string())))
+                    }
+                    Meaning::Imported { name, module } => {
+                        let imported = ExtractedEdge {
+                            dst_name: name.clone(),
+                            hint: Some(module.clone()),
+                            bound: Some("import".to_string()),
+                            several: None,
+                            ..edge.clone()
+                        };
+                        let (proven, may) = self.ways(from, &imported);
+                        found.extend(proven);
+                        found.extend(may);
+                    }
+                }
+            }
+        } else if kind == "imports" {
+            if edge.key.is_none() && edge.dst_name != WHOLE_MODULE {
+                // The import takes what a read of the name in the module it names gives.
+                let read = ExtractedEdge {
+                    kind: VALUE_REFERENCE.to_string(),
+                    bound: Some("import".to_string()),
+                    ..edge.clone()
+                };
+                found = self.ways(from, &read).1;
+            }
+        } else {
+            found = self.ways(from, edge).1;
+        }
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
+    /// The target of `edge` on proof; and with none, those it has when each name with several
+    /// bindings that its lookup comes to is taken to be each of them in turn.
+    fn ways(&self, from: &str, edge: &ExtractedEdge) -> (Option<u64>, Vec<u64>) {
+        let mut found = Vec::new();
+        // Each name is opened once, since what it leads to does not depend on the way to it.
+        let mut opened: HashSet<NameAt> = HashSet::new();
+        let mut ahead: Vec<HashMap<NameAt, Meaning>> = vec![HashMap::new()];
+        // An answer that rests on what is taken holds only while it is.
+        let known = self.followed.take();
+        while let Some(taken) = ahead.pop() {
+            self.taken.replace(taken);
+            self.open.take();
+            self.followed.take();
+            let target = self.resolve(from, edge).map(|t| t.dst);
+            let taken = self.taken.take();
+            if let Some(target) = target {
+                if taken.is_empty() {
+                    self.followed.replace(known);
+                    return (Some(target), Vec::new());
+                }
+                found.push(target);
+                continue;
+            }
+            let Some(at) = self.open.take() else {
+                continue;
+            };
+            if !opened.insert(at.clone()) {
+                continue;
+            }
+            if let Some(Settled::May(may)) = self.settled.get(&at.0).and_then(|n| n.get(&at.1)) {
+                ahead.extend(may.iter().map(|meaning| {
+                    let mut taken = taken.clone();
+                    taken.insert(at.clone(), meaning.clone());
+                    taken
+                }));
+            }
+        }
+        self.followed.replace(known);
+        (None, found)
+    }
+
+    /// The global variable `name` at the top level of `path`.
+    fn variable_at(&self, path: &str, name: &str) -> Option<u64> {
+        let of_file = |c: &&Candidate| c.path == path && c.reach.is_none();
+        self.named(name)
+            .filter(of_file)
+            .find(|c| c.kind == labels::GLOBAL_VARIABLE)
+            .map(|c| c.id)
     }
 
     /// The symbols named `name` at the top level of `path`, one inside a function left out, and one
@@ -976,7 +1128,11 @@ impl Resolver {
         let settled = self.settled(path, name);
         self.named(name).filter(move |c| {
             c.path == path
-                && settled.is_none_or(|line| line.is_some() && c.line == line)
+                && settled.as_ref().is_none_or(|is| match is {
+                    Some(Meaning::Defined { line }) => c.line == Some(*line),
+                    Some(Meaning::Value) => c.kind == labels::GLOBAL_VARIABLE,
+                    _ => false,
+                })
                 && c.reach.is_none()
                 && c.parent
                     .and_then(|p| self.candidate(p))
@@ -1042,7 +1198,7 @@ impl Resolver {
 
     /// The classes named `name` that `path` declares and a lookup written on `line` of it sees.
     fn classes_at(&self, path: &str, name: &str, line: Option<u32>) -> Vec<&Candidate> {
-        if line.is_none() && self.settled(path, name).is_some() {
+        if line.is_none() && self.is_several(path, name) {
             return self.at_top(path, name).filter(|c| c.is_class()).collect();
         }
         let all: Vec<&Candidate> = self
@@ -1515,8 +1671,20 @@ impl Resolver {
                 path: path.to_string(),
                 name: name.to_string(),
             };
-            if let Some(line) = self.settled(&file, &name) {
-                return Ok(line.map(|_| declared(&file, &name)));
+            match self.settled(&file, &name) {
+                None => {}
+                Some(Some(Meaning::Imported {
+                    name: original,
+                    module: source,
+                })) => {
+                    module = Module::new(&file, &source);
+                    name = original;
+                    continue;
+                }
+                Some(Some(Meaning::Module { module })) => {
+                    return Ok(Some(Held::Module(Module::new(&file, &module))));
+                }
+                Some(is) => return Ok(is.map(|_| declared(&file, &name))),
             }
             let held = match (import_of(&file, &name), self.declares(&file, &name)) {
                 (Some(_), true) | (Some(None), _) => None,
@@ -1782,7 +1950,10 @@ impl Resolver {
     /// What `resolve` gives, told apart from a name that is not known.
     fn definition(&self, from: &str, edge: &ExtractedEdge) -> Answer<ResolvedTarget> {
         let kind = edge.kind.as_str();
-        if NAME_ONLY_EDGES.contains(&kind) || !self.holds_every_name(from, edge) {
+        if NAME_ONLY_EDGES.contains(&kind)
+            || edge.several.is_some()
+            || !self.holds_every_name(from, edge)
+        {
             return Ok(None);
         }
         if is_go_package_edge(edge) {
@@ -1900,7 +2071,7 @@ impl Resolver {
                 let Some(file) = self.import_target(from, edge, None).file else {
                     return Ok(None);
                 };
-                if self.settled(&file, name).is_some() {
+                if self.is_several(&file, name) {
                     return Ok(exact(
                         self.declaration_at(self.origin_of(&file, name)?, call),
                     ));
@@ -2010,7 +2181,7 @@ impl Resolver {
                 .copied()
                 .filter(|c| c.path == *via_import)
                 .collect();
-            let again = self.settled(via_import, name).is_some();
+            let again = self.is_several(via_import, name);
             // A name the imported file re-exports resolves to where it is declared.
             return Ok(exact(if direct.is_empty() || again {
                 self.declaration_at(self.origin_of(via_import, name)?, call)

@@ -790,6 +790,10 @@ export type TestsForAnswer = {
   tests: (CoveringTest & {
     symbol: string;
   })[];
+  /** The tests that reach a symbol only through a possible, unproven use; present when there are any. */
+  possibleTests?: (CoveringTest & {
+    symbol: string;
+  })[];
   misses: NameMiss[];
   /** Present when a symbol has no test. */
   notFollowed?: NotFollowed;

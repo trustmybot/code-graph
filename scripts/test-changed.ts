@@ -19,7 +19,7 @@ const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
 /** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
-const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "python-bindings", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
+const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "python-bindings", "python-possible-bindings", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
  * The bun tests of each part of the code whose tests do not import it: a path, or the start of a
@@ -33,7 +33,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice", "stylesheet-selectors"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
   "rust/build/src/selector_links": ["selector-links"],
   "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files", "python-holder-defaults", "rust-macro-calls"],
@@ -64,10 +64,10 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/html": ["selector-links"],
   "rust/extract/src/java": ["java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
-  "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "native/python", "dead-languages"],
-  "rust/extract/src/python/flow": ["python-bindings", "native/python"],
+  "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "native/python", "dead-languages"],
+  "rust/extract/src/python/flow": ["python-bindings", "python-possible-bindings", "native/python"],
   "rust/extract/src/python/reads": ["value-references", "native/python"],
-  "rust/extract/src/python/scopes": ["local-class-scope", "python-bindings", "python-annotations", "python-holder-defaults", "python-nested", "native/python", "dead-languages"],
+  "rust/extract/src/python/scopes": ["local-class-scope", "python-bindings", "python-possible-bindings", "python-annotations", "python-holder-defaults", "python-nested", "native/python", "dead-languages"],
   "rust/extract/src/rust": ["rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks"],
   "rust/extract/src/rust/macro_calls": ["rust-macro-calls", "rust-value-reads", "rust-tool", "native/rust-language"],
   "rust/extract/src/rust/paths": ["dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust", "native/rust-language", "rust-test-marks"],
@@ -110,7 +110,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
   "rust/read/src/find": ["find-ranking", "native/find", "setting-order", "signature-search", "impact", "stylesheets"],
   "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
-  "rust/read/src/impact": ["impact", "native/impact", "type-uses"],
+  "rust/read/src/impact": ["impact", "native/impact", "type-uses", "python-possible-bindings"],
   "rust/read/src/language_counts": ["native/language-counts", "language-counts"],
   "rust/read/src/layer": ["native/layer-reads", "type-uses", ...SAVED_VERSION],
   "rust/read/src/map": ["native/project-map"],
@@ -121,7 +121,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/stats": ["native/stats"],
   "rust/read/src/symbol_reads": ["native/layer-reads"],
   "rust/read/src/text": ["native/text-lookups", "native/text-audits", "selector-links"],
-  "rust/read/src/unreachable": ["impact-unreachable", "impact"],
+  "rust/read/src/unreachable": ["impact-unreachable", "impact", "python-possible-bindings"],
   "rust/read/src/unresolved": ["unresolved-list", "native/audits"],
   "rust/read/src/word_endings": ["native/find", "find-ranking"],
 

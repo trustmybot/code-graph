@@ -3,9 +3,8 @@
 //! on the list, followed to the end and through cycles, and the tests that reach nothing else. It
 //! reads the uses `dead_code` judges by, so it never lists a symbol that listing would call used
 //! once these are gone, but for a cycle, which that listing takes for used.
-use crate::card::{
-    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TestCode, TestJudge, json_ids, placeholders,
-};
+use crate::area_edges::RE_EXPORTED_IMPORT;
+use crate::card::{Judged, NAMED_SOURCE, TYPE_KIND, TestCode, TestJudge, json_ids, placeholders};
 use crate::dead_code::{
     DeadCodeError, HOLDER_READ_EDGES, Reachability, RefInto, class_of, distinct_lines, judged,
     read_uses, refuse_older_extractor, unresolved_uses_of,
@@ -16,6 +15,11 @@ use crate::js_text::locale_compare;
 use rusqlite::{Connection, params, params_from_iter};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// The name an import of a module as a whole carries: `WHOLE_MODULE` of rust/extract.
+const WHOLE_MODULE: &str = "*";
+/// The files whose imports name what they take, in TypeScript and JavaScript.
+const SCRIPT_EXTENSIONS: [&str; 8] = ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"];
 
 /// The removed symbol that used a row last.
 #[derive(serde::Serialize, Clone)]
@@ -630,6 +634,27 @@ fn tests_of(
     Ok((found, possible))
 }
 
+/// Whether an import of `name` from the module `hint` that ends at the file `path` takes the file as a
+/// whole, and no name of it that the graph did not find: `import * as m`, and in Python `import m` or
+/// `from pkg import m` of a module. In other languages than these an import names no such thing.
+fn takes_file(name: &str, hint: Option<&str>, path: &str) -> bool {
+    if name == WHOLE_MODULE {
+        return true;
+    }
+    let Some(module) = path.strip_suffix(".py") else {
+        let extension = path.rsplit('.').next().unwrap_or("");
+        return !SCRIPT_EXTENSIONS.contains(&extension);
+    };
+    let module = module.strip_suffix("/__init__").unwrap_or(module);
+    let hint = hint.unwrap_or("").trim_start_matches('.');
+    let taken = match hint {
+        "" => name.to_string(),
+        _ if hint == name => name.to_string(),
+        _ => format!("{hint}.{name}"),
+    };
+    format!("/{module}").ends_with(&format!("/{}", taken.replace('.', "/")))
+}
+
 /// What each symbol of `code`, test code, reaches in one step, with its unnamed functions. An import
 /// of a type alone is left out: it runs nothing.
 fn reach_of(
@@ -647,17 +672,23 @@ fn reach_of(
         .chain([FILE_READ_EDGE])
         .map(|kind| format!("'{kind}'"))
         .collect();
-    let calls = CALL_EDGES.map(|kind| format!("'{kind}'")).join(", ");
+    let kinds = kinds.join(", ");
+    // An import that ends at a file, where no edge beside it says what the name it takes is or may be.
+    let names_no_target = format!(
+        "e.kind = 'imports' AND d.kind = '{FILE_KIND}'
+            AND NOT EXISTS (SELECT 1 FROM edges o WHERE o.src_id = e.src_id AND o.kind = 'imports' AND o.line = e.line AND o.dst_name = e.dst_name AND o.hint = '{RE_EXPORTED_IMPORT}')
+            AND NOT EXISTS (SELECT 1 FROM may_edges o JOIN symbols m ON m.id = o.dst_id WHERE o.src_id = e.src_id AND o.kind = 'imports' AND o.line = e.line AND m.name = e.dst_name)"
+    );
     let mut targets = db.prepare_cached(&format!(
-        "{owned} SELECT DISTINCT c.owner, d.id, d.qualified_name, d.kind, d.path, e.kind = 'imports', 0
-          FROM code c JOIN edges e ON e.src_id = c.id JOIN symbols d ON d.id = e.dst_id WHERE e.kind IN ({})
+        "{owned} SELECT DISTINCT c.owner, d.id, d.qualified_name, d.kind, d.path, e.kind = 'imports', 0,
+            CASE WHEN {names_no_target} THEN e.dst_name END, e.hint
+          FROM code c JOIN edges e ON e.src_id = c.id JOIN symbols d ON d.id = e.dst_id WHERE e.kind IN ({kinds})
             AND NOT (e.kind = 'imports' AND (e.type_only = 1 OR d.kind = '{TYPE_KIND}' AND d.makes_objects = 0))
-        UNION SELECT c.owner, d.id, d.qualified_name, d.kind, d.path, 0, 1
-          FROM code c JOIN may_edges e ON e.src_id = c.id JOIN symbols d ON d.id = e.dst_id WHERE e.kind IN ({calls})
-        UNION SELECT c.owner, d.id, d.qualified_name, d.kind, d.path, 0, 1
+        UNION SELECT c.owner, d.id, d.qualified_name, d.kind, d.path, 0, 1, NULL, NULL
+          FROM code c JOIN may_edges e ON e.src_id = c.id JOIN symbols d ON d.id = e.dst_id WHERE e.kind IN ({kinds})
+        UNION SELECT c.owner, d.id, d.qualified_name, d.kind, d.path, 0, 1, NULL, NULL
           FROM code c JOIN edges e ON e.src_id = c.id JOIN symbols d ON d.layer = ?2 AND d.name = e.dst_name COLLATE NOCASE AND d.name = e.dst_name
-          WHERE (e.call_state = 'unresolved' OR (e.kind = 'references' AND e.dst_id IS NULL)) AND d.unnamed = 0 AND d.kind IN ('function', 'method', 'type')",
-        kinds.join(", ")
+          WHERE (e.call_state = 'unresolved' OR (e.kind = 'references' AND e.dst_id IS NULL)) AND d.unnamed = 0 AND d.kind IN ('function', 'method', 'type')"
     ))?;
     let rows: Vec<(i64, i64, Place, bool, bool)> = targets
         .query_map(params![json_ids(code), layer], |row| {
@@ -668,7 +699,11 @@ fn reach_of(
                 start: None,
                 end: None,
             };
-            Ok((row.get(0)?, row.get(1)?, place, row.get(5)?, row.get(6)?))
+            let name: Option<String> = row.get(7)?;
+            let hint: Option<String> = row.get(8)?;
+            let unsaid = name.is_some_and(|name| !takes_file(&name, hint.as_deref(), &place.path));
+            let possible = unsaid || row.get(6)?;
+            Ok((row.get(0)?, row.get(1)?, place, row.get(5)?, possible))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let judged: Vec<Judged> = rows

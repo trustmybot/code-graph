@@ -277,6 +277,9 @@ pub struct NotFollowed {
 pub struct TestsForAnswer {
     pub symbols: Vec<ImpactNode>,
     pub tests: Vec<SymbolTest>,
+    /// The tests that reach a symbol only through a may edge, when there are any.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub possible_tests: Vec<SymbolTest>,
     pub misses: Vec<NameMiss>,
     /// When a symbol has no test and test files load a module the graph could not follow: those files.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1276,9 +1279,31 @@ pub(crate) fn not_followed(db: &Connection, layer: &str) -> rusqlite::Result<Opt
     }))
 }
 
+/// Adds each test of `found` to `tests`, for the symbol `node`, unless it is there at no more depth.
+fn add_symbol_tests(tests: &mut Ordered<String, SymbolTest>, found: &TestMap, node: &ImpactNode) {
+    for test in sorted_tests(found) {
+        if tests
+            .get(&test.test)
+            .is_none_or(|known| test.depth < known.depth)
+        {
+            tests.set(
+                test.test.clone(),
+                SymbolTest {
+                    test: test.test,
+                    reaches: test.reaches,
+                    depth: test.depth,
+                    symbol: node.qualified_name.clone(),
+                    held: test.held,
+                    through: test.through,
+                },
+            );
+        }
+    }
+}
+
 /// `testsFor(db, layer, names)`: the tests covering each named symbol directly or through its
 /// callers, once each at its least depth, with the symbol asked about; the names that resolved to
-/// no single symbol as misses; each in the file `path` when given; and, when a symbol has no test, the test files whose loads could not
+/// no single symbol as misses; apart, the tests only a possible use leads to; each in the file `path` when given; and, when a symbol has no test, the test files whose loads could not
 /// be followed.
 pub fn tests_for(
     db: &Connection,
@@ -1289,6 +1314,7 @@ pub fn tests_for(
     let mut symbols = Vec::new();
     let mut misses = Vec::new();
     let mut tests: Ordered<String, SymbolTest> = Ordered::default();
+    let mut possible: Ordered<String, SymbolTest> = Ordered::default();
     let mut untested = false;
     for name in names {
         let row = match resolve_name(db, layer, name, path)? {
@@ -1299,34 +1325,25 @@ pub fn tests_for(
             }
         };
         let node = Node::of_row(&row).shown();
-        let found = impact_of(db, layer, &seeds_of(db, layer, &row)?, None, false)?;
+        let found = impact_of(db, layer, &seeds_of(db, layer, &row)?, None, true)?;
         untested |= found.must.tests.values.is_empty();
-        for test in sorted_tests(&found.must.tests) {
-            if tests
-                .get(&test.test)
-                .is_none_or(|known| test.depth < known.depth)
-            {
-                tests.set(
-                    test.test.clone(),
-                    SymbolTest {
-                        test: test.test,
-                        reaches: test.reaches,
-                        depth: test.depth,
-                        symbol: node.qualified_name.clone(),
-                        held: test.held,
-                        through: test.through,
-                    },
-                );
-            }
+        add_symbol_tests(&mut tests, &found.must.tests, &node);
+        if let Some(may) = &found.may {
+            add_symbol_tests(&mut possible, &may.may_tests, &node);
         }
         symbols.push(node);
     }
-    let mut tests = tests.values;
-    tests.sort_by(|a, b| {
-        a.depth
-            .cmp(&b.depth)
-            .then_with(|| locale_compare(&a.test, &b.test))
-    });
+    // A test that surely reaches one symbol asked about is to be run, whatever else it may reach.
+    possible.values.retain(|test| !tests.contains(&test.test));
+    let by_depth = |found: Ordered<String, SymbolTest>| {
+        let mut tests = found.values;
+        tests.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| locale_compare(&a.test, &b.test))
+        });
+        tests
+    };
     let not_followed = if untested {
         not_followed(db, layer)?
     } else {
@@ -1334,7 +1351,8 @@ pub fn tests_for(
     };
     Ok(TestsForAnswer {
         symbols,
-        tests,
+        tests: by_depth(tests),
+        possible_tests: by_depth(possible),
         misses,
         not_followed,
     })

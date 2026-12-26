@@ -9,6 +9,7 @@ use tree_sitter::Node;
 
 use super::evaluated_outside;
 use super::scopes::{Binding, Found, is_scope, walk_node, walk_scope};
+use crate::contract::Meaning;
 use crate::tree16::{Source16, ancestors, descendants_of_type, field_children, named, start};
 
 /// What a use of a module's name is of.
@@ -18,8 +19,8 @@ pub enum Use {
     Only,
     /// Of the several things the module binds the name to, the one that holds there.
     Of(Binding),
-    /// No one binding holds there on proof.
-    Unproven,
+    /// No one binding holds there on proof: each that may.
+    Unproven(Vec<Meaning>),
 }
 
 /// The bindings that may hold at a point, each by its name's place and its own in `Several::all`.
@@ -107,8 +108,7 @@ impl Several {
         several
     }
 
-    /// What the use of the module's `name` at `node` is of. Code of a function or a lambda runs
-    /// later, once the module has run; other code runs where it is written.
+    /// What the use of the module's `name` at `node` is of.
     pub fn at(
         &self,
         node: Node<'_>,
@@ -116,9 +116,35 @@ impl Several {
         src: &Source16,
         is_stub: &dyn Fn(Node<'_>) -> bool,
     ) -> Use {
-        let Some(&place) = self.places.get(name) else {
-            return Use::Only;
-        };
+        match self.live_at(node, name, src, is_stub).as_deref() {
+            None => Use::Only,
+            Some([one]) if **one != Binding::Value => Use::Of((*one).clone()),
+            Some(live) => Use::Unproven(meanings(live)),
+        }
+    }
+
+    /// Each thing the module's `name` may be at `node`; None for a name it binds to one thing or none.
+    pub fn may_be(
+        &self,
+        node: Node<'_>,
+        name: &str,
+        src: &Source16,
+        is_stub: &dyn Fn(Node<'_>) -> bool,
+    ) -> Option<Vec<Meaning>> {
+        let live = self.live_at(node, name, src, is_stub)?;
+        Some(meanings(&live))
+    }
+
+    /// The bindings of the module's `name` that may hold at `node`, of a name with several. Code of a
+    /// function or a lambda runs later, once the module has run; other code runs where it is written.
+    fn live_at(
+        &self,
+        node: Node<'_>,
+        name: &str,
+        src: &Source16,
+        is_stub: &dyn Fn(Node<'_>) -> bool,
+    ) -> Option<Vec<&Binding>> {
+        let place = *self.places.get(name)?;
         let (mut later, mut generator) = (None, false);
         let (mut child, mut grandchild) = (node, None);
         for scope in ancestors(node) {
@@ -147,11 +173,7 @@ impl Several {
         if self.rebound.contains(&place) {
             live.extend(all.iter().position(|b| *b == Binding::Value));
         }
-        let mut live = live.into_iter();
-        match (live.next(), live.next()) {
-            (Some(one), None) if all[one] != Binding::Value => Use::Of(all[one].clone()),
-            _ => Use::Unproven,
-        }
+        Some(live.into_iter().map(|one| &all[one]).collect())
     }
 
     /// Whether the module defines `name` as a function or a class, among other things.
@@ -164,8 +186,9 @@ impl Several {
     }
 
     /// Each name the module binds to more than one thing, with the line of the function or class it
-    /// is once another file has imported the module; None when it is no one of them on proof.
-    pub fn settled(&self) -> Vec<(String, Option<u32>)> {
+    /// is once another file has imported the module; when it is no one of them on proof, each thing it
+    /// may be.
+    pub fn settled(&self) -> Vec<(String, Result<u32, Vec<Meaning>>)> {
         let mut names: Vec<(&String, usize)> = self
             .places
             .iter()
@@ -173,15 +196,15 @@ impl Several {
             .collect();
         names.sort_by_key(|(_, place)| *place);
         let line_of = |place: usize| {
-            let mut live = of_name(&self.imported, place);
-            let one = live.next().filter(|_| live.next().is_none())?;
-            match &self.all[place][one] {
-                Binding::Function { line } | Binding::Class { line }
-                    if !self.rebound.contains(&place) =>
-                {
-                    Some(*line)
-                }
-                _ => None,
+            let mut live: BTreeSet<usize> = of_name(&self.imported, place).collect();
+            let all = &self.all[place];
+            if self.rebound.contains(&place) {
+                live.extend(all.iter().position(|b| *b == Binding::Value));
+            }
+            let live: Vec<&Binding> = live.into_iter().map(|one| &all[one]).collect();
+            match live[..] {
+                [Binding::Function { line } | Binding::Class { line }] => Ok(*line),
+                _ => Err(meanings(&live)),
             }
         };
         names
@@ -238,6 +261,24 @@ impl Several {
         self.ends.borrow_mut().insert(key, end.clone());
         end
     }
+}
+
+/// What each of `bindings` says a name is.
+fn meanings(bindings: &[&Binding]) -> Vec<Meaning> {
+    let meaning = |binding: &&Binding| match binding {
+        Binding::Function { line } | Binding::Class { line } | Binding::Stub { line } => {
+            Meaning::Defined { line: *line }
+        }
+        Binding::Import { name, module } => Meaning::Imported {
+            name: name.clone(),
+            module: module.clone(),
+        },
+        Binding::Module { module } => Meaning::Module {
+            module: module.clone(),
+        },
+        Binding::Value | Binding::Global => Meaning::Value,
+    };
+    bindings.iter().map(meaning).collect()
 }
 
 /// The live bindings of the name at `place`.
