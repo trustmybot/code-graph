@@ -748,6 +748,7 @@ impl Resolver {
                 | ExtractedExport::All { .. }
                 | ExtractedExport::Item { .. }
                 | ExtractedExport::Placed { .. }
+                | ExtractedExport::Loads { .. }
                 | ExtractedExport::Macro { .. }
                 | ExtractedExport::Included { .. } => {
                     unreachable!("none exports a name by name")
@@ -903,6 +904,7 @@ impl Resolver {
                     ExtractedExport::All { .. }
                     | ExtractedExport::Item { .. }
                     | ExtractedExport::Placed { .. }
+                    | ExtractedExport::Loads { .. }
                     | ExtractedExport::Macro { .. }
                     | ExtractedExport::Included { .. } => {}
                 }
@@ -1645,6 +1647,11 @@ impl Resolver {
             })
         };
         Ok(held.and_then(|held| self.declared_symbol(held, true)))
+    }
+
+    /// The Rust files only a test build has, whose every symbol is test code.
+    pub fn only_in_tests(&self) -> HashSet<String> {
+        self.rust_modules.only_in_tests()
     }
 
     /// Whether what the file `from` writes is all that may give the name of `edge`: not so where

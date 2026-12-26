@@ -131,6 +131,16 @@ struct Line {
     name: String,
 }
 
+/// A line `mod name;` as `ExtractedExport::Loads` gives it: a place its file may be at, from the
+/// file `from`.
+struct Load {
+    from: String,
+    path: String,
+    by_path: bool,
+    beside: bool,
+    in_test: bool,
+}
+
 /// A line that may be the one of a file.
 struct Declaration<'a> {
     line: &'a Line,
@@ -175,6 +185,9 @@ struct Written {
     /// The files a `#[path]` attribute or a macro's input may make a module of, wherever it is, and
     /// those an `include!` takes in.
     placed: HashSet<String>,
+    /// Of them, those that something else than a `mod` line may make one: `loads` has no line of it.
+    placed_by_macros: HashSet<String>,
+    loads: Vec<Load>,
     /// Of the files that are read, those an `include!` takes in: the module that does may hold more
     /// names than the file writes.
     included: HashSet<String>,
@@ -201,6 +214,8 @@ pub(crate) struct ModuleTree {
     by_lines: Standings,
     /// The same where no macro and no file that is not read may hold another line for it.
     proven: Standings,
+    /// The files that a macro, or a file that is not read, may declare besides.
+    doubted: HashSet<String>,
 }
 
 impl ModuleTree {
@@ -215,7 +230,8 @@ impl ModuleTree {
             by_path: written.placed.clone(),
         };
         let by_lines = written.settled(&doubts);
-        doubts.by_path.extend(written.named_by_unread());
+        let by_unread = written.named_by_unread();
+        doubts.by_path.extend(by_unread.iter().cloned());
         // A file that is no longer proven may look for its own modules in two folders, and so may a
         // macro in it.
         let mut proven = written.settled(&doubts);
@@ -231,6 +247,46 @@ impl ModuleTree {
             written,
             by_lines,
             proven,
+            doubted: by_unread.into_iter().chain(doubts.by_name).collect(),
+        }
+    }
+
+    /// The files only a test build has: each `mod` line that may load one is under a condition that
+    /// holds only there, or in a file that is one too. None is a crate's root, taken in by an
+    /// `include!`, or a file that a line which cannot be read may load.
+    pub fn only_in_tests(&self) -> HashSet<String> {
+        let reading = self.written.under(&self.proven);
+        // The lines that may load each file, and the files whose own line is certain.
+        let mut loads_of: HashMap<String, Vec<&Load>> = HashMap::new();
+        let mut loaded: HashSet<String> = HashSet::new();
+        for load in &self.written.loads {
+            let files = reading.loaded_by(load);
+            if files.len() == 1 {
+                loaded.extend(files.iter().cloned());
+            }
+            for file in files {
+                loads_of.entry(file).or_default().push(load);
+            }
+        }
+        loads_of.retain(|file, _| {
+            loaded.contains(file)
+                && !self.doubted.contains(file)
+                && !self.written.placed_by_macros.contains(file)
+                && !self.written.included.contains(file)
+                && !reading.is_built(file)
+        });
+        let mut found: HashSet<String> = HashSet::new();
+        loop {
+            let more: Vec<String> = loads_of
+                .iter()
+                .filter(|(file, _)| !found.contains(*file))
+                .filter(|(_, loads)| loads.iter().all(|l| l.in_test || found.contains(&l.from)))
+                .map(|(file, _)| file.clone())
+                .collect();
+            if more.is_empty() {
+                return found;
+            }
+            found.extend(more);
         }
     }
 
@@ -285,16 +341,35 @@ impl Written {
                         held.push(is.clone());
                     }
                     // Which folder the path starts at depends on what the file is: each counts.
-                    ExtractedExport::Placed { module, path } => {
+                    ExtractedExport::Placed {
+                        module,
+                        path,
+                        in_macro,
+                    } => {
                         for folder in both_folders(file) {
                             for inline in ["", module.replace("::", "/").as_str()] {
                                 let at = posix::join(&[folder.as_str(), inline, path]);
                                 if written.files.contains(&at) {
+                                    if *in_macro {
+                                        written.placed_by_macros.insert(at.clone());
+                                    }
                                     written.placed.insert(at);
                                 }
                             }
                         }
                     }
+                    ExtractedExport::Loads {
+                        path,
+                        by_path,
+                        beside,
+                        in_test,
+                    } => written.loads.push(Load {
+                        from: file.clone(),
+                        path: path.clone(),
+                        by_path: *by_path,
+                        beside: *beside,
+                        in_test: *in_test,
+                    }),
                     // What a file of the commit that is read writes there is known, and its lines
                     // look for their files as those of one a `#[path]` attribute names.
                     ExtractedExport::Macro {
@@ -586,6 +661,26 @@ impl<'a> Reading<'a> {
     fn folders(&self, file: &str) -> Vec<String> {
         let standing = self.standings.get(file);
         standing.map_or_else(|| both_folders(file).to_vec(), |s| s.folders.clone())
+    }
+
+    /// The files the line `load` may load: more than one where it is not known what its own file is.
+    fn loaded_by(&self, load: &Load) -> BTreeSet<String> {
+        let folders = if load.beside {
+            vec![posix::dirname(&load.from)]
+        } else {
+            self.folders(&load.from)
+        };
+        let places = folders
+            .iter()
+            .map(|folder| posix::join(&[folder.as_str(), &load.path]));
+        let files = places.flat_map(|at| {
+            if load.by_path {
+                vec![at]
+            } else {
+                module_paths(&at).to_vec()
+            }
+        });
+        files.filter(|f| self.written.files.contains(f)).collect()
     }
 
     /// The files the line `mod name;` in the inline modules `inline` of `file` may place, each with
@@ -1025,6 +1120,181 @@ mod tests {
         });
         let names = files.iter().map(|(file, _)| file.to_string());
         ModuleTree::new(&exports.collect(), names)
+    }
+
+    /// The files of the texts that only a test build has, by their path.
+    fn only_in_tests(files: &[(&str, &str)]) -> Vec<String> {
+        let mut found: Vec<String> = tree_of(files).only_in_tests().into_iter().collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_file_a_test_only_line_loads_is_test_code_by_each_way_to_name_it() {
+        for (from, text, file) in [
+            ("src/lib.rs", "#[cfg(test)] mod util;", "src/util.rs"),
+            (
+                "src/lib.rs",
+                "#[cfg(test)] pub(crate) mod util;",
+                "src/util/mod.rs",
+            ),
+            (
+                "src/lib.rs",
+                "#[cfg(all(test, unix))] mod r#type;",
+                "src/type.rs",
+            ),
+            ("src/lib.rs", "#![cfg(test)] mod util;", "src/util.rs"),
+            (
+                "src/lib.rs",
+                "#[cfg(test)] mod a { mod util; }",
+                "src/a/util.rs",
+            ),
+            (
+                "src/lib.rs",
+                "mod a { #![cfg(test)] mod b { mod util; } }",
+                "src/a/b/util.rs",
+            ),
+            (
+                "src/lib.rs",
+                "#[cfg(test)] #[path = \"odd/x.rs\"] mod util;",
+                "src/odd/x.rs",
+            ),
+            (
+                "src/lib.rs",
+                "#[path = \"../t/x.rs\"] #[cfg(test)] mod util;",
+                "t/x.rs",
+            ),
+            (
+                "src/lib.rs",
+                "#[cfg(test)] #[path = \"t\"] mod a { mod util; }",
+                "src/t/util.rs",
+            ),
+            (
+                "src/lib.rs",
+                "mod a { #[cfg(test)] #[path = \"x.rs\"] mod b; }",
+                "src/a/x.rs",
+            ),
+            (
+                "src/lib.rs",
+                "#[cfg_attr(test, path = \"fake.rs\")] mod real;",
+                "src/fake.rs",
+            ),
+        ] {
+            assert_eq!(only_in_tests(&[(from, text), (file, "")]), [file], "{text}");
+        }
+        // In a file that is no root, a line looks in the folder of its stem, and a `#[path]` outside
+        // any inline module in the file's own.
+        for (text, file) in [
+            ("#[cfg(test)] mod util;", "src/a/util.rs"),
+            (
+                "#[cfg(test)] #[path = \"a_tests.rs\"] mod tests;",
+                "src/a_tests.rs",
+            ),
+            (
+                "#[cfg(test)] mod b { #[path = \"x.rs\"] mod c; }",
+                "src/a/b/x.rs",
+            ),
+            (
+                "#[cfg(test)] #[path = \"b\"] mod b { mod c; }",
+                "src/b/c.rs",
+            ),
+        ] {
+            let files = [("src/lib.rs", "mod a;"), ("src/a.rs", text), (file, "")];
+            assert_eq!(only_in_tests(&files), [file], "{text}");
+        }
+    }
+
+    #[test]
+    fn a_file_that_only_a_test_only_file_loads_is_test_code() {
+        assert_eq!(
+            only_in_tests(&[
+                (
+                    "src/lib.rs",
+                    "mod a; #[cfg(test)] #[path = \"t/x.rs\"] mod util;"
+                ),
+                ("src/a.rs", ""),
+                ("src/t/x.rs", "mod deep; mod shared;"),
+                ("src/t/deep.rs", "mod down;"),
+                ("src/t/deep/down.rs", ""),
+                ("src/t/shared.rs", ""),
+            ]),
+            [
+                "src/t/deep.rs",
+                "src/t/deep/down.rs",
+                "src/t/shared.rs",
+                "src/t/x.rs"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_that_may_be_loaded_outside_tests_is_no_test_code() {
+        for text in [
+            "mod util;",
+            "#[cfg(any(test, feature = \"x\"))] mod util;",
+            "#[cfg(not(test))] mod util;",
+            "#[cfg(test)] mod util; #[cfg(not(test))] mod util;",
+            "#[cfg(test)] mod util; #[path = \"util.rs\"] mod other;",
+            "#[cfg(test)] mod util; #[cfg_attr(unix, path = \"util.rs\")] mod other;",
+            "#[cfg(test)] #[path = \"util.rs\"] mod other; each! { mod util; }",
+            "#[cfg(test)] #[path = \"util.rs\"] mod other; line!(util);",
+            "#[cfg(test)] mod util; include!(\"util.rs\");",
+            "#[cfg(test)] mod util; mod a { fn f() { include!(\"util.rs\"); } }",
+            "#[cfg_attr(test, path = \"fake.rs\")] mod util;",
+            "mod tests { mod x; } #[doc = \"cfg(test)\"] mod util;",
+        ] {
+            let files = [("src/lib.rs", text), ("src/util.rs", "")];
+            assert_eq!(only_in_tests(&files), [""; 0], "{text}");
+        }
+        // The second line is in another file, in another crate of the package, or in a file the
+        // test-only one loads too.
+        for (file, text) in [
+            ("src/a.rs", "#[path = \"util.rs\"] mod b;"),
+            ("src/main.rs", "mod util;"),
+            ("examples/e.rs", "#[path = \"../src/util.rs\"] mod util;"),
+        ] {
+            let files = [
+                ("src/lib.rs", "mod a; #[cfg(test)] mod util;"),
+                (file, text),
+                ("src/util.rs", "mod deep;"),
+                ("src/util/deep.rs", ""),
+            ];
+            assert_eq!(only_in_tests(&files), [""; 0], "{file}");
+        }
+    }
+
+    #[test]
+    fn a_root_and_a_file_no_certain_line_loads_are_no_test_code() {
+        assert_eq!(
+            only_in_tests(&[
+                (
+                    "src/lib.rs",
+                    "#[cfg(test)] mod tool; #[cfg(test)] mod gone;"
+                ),
+                // A `main` makes it a program `Cargo.toml` may name.
+                ("src/tool.rs", "fn main() {}"),
+                ("src/loose.rs", ""),
+                // Nothing says what the file is, so its line may load either.
+                ("odd/x.rs", "#[cfg(test)] mod y;"),
+                ("odd/y.rs", ""),
+                ("odd/x/y.rs", ""),
+                // Two files that load each other are in no crate.
+                ("ring/a.rs", "#[path = \"b.rs\"] mod b;"),
+                ("ring/b.rs", "#[path = \"a.rs\"] mod a;"),
+            ]),
+            [""; 0]
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_not_read_may_load_any_file_of_its_package() {
+        let exports = [("src/lib.rs", "#[cfg(test)] mod util; mod big;")].map(|(file, text)| {
+            let given = extract_rust(file, text).expect("a Rust file").exports;
+            (file.to_string(), given)
+        });
+        let names = ["src/lib.rs", "src/util.rs", "src/big.rs"].map(str::to_string);
+        let tree = ModuleTree::new(&exports.into_iter().collect(), names);
+        assert!(tree.only_in_tests().is_empty());
     }
 
     #[test]

@@ -766,6 +766,9 @@ impl<'a, 't> RustFile<'a, 't> {
         } else {
             at
         };
+        if t == MOD_ITEM && node.child_by_field_name("body").is_none() {
+            self.file_loaded(node, at.in_test);
+        }
         let name = field_text(node, "name", self.src).filter(|n| !n.is_empty());
         let qualified = |own: &str| {
             if at.in_block {

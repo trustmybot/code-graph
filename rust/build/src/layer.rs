@@ -791,6 +791,27 @@ fn apply_layer(
         }
     }
 
+    // A name in a macro's input is resolved by no name rule.
+    let resolvable: Vec<Pending> = pending
+        .iter()
+        .filter(|(_, _, edge)| edge.in_macro != Some(1))
+        .map(|(file, _, edge)| Pending {
+            from: file.to_string(),
+            edge: (*edge).clone(),
+        })
+        .collect();
+    let tree_files: HashSet<String> = planned.tree.iter().map(|e| e.path.clone()).collect();
+    let resolver = Resolver::new(
+        candidates,
+        &resolvable,
+        ImportConfig::new(&planned.configs),
+        exports,
+        &tree_files,
+    );
+    // A file only a test build has is test code, whatever its own text marks. Its node is none, as
+    // that of a file with `#![cfg(test)]`: its lane is the "tests" area's answer.
+    let only_in_tests = resolver.only_in_tests();
+
     // A symbol's container and owner come before it in its file's list, so their ids are known.
     let mut ids: Vec<i64> = Vec::with_capacity(symbol_rows.len());
     let mut functions = 0;
@@ -820,7 +841,8 @@ fn apply_layer(
                 lang: s.lang.clone().unwrap_or_default(),
                 makes_objects: s.makes_objects == Some(1),
                 constructs: s.constructs == Some(1),
-                marked_test: s.marked_test == Some(1),
+                marked_test: s.marked_test == Some(1)
+                    || (s.kind != labels::FILE && only_in_tests.contains(*file)),
                 body_hash: code_hash(s).map(str::to_string),
                 default_export: s.default_export == Some(1),
             },
@@ -887,23 +909,6 @@ fn apply_layer(
         .filter(|p| p.lang.is_some() && p.extraction.is_none())
         .count() as i64;
 
-    // A name in a macro's input is resolved by no name rule.
-    let resolvable: Vec<Pending> = pending
-        .iter()
-        .filter(|(_, _, edge)| edge.in_macro != Some(1))
-        .map(|(file, _, edge)| Pending {
-            from: file.to_string(),
-            edge: (*edge).clone(),
-        })
-        .collect();
-    let tree_files: HashSet<String> = planned.tree.iter().map(|e| e.path.clone()).collect();
-    let resolver = Resolver::new(
-        candidates,
-        &resolvable,
-        ImportConfig::new(&planned.configs),
-        exports,
-        &tree_files,
-    );
     let mut unresolved = 0;
     let mut written = 0;
     let edge_row = |src: usize, edge: &ExtractedEdge| EdgeRow {

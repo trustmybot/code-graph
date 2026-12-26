@@ -76,7 +76,7 @@ pub(super) fn predicates(input: Node<'_>) -> Vec<Vec<Node<'_>>> {
 
 /// Whether a `cfg` predicate can hold only in a test build: `test`, an `all` with such a part, or an
 /// `any` whose every part is one. A `not` and an option of another name or with a value are none.
-fn only_in_tests(predicate: &[Node<'_>], src: &Source16) -> bool {
+pub(super) fn only_in_tests(predicate: &[Node<'_>], src: &Source16) -> bool {
     match predicate {
         [option] => src.text(*option) == TEST,
         [combinator, input] if input.kind() == TOKEN_TREE => {

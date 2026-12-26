@@ -5,8 +5,10 @@ use std::iter;
 
 use tree_sitter::Node;
 
-use super::test_marks::{CFG, INNER, OUTER, TEST, attribute_path, makes_test, predicates};
-use super::{TOKEN_TREE, is_comment};
+use super::test_marks::{
+    CFG, INNER, OUTER, TEST, attribute_path, makes_test, only_in_tests, predicates,
+};
+use super::{MOD_ITEM, TOKEN_TREE, is_comment};
 use crate::tree16::{Source16, ancestors, children, named};
 
 /// The attribute that writes others when its predicate holds, `#[cfg_attr(unix, cfg(test))]`
@@ -230,6 +232,53 @@ pub fn paths_of(item: Node<'_>, src: &Source16) -> Vec<String> {
     attributes.flat_map(|n| paths_within(n, src)).collect()
 }
 
+/// The paths the `#[path]` attributes of the module `item` give it, each with whether only a test
+/// build takes it, and whether a build may look for the module by its name.
+pub fn places_of(item: Node<'_>, src: &Source16) -> (Vec<(String, bool)>, bool) {
+    let mut given = Vec::new();
+    let mut by_name = true;
+    for attribute in attributes(item) {
+        match attribute_path(attribute, src).as_deref() {
+            Some(PATH) => {
+                by_name = false;
+                given.extend(
+                    paths_written(attribute, src)
+                        .into_iter()
+                        .map(|p| (p, false)),
+                );
+            }
+            Some(CFG_ATTR) => {
+                let input = attribute.child_by_field_name("arguments");
+                let predicate = input.and_then(|input| predicates(input).into_iter().next());
+                let in_test = predicate.is_some_and(|p| only_in_tests(&p, src));
+                given.extend(
+                    paths_within(attribute, src)
+                        .into_iter()
+                        .map(|p| (p, in_test)),
+                );
+            }
+            _ => {}
+        }
+    }
+    (given, by_name)
+}
+
+/// Whether `node`, an attribute, a token tree or a module, is a `mod` line or in an attribute that
+/// says where a module's file is.
+pub fn is_of_line(node: Node<'_>, src: &Source16) -> bool {
+    if node.kind() == MOD_ITEM {
+        return true;
+    }
+    let mut around = iter::once(node).chain(ancestors(node));
+    let Some(attribute) = around.find(|n| n.kind() == "attribute") else {
+        return false;
+    };
+    let places = [PATH, CFG_ATTR].map(|path| Some(path.to_string()));
+    let mut after = iter::successors(attribute.parent(), Node::next_sibling);
+    let item = after.find(|n| n.kind() != OUTER && !is_comment(*n));
+    places.contains(&attribute_path(attribute, src)) && item.is_some_and(|n| n.kind() == MOD_ITEM)
+}
+
 /// The files the tokens right in `node`, an attribute or a token tree, may make modules, each as a
 /// path: those of a `path = "…"`, and in a macro's input those of a line `mod a;` too.
 pub fn files_placed(node: Node<'_>, src: &Source16) -> Vec<String> {
@@ -384,7 +433,7 @@ mod tests {
         let text = "mod a { m! { pub mod /* c */ b { mod r#in { mod c; } } mod d; } }\nm! { #[path = \"p\"] /* c */ #[allow(x)] pub(crate) mod e { mod f; } #[path = \"no\"] use g; mod h { mod i; } }\n";
         let extraction = extract_rust("src/lib.rs", text).expect("a Rust file");
         let placed = extraction.exports.iter().filter_map(|e| match e {
-            ExtractedExport::Placed { module, path } => Some(format!("{module}/{path}")),
+            ExtractedExport::Placed { module, path, .. } => Some(format!("{module}/{path}")),
             _ => None,
         });
         assert_eq!(
@@ -438,7 +487,7 @@ mod tests {
             .exports
             .iter()
             .filter_map(|e| match e {
-                ExtractedExport::Placed { module, path } => Some(format!("{module}/{path}")),
+                ExtractedExport::Placed { module, path, .. } => Some(format!("{module}/{path}")),
                 _ => None,
             })
             .collect();

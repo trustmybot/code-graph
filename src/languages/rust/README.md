@@ -9,7 +9,7 @@ The code graph's rules for the files GitHub Linguist's list and rules call Rust 
 - An implementation is no node. Its functions are method nodes of the type it is for, `T.f`, an implementation of a trait for a type included. They are held by that type's node when the scope the implementation is written in declares the type; otherwise they are held by the file and named by the type's last path segment.
 - A trait's functions are method nodes named through the trait, `Tr.f`, the ones with no body included.
 - A function of an `extern` block is a declaration whose code is elsewhere: no node.
-- A function with a test attribute, and what an item under `#[cfg(test)]` holds, are marked as test code: [CODE_GRAPH.md, "The language's own mark"](../../../docs/CODE_GRAPH.md#the-languages-own-mark).
+- A function with a test attribute, what an item under `#[cfg(test)]` holds, and every symbol of a file that only a test build loads, as `#[cfg(test)] mod testutil;` does, are marked as test code: [CODE_GRAPH.md, "The language's own mark"](../../../docs/CODE_GRAPH.md#the-languages-own-mark).
 - A closure is an unnamed function, inside the node around it.
 - A `const` or a `static` at a file's top level is a global variable node. One in a block is a local.
 - A field node is data on a type or a module (trustmybot/tmb#312):

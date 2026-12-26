@@ -1731,17 +1731,22 @@ Where an area shows:
 
 ##### The language's own mark
 
-A mark is something the language or its test framework reads to build or run a test. A name, such as a module's `tests`, is never one. The extractor sets it on each symbol ([test_marks.rs](../rust/extract/src/rust/test_marks.rs)). Rust is the only language read for it.
+A mark is something the language or its test framework reads to build or run a test. A name, such as a module's `tests`, is never one. The extractor sets it on each symbol ([test_marks.rs](../rust/extract/src/rust/test_marks.rs)), and the build on those of a file only tests load. Rust is the only language read for it.
 
 - **A Rust function with a test attribute is test code**, and so is all it holds. The attribute's path ends in `test`, with or without arguments: `#[test]`, `#[tokio::test]`, `#[async_std::test]`.
   - **Attributes of another name that count**, by the last segment of their path, as each makes a test of the function it is on: `#[rstest]`, `#[test_case(…)]` and `#[test_matrix(…)]`, `#[quickcheck]`, `#[property_test]` and `#[wasm_bindgen_test]`. The built-in `#[bench]` counts, since only `rustc --test` builds it.
   - **What does not count.** `#[divan::bench]`, which is built without the test harness, and `#[fixture]`, which gives tests a value and is no test. A function written in the input of `proptest!` is no node, as a macro's input is tokens to the parser.
 - **Everything an item under `#[cfg(P)]` holds is test code, at any depth, when `P` can be true only in a test build**: `test`, an `all(…)` with such a part, or an `any(…)` whose every part is one. A struct's field with such a `cfg` counts too.
   - **Example.** `#[cfg(all(test, unix))] mod checks { … }` marks the module, its helpers, its types and their methods. `#[cfg(test)] impl Cart { … }` marks the methods it holds, not `Cart`.
-  - **What marks nothing.** `cfg(any(test, feature = "x"))`, as a build with the feature has the code too; `cfg(not(test))`, and any other `not(…)`; and `cfg_attr`.
+  - **What marks nothing.** `cfg(any(test, feature = "x"))`, as a build with the feature has the code too; `cfg(not(test))`, and any other `not(…)`; and a `cfg` that a `cfg_attr` writes.
   - **Two functions of one name.** `now` is written under `#[cfg(test)]` and again under `#[cfg(not(test))]`. Each is judged by its own mark. A lookup that has only the file and the name takes them as test code when both are marked.
 - **`#![cfg(test)]`** marks what the file, or the module it is written in, holds.
-- **Edge case.** `#[cfg(test)] mod checks;` names a module in a file of its own, and marks nothing: a `mod name;` has no node and no edge, so the graph does not know which file it is. In that file a function with a test attribute is marked by its own attribute, and a helper is production code until it is placed, or the file is added to tests.
+- **A file that only a test build loads is test code**: every symbol in it is marked, helpers included. The rule: every `mod name;` line that loads the file, up to a crate's root, is under a `cfg(P)` as above, or is in a file that is itself loaded by such lines alone.
+  - **The file a line loads** is found by Rust's own rules (items/modules.html#module-source-filenames): `name.rs`, `name/mod.rs`, the file a `#[path]` attribute names, and the folders of the inline modules around the line. `#[cfg_attr(test, path = "fake.rs")] mod real;` loads `fake.rs` in a test build alone.
+  - **Example.** `src/lib.rs` holds `#[cfg(test)] mod testutil;`, and `src/testutil.rs` holds `mod deep;`. Every symbol of `src/testutil.rs` and of `src/testutil/deep.rs` is test code. <!-- doc-review-ignore: missing_path -->
+  - **What marks nothing.** A file that another line loads without such a `cfg`, a line of a test or bench target's own file included; one an `include!` takes in; and one that is a crate's root or has a `fn main`.
+  - **Not proven, a limit**: a file that a macro may load as well, or whose package has a Rust file that is not read ([its README](../src/languages/rust/README.md), "What a file is follows from who may declare it"). It stays as its own marks say.
+  - **The mark is worked out at each build** from every file's `mod` lines ([rust_modules.rs](../rust/resolve/src/rust_modules.rs), `only_in_tests`), so it follows the declaring file when that alone changes. The file itself keeps the lane the tests area gives it.
 
 ### Answers and the Code page
 

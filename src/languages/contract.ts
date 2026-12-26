@@ -286,7 +286,12 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 //   `is` says what the name gives (RustModuleItem);
 // - placed: a file a Rust `mod` line may make a module of at a place the lookup does not follow:
 //   `path` as a `#[path]` attribute writes it, or as the line of a macro's input implies it.
-//   `module` as in item, an inline module that a `#[path]` moves by that path;
+//   `module` as in item, an inline module that a `#[path]` moves by that path; `in_macro` when no
+//   `mod` line or `#[path]` of one writes it, but a macro's input or another attribute;
+// - loads: a line `mod a;` of a Rust file, one for each place some build may look for its file at:
+//   `path` is the file a `#[path]` names (`by_path`), else the module's place, `a` for `a.rs` and
+//   `a/mod.rs`; it starts at the folder of the file's child modules, or with `beside` at the file's
+//   own folder; `in_test` when only a test build takes the module from there;
 // - macro: the module `module` of a Rust file calls a macro in an item's place, which may write a
 //   `mod` line of any name; `module` as in placed, and `by_path` when a
 //   `#[path]` moves it; `includes` is the file an `include!` takes in, a path from the file's folder;
@@ -298,7 +303,8 @@ export type ExtractedExport =
   | { kind: 'namespace'; name: string; source: string }
   | { kind: 'all'; names: string[] | null }
   | { kind: 'item'; module: string; name: string; is: RustModuleItem }
-  | { kind: 'placed'; module: string; path: string }
+  | { kind: 'placed'; module: string; path: string; in_macro?: true }
+  | { kind: 'loads'; path: string; by_path: boolean; beside: boolean; in_test: boolean }
   | { kind: 'macro'; module: string; by_path: boolean; includes?: string }
   | { kind: 'included'; path: string };
 

@@ -364,8 +364,25 @@ pub enum ExtractedExport {
     },
     /// A file a Rust `mod` line may make a module of at a place the lookup does not follow: `path`
     /// as a `#[path]` attribute writes it, or as the line of a macro's input implies it. `module`
-    /// as in `Item`, an inline module that a `#[path]` moves by that path.
-    Placed { module: String, path: String },
+    /// as in `Item`, an inline module that a `#[path]` moves by that path. `in_macro` when what
+    /// writes it is no `mod` line or `#[path]` of one, which `Loads` tells: a macro's input, or an
+    /// attribute with a `path` of its own.
+    Placed {
+        module: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_macro: bool,
+    },
+    /// A line `mod a;` of a Rust file, one entry for each place some build may look for its file at.
+    /// `path` is the file, where a `#[path]` attribute names it (`by_path`), else the module's
+    /// place, `a` for `a.rs` and `a/mod.rs`. It starts at the folder of the file's child modules, or
+    /// with `beside` at the file's own folder. `in_test` when only a test build takes it from there.
+    Loads {
+        path: String,
+        by_path: bool,
+        beside: bool,
+        in_test: bool,
+    },
     /// A module of a Rust file calls a macro in an item's place, which may write a `mod` line of any
     /// name: `module` as in `Placed`, for the folder that line looks for its file in, and `by_path`
     /// when a `#[path]` moves it. The macro is `include!` of the file `includes`, a path from the
