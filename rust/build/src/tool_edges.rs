@@ -482,6 +482,7 @@ fn make_nodes(
             fields: None,
             data: None,
             getter: None,
+            sql_params: None,
             java: None,
         });
     }

@@ -142,9 +142,40 @@ pub struct ExtractedSymbol {
     /// 1 on the getter of an accessor that has a setter too (`getter`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// The parameters a function hands unchanged to a database call as its SQL (`sqlParams`).
+    #[serde(rename = "sqlParams", skip_serializing_if = "Option::is_none")]
+    pub sql_params: Option<Vec<ArgumentPlace>>,
     /// What a lookup from another Java file asks of the symbol (`java`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaFacts>>,
+}
+
+/// How a call names a parameter: by its place among the arguments, counted from 0 with no receiver
+/// (`self`), or by its name. A parameter has each way a call may name it by, an argument one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArgumentPlace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ArgumentPlace {
+    /// Whether an argument at this place is given to `parameter`.
+    pub fn is_given_to(&self, parameter: &Self) -> bool {
+        (self.at.is_some() && self.at == parameter.at)
+            || (self.name.is_some() && self.name == parameter.name)
+    }
+}
+
+/// A string of code passed to a call that is no database call itself (`PassedString`): it is SQL only
+/// when each function the call is proven to reach hands that parameter to a database call
+/// (`ExtractedSymbol::sql_params`), which the build knows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PassedString {
+    /// The `pos` of the call's edge.
+    pub call: usize,
+    pub place: ArgumentPlace,
 }
 
 /// What a Java file says of one of its symbols to a name written in another file.
@@ -254,6 +285,10 @@ pub struct ExtractedEdge {
     /// Python. It is read from the syntax, never from how the name is used.
     #[serde(rename = "typeOnly", skip_serializing_if = "Option::is_none")]
     pub type_only: Option<u32>,
+    /// On an edge to a data source: the call whose argument its SQL is, without which it is none
+    /// (`passed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<Box<PassedString>>,
 }
 
 /// What a name written in a Java file is by where it stands (JLS 6.5.1), which says what else of
@@ -484,6 +519,9 @@ pub struct ExtractedShape {
     pub foreign: Vec<ShapeForeignKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reshapes: Option<bool>,
+    /// As on an edge to a data source (`ExtractedEdge::passed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<Box<PassedString>>,
 }
 
 /// A `const` a TypeScript or JavaScript file exports whose value may be a path or a part of one

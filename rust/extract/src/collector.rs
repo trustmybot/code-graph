@@ -4,6 +4,7 @@ use std::collections::HashMap;
 
 use crate::contract::{
     ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedShape, ExtractedSymbol, Extraction,
+    PassedString,
 };
 
 /// What a call edge carries besides its source, name and line: its receiver hint, where its name is
@@ -116,6 +117,27 @@ impl Collector {
     /// A table's shape a statement states (`shape`).
     pub fn shape(&mut self, shape: ExtractedShape) {
         self.shapes.push(shape);
+    }
+
+    /// Takes the edges and shapes `read` finds in a string of code passed to a call as `passed`. A
+    /// string that creates code that runs in the store gives nothing: a node cannot wait for the call.
+    pub fn passed_string(&mut self, passed: &PassedString, read: impl FnOnce(&mut Self)) {
+        let mut found = Self::default();
+        read(&mut found);
+        if !found.symbols.is_empty() {
+            return;
+        }
+        let passed = Some(Box::new(passed.clone()));
+        self.edges
+            .extend(found.edges.into_iter().map(|edge| ExtractedEdge {
+                passed: passed.clone(),
+                ..edge
+            }));
+        self.shapes
+            .extend(found.shapes.into_iter().map(|shape| ExtractedShape {
+                passed: passed.clone(),
+                ..shape
+            }));
     }
 
     /// One more statement the parser could not read (`statementsNotRead++`).

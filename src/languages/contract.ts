@@ -130,7 +130,15 @@ export interface ExtractedSymbol {
   // a signature with no body in TypeScript, an attribute in Python. Each hides a method of the
   // same name further up its parents. Absent when it has none, and on every other kind.
   fields?: string[];
+  // The parameters a function hands unchanged to a database call as its SQL; absent when there are none.
+  sqlParams?: ArgumentPlace[];
 }
+
+/** How a call names a parameter: by its place among the arguments, counted from 0 with no receiver, or by its name. */
+export type ArgumentPlace = { at?: number; name?: string };
+
+/** The call a string of code is passed to, by its edge's `pos`, and the string's place among its arguments. */
+export type PassedString = { call: number; place: ArgumentPlace };
 
 export interface ParamInfo {
   name: string;
@@ -175,6 +183,10 @@ export interface ExtractedEdge {
   // table. Its name is dst_name, '' when the code does not state one. A data source is no symbol
   // of a file: the layer holds one node of each kind and name, and edges go to it.
   data?: string;
+  // On an edge to a data source: the SQL is a string passed to the call at position `call`, and is
+  // none unless each function the call is proven to reach hands that parameter to a database call
+  // (`sqlParams`). `place` is the argument's.
+  passed?: PassedString;
   // Where the name it resolves is written: on a call, its position (CallAt), which tells two calls of
   // one name on one line apart (CODE_GRAPH.md, "Name-based and type-based resolution"); on a use that is no
   // call, such as a function passed as a value or a parent class, where that name is written, the
@@ -361,7 +373,7 @@ export type ShapeForeignKey = { columns: string[]; table: string; referred: stri
  * whether it also changes the table in a way not given (`reshapes`). It is no symbol and no edge:
  * the build stores it apart, for the diagram of a database.
  */
-export type ExtractedShape = { line: number } & (
+export type ExtractedShape = { line: number; passed?: PassedString } & (
   | { op: 'create'; table: string; columns: ShapeColumn[]; foreign: ShapeForeignKey[] }
   | { op: 'alter'; table: string; columns: ShapeColumn[]; foreign: ShapeForeignKey[]; reshapes: boolean }
 );

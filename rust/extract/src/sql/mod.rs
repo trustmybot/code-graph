@@ -263,6 +263,7 @@ fn add_statement(
                 })
                 .collect(),
             reshapes: shape.reshapes,
+            passed: None,
         });
     }
 }
@@ -604,6 +605,14 @@ fn lacking(refs: &[Ref], holed: &[Ref]) -> Vec<Ref> {
         .collect()
 }
 
+/// Whether a string of code holds an SQL-only token, as written or with its constants filled in: a
+/// constant is the string's own text, so its tokens count too.
+pub fn pieces_hold_token(pieces: &[StringPiece]) -> bool {
+    [Side::Written, Side::Filled]
+        .into_iter()
+        .any(|side| has_sql_only_token(&code_string(pieces, side).0))
+}
+
 /// The tables of a string of code whose constants a language filled in, with edges from `owner`
 /// (`sqlInFilledCode`). The string as written is cut into its statements, each filled in with its
 /// constants and read on its own; to the statements its filled-in text gives it adds every edge and
@@ -613,12 +622,11 @@ fn lacking(refs: &[Ref], holed: &[Ref]) -> Vec<Ref> {
 /// called is read only when its text as written, or with its constants filled in, holds an
 /// SQL-only token.
 pub fn sql_in_filled_code(pieces: &[StringPiece], owner: usize, called: bool, out: &mut Collector) {
-    let (written, written_starts) = code_string(pieces, Side::Written);
-    let filled_all: String = pieces.iter().map(|p| p.filled.as_str()).collect();
-    // A filled-in constant is the string's own text, so its tokens count too.
-    if !(called || has_sql_only_token(&written) || has_sql_only_token(&filled_all)) {
+    if !(called || pieces_hold_token(pieces)) {
         return;
     }
+    let (written, written_starts) = code_string(pieces, Side::Written);
+    let filled_all = code_string(pieces, Side::Filled).0;
     let written_readable = starts_like_statement(&written);
     let filled_readable = starts_like_statement(&filled_all);
     let lang = Some(SQL_LANGUAGE);

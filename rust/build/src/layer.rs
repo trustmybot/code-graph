@@ -18,8 +18,8 @@ use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
-    ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts, ModuleItem, PathConstant,
-    RE_EXPORT, RUNS, TYPE_USE, UnfinishedPath, WHOLE_READ, labels,
+    ArgumentPlace, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts, ModuleItem,
+    PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, UnfinishedPath, WHOLE_READ, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -85,6 +85,8 @@ pub(crate) struct Symbol {
     pub(crate) fields: Option<Vec<String>>,
     pub(crate) data: Option<Vec<String>>,
     pub(crate) getter: Option<u32>,
+    #[serde(rename = "sqlParams")]
+    pub(crate) sql_params: Option<Vec<ArgumentPlace>>,
     pub(crate) java: Option<Box<JavaFacts>>,
 }
 
@@ -112,6 +114,7 @@ pub(crate) struct Shape {
     columns: Vec<Column>,
     foreign: Vec<Foreign>,
     reshapes: Option<bool>,
+    passed: Option<Box<PassedString>>,
 }
 
 /// A file's `Extraction` as the `parsed` cache stores it, read back: the build works from the
@@ -857,12 +860,86 @@ fn apply_layer(
         ids.push(id);
     }
 
+    // The symbol of its own file a language's rules prove an edge goes to: its row among the layer's.
+    let own_proof = |src: usize, edge: &ExtractedEdge| {
+        let target = edge
+            .target
+            .filter(|_| resolver.holds_every_name(symbol_rows[src].0, edge));
+        target.map(|t| ResolvedTarget {
+            dst: (src - edge.src + t) as u64,
+            how: How::Exact,
+        })
+    };
+    // A reference as the build reads it, when that is not as its file wrote it, and its tool's answer.
+    let answered = |index: usize| {
+        let (file, _, edge) = pending[index];
+        // A name taken from a loaded module is that module's definition, or what it is without it when
+        // the module is known to give none.
+        let module_gives_none = resolver.loaded_definition(file, edge) == Ok(None);
+        let plain = without_load(edge).filter(|_| module_gives_none);
+        // A tool that stops in the file itself, at the variable that holds a loaded name or at a type
+        // the file gives the module, or that finds nothing, says less than the module does.
+        let answer = by_tool.answers.get(&index).filter(|answer| {
+            module_gives_none
+                || match answer {
+                    ToolAnswer::Unresolved { .. } => false,
+                    ToolAnswer::Resolved { nodes, .. } => {
+                        nodes.iter().any(|node| symbol_rows[*node].0 != file)
+                    }
+                    _ => true,
+                }
+        });
+        (plain, answer)
+    };
+    // The calls a string of code is passed to, by file and position.
+    let passed_to: HashSet<(&str, usize)> = pending
+        .iter()
+        .filter_map(|(file, _, edge)| Some((*file, edge.passed.as_ref()?.call)))
+        .collect();
+    let calls_passed: HashMap<(&str, usize), usize> = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, _, edge))| edge.kind == "calls" && edge.in_macro != Some(1))
+        .filter_map(|(index, (file, _, edge))| Some(((*file, edge.pos?), index)))
+        .filter(|(call, _)| passed_to.contains(call))
+        .collect();
+    // Whether a string is SQL by the call it is passed to: every function the call is proven to reach
+    // hands that parameter to a database call.
+    let is_sql = |file: &str, passed: Option<&PassedString>| {
+        let Some(passed) = passed else {
+            return true;
+        };
+        let Some(&index) = calls_passed.get(&(file, passed.call)) else {
+            return false;
+        };
+        let (_, src, edge) = pending[index];
+        let (plain, answer) = answered(index);
+        let edge = plain.as_ref().unwrap_or(edge);
+        let reached: Vec<usize> = match answer {
+            Some(ToolAnswer::Resolved { nodes, .. }) => nodes.clone(),
+            Some(_) => Vec::new(),
+            None => own_proof(src, edge)
+                .or_else(|| resolver.resolve(file, edge))
+                .map(|target| target.dst as usize)
+                .into_iter()
+                .collect(),
+        };
+        let hands = |node: &usize| {
+            let given = symbol_rows[*node].1.sql_params.as_deref();
+            given.is_some_and(|all| all.iter().any(|p| passed.place.is_given_to(p)))
+        };
+        !reached.is_empty() && reached.iter().all(hands)
+    };
+
     // `writeDataSources`: one node of each kind and name the layer's edges reach.
     let mut sources: HashMap<(&str, &str), i64> = HashMap::new();
-    for (_, _, edge) in &pending {
+    for (file, _, edge) in &pending {
         let Some(data) = edge.data.as_deref() else {
             continue;
         };
+        if !is_sql(file, edge.passed.as_deref()) {
+            continue;
+        }
         let key = (data, edge.dst_name.as_str());
         if sources.contains_key(&key) {
             continue;
@@ -875,7 +952,11 @@ fn apply_layer(
         let Some(extraction) = &plan.extraction else {
             continue;
         };
+        let path = plan.entry.path.as_str();
         for shape in &extraction.shapes {
+            if !is_sql(path, shape.passed.as_deref()) {
+                continue;
+            }
             write::write_shape(
                 db,
                 layer,
@@ -960,16 +1041,6 @@ fn apply_layer(
         )?;
         Ok(true)
     };
-    // The symbol of its own file a language's rules prove an edge goes to: its row among the layer's.
-    let own_proof = |src: usize, edge: &ExtractedEdge| {
-        let target = edge
-            .target
-            .filter(|_| resolver.holds_every_name(symbol_rows[src].0, edge));
-        target.map(|t| ResolvedTarget {
-            dst: (src - edge.src + t) as u64,
-            how: How::Exact,
-        })
-    };
     // Each value read stored, by its source and target: a symbol has one edge to what it reads,
     // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
@@ -985,27 +1056,12 @@ fn apply_layer(
     // Each member read as a value on no proof, by its source and name.
     let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
-        if feeds_selector_links(edge) {
+        if feeds_selector_links(edge) || !is_sql(file, edge.passed.as_deref()) {
             continue;
         }
-        // A name taken from a loaded module is that module's definition, or what it is without it when
-        // the module is known to give none.
-        let module_gives_none = resolver.loaded_definition(file, edge) == Ok(None);
-        let plain = without_load(edge).filter(|_| module_gives_none);
+        let (plain, answer) = answered(index);
         let edge = plain.as_ref().unwrap_or(edge);
         let kind = edge.kind.as_str();
-        // A tool that stops in the file itself, at the variable that holds a loaded name or at a type
-        // the file gives the module, or that finds nothing, says less than the module does.
-        let answer = by_tool.answers.get(&index).filter(|answer| {
-            module_gives_none
-                || match answer {
-                    ToolAnswer::Unresolved { .. } => false,
-                    ToolAnswer::Resolved { nodes, .. } => {
-                        nodes.iter().any(|node| symbol_rows[*node].0 != *file)
-                    }
-                    _ => true,
-                }
-        });
         // A name written as a call in a macro's input that its tool answers is no call is dropped.
         if edge.in_macro == Some(1) && answer == Some(&ToolAnswer::NotACall) {
             continue;

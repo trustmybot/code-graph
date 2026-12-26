@@ -4,6 +4,7 @@
 pub mod builtins;
 mod flow;
 mod holders;
+mod passed_sql;
 mod reads;
 mod scopes;
 mod strings;
@@ -22,7 +23,9 @@ use crate::contract::{
 use crate::js::{DOC_MAX, clip, one_line};
 use crate::kit::{hash_file_row, member_hint};
 use crate::md5_hex::md5_hex;
-use crate::sql::{SQL_ARGUMENT_NAMES, language_marked_lines, names_sql, sql_in_code};
+use crate::sql::{
+    SQL_ARGUMENT_NAMES, has_sql_only_token, language_marked_lines, names_sql, sql_in_code,
+};
 use crate::tree16::{
     self, COMMENT_TYPES, Source16, ancestors, children, descendants_of_type, doc_of, end,
     field_children, named, normalized_hash, signature_of, start, start_line,
@@ -657,6 +660,11 @@ const PYTHON_SQL_CALLS: [&str; 12] = [
 /// Whether `call` is a call of a database entry point, by the name it calls.
 fn is_sql_call(call: Node<'_>, src: &Source16) -> bool {
     called_name(call, src).is_some_and(|n| PYTHON_SQL_CALLS.contains(&n.as_str()))
+}
+
+/// The key of the symbol of the definition at `anchor`, its first decorator's place.
+fn definition_key(anchor: Node<'_>) -> String {
+    format!("def\u{0}{}", start(anchor))
 }
 
 /// The name a call calls: a plain name, or an attribute's own name.
@@ -1599,8 +1607,17 @@ impl<'t> Py<'t> {
                 reach: reach.map(str::to_string),
                 ..Default::default()
             },
-            Some(format!("def\u{0}{}", start(anchor))),
+            Some(definition_key(anchor)),
         )
+    }
+
+    /// Marks each function that hands a parameter unchanged to a database call.
+    fn keep_sql_params(&mut self) {
+        for (function, params) in passed_sql::sql_params(self) {
+            if let Some(row) = self.out.row_of(&definition_key(anchor_of(function))) {
+                self.out.symbol_mut(row).sql_params = Some(params);
+            }
+        }
     }
 
     /// `globalVariable`: a global variable node for a name `stmt` binds, up to the end of `last`.
@@ -2261,7 +2278,14 @@ impl<'t> Py<'t> {
             if marked != Some(false) {
                 let called =
                     marked == Some(true) || goes_to_sql_call(node, self.src, &self.sql_bound);
-                sql_in_code(&text, next.scope, first, last, called, &mut self.out);
+                let passed = passed_sql::passed_string(node, self.src)
+                    .filter(|_| !called && !has_sql_only_token(&text));
+                match passed {
+                    Some(passed) => self.out.passed_string(&passed, |out| {
+                        sql_in_code(&text, next.scope, first, last, true, out);
+                    }),
+                    None => sql_in_code(&text, next.scope, first, last, called, &mut self.out),
+                }
             }
         }
         for c in named(node) {
@@ -2538,6 +2562,7 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         in_function: false,
     };
     py.visit(root, &at)?;
+    py.keep_sql_params();
     Ok(py.out.finish())
 }
 
