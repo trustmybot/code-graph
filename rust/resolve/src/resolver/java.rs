@@ -151,12 +151,15 @@ impl Resolver {
         if let Some(id) = self.java_type_in_scope(from, names)? {
             return Ok(Some((id, used.members.as_slice())));
         }
-        // An on-demand import of what is not in the repo may give a type of the name.
+        // An on-demand import of what is not in the repo may give a type of the name, which obscures the
+        // package (6.4.2). By convention only a package's name starts in lower case (6.1), so such a
+        // name raises no doubt.
+        let named_as_package = used.name.starts_with(char::is_lowercase);
         let known = |name: &String| {
             let holder = name.rsplit_once('.').map_or("", |(holder, _)| holder);
             self.java_packages.names.contains(holder)
         };
-        if used.package != Some(1) || !names.iter().skip(1).all(known) {
+        if used.package != Some(1) || !(named_as_package || names.iter().skip(1).all(known)) {
             return Ok(None);
         }
         let mut package = used.name.clone();

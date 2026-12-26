@@ -289,7 +289,8 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 //   `module` as in item, an inline module that a `#[path]` moves by that path;
 // - macro: the module `module` of a Rust file calls a macro in an item's place, which may write a
 //   `mod` line of any name; `module` as in placed, and `by_path` when a
-//   `#[path]` moves it; `includes` is the file an `include!` takes in, a path from the file's folder.
+//   `#[path]` moves it; `includes` is the file an `include!` takes in, a path from the file's folder;
+// - included: a Rust file takes in the file at `path`, from its own folder, by an `include!` in any place.
 export type ExtractedExport =
   | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'held'; name: string; original: string; source: string }
@@ -298,7 +299,8 @@ export type ExtractedExport =
   | { kind: 'all'; names: string[] | null }
   | { kind: 'item'; module: string; name: string; is: RustModuleItem }
   | { kind: 'placed'; module: string; path: string }
-  | { kind: 'macro'; module: string; by_path: boolean; includes?: string };
+  | { kind: 'macro'; module: string; by_path: boolean; includes?: string }
+  | { kind: 'included'; path: string };
 
 // What a name of a Rust module is:
 // - value: the row of a function, a tuple struct, a `const` or a `static`, on proof;
@@ -307,6 +309,8 @@ export type ExtractedExport =
 // - used: what a `use` brings in, `original` of the module `source`;
 // - unproven: in some build the module of the name may be another one or none, as under `cfg`, or it
 //   is in the file a `#[path]` attribute names; under the name `self`, the whole file is under `cfg`;
+// - conditional: some build leaves out what the file's own module has under the name, and nothing else
+//   written there may give it then; an `include!` that takes the file in may;
 // - entry: under the name `main`, the file may hold the `main` a binary starts at;
 // - open: under the name `self`, a glob import or a macro of the module may give a name where the file
 //   of one of its `mod` lines is left out.
@@ -316,6 +320,7 @@ export type RustModuleItem =
   | 'inline'
   | { used: { source: string; original: string } }
   | 'unproven'
+  | 'conditional'
   | 'entry'
   | 'open';
 

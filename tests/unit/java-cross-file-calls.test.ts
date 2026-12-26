@@ -38,6 +38,9 @@ public class Tools {
   "app/other/Plain.java": "package app.other;\npublic class Plain { public int help; }\n",
   "app/other/Runs.java": "package app.other;\npublic class Runs implements Runnable { public void run() {} }\n",
   "app/other/Lost.java": "package app.other;\npublic class Lost { public static int help(int x) { return 0; } }\n",
+  "app/other/Up.java": "package app.other;\npublic class Up { public static class app { public static class a { public static class Tools { public static int help(int x) { return 0; } } } } }\n",
+  // A type named like the package its own package is in.
+  "app/lower/app.java": "package app.lower;\npublic class app { public static class a { public static class Tools { public static int help(int x) { return 0; } } } }\n",
   "app/other/Far.java": "package app.other;\npublic class Far { public static class Part {} }\n",
   // The file's folder is not its package's: `app.moved.Foo` is in moved/, and app/moved/ holds another.
   "app/moved/Foo.java": "package app.elsewhere;\npublic class Foo { public static final int K = 1; }\n",
@@ -99,6 +102,27 @@ const LINKED: Record<string, Reader> = {
     text: "class Use extends Part { }",
     edges: ["Use uses_type app/other/Far.java Far.Part"],
   },
+  "a type written with its package, beside an on-demand import of a library": {
+    imports: "import java.util.*;",
+    text: "class Use extends app.a.Base { }\nclass Does implements app.a.Unit { }\nclass Reads { int f() { return app.moved.Foo.K; } int g() { return app.a.Tools.help(1); } Object h() { return new app.a.Base(); } java.util.function.IntUnaryOperator i() { return app.a.Tools::help; } }",
+    edges: ["Does uses_type app/a/Unit.java Unit", "Reads.f reads_field moved/Foo.java Foo.K", `Reads.g ${HELP}`, "Reads.h calls app/a/Base.java Base", "Reads.i references app/a/Tools.java Tools.help", "Use uses_type app/a/Base.java Base"],
+  },
+  "a type of the package that is named like the first part, before the package": {
+    imports: "import java.util.*;",
+    text: "class Use { int f() { return app.a.Tools.help(1); } }",
+    beside: { "app.java": "class app { static class a { static class Tools { static int help(int x) { return x; } } } }" },
+    edges: ["Use.f calls $/app.java app.a.Tools.help"],
+  },
+  "a type an on-demand import gives that is named like the first part, before the package": {
+    imports: "import app.lower.*;\nimport java.util.*;",
+    text: "class Use { int f() { return app.a.Tools.help(1); } }",
+    edges: ["Use.f calls app/lower/app.java app.a.Tools.help"],
+  },
+  "a type a single-type import gives that is named like the first part, before the package": {
+    imports: "import app.lower.app;\nimport java.util.*;",
+    text: "class Use { int f() { return app.a.Tools.help(1); } }",
+    edges: ["Use.f calls app/lower/app.java app.a.Tools.help"],
+  },
   "a type of a package that no type in scope is named like": {
     imports: "import app.a.*;",
     text: "class Use extends Shape.Sub { }\nclass Reads { int f() { return Shape.Sub.K + Shape.Sub.help(1); } }",
@@ -142,6 +166,11 @@ const NOT_LINKED: Record<string, Omit<Reader, "edges"> & { edges?: string[] }> =
     imports: "import app.a.Tools;\nimport app.other.Holds;",
     text: "class Use extends Holds { int f() { return Tools.help(1); } Object g() { return new Tools(); } }",
     edges: ["Use uses_type app/other/Holds.java Holds"],
+  },
+  "a member type, declared or inherited, hides a package of its name": {
+    imports: "import app.other.Up;\nimport java.util.*;",
+    text: "class Use extends Up { int f() { return app.a.Tools.help(1); } }\nclass Holds { static class app { static class a { static class Tools { static int help(int x) { return x; } } } } int f() { return app.a.Tools.help(1); } }",
+    edges: ["Use uses_type app/other/Up.java Up"],
   },
   "a type parameter hides an imported type": { imports: "import app.a.Tools;", text: "class Use<Tools> { int f() { return Tools.help(1); } }" },
   "a name before a dot is no package inside the file's own": {
@@ -218,6 +247,6 @@ jdkDescribe("with javac", () => {
   test("every edge by name is one javac gives", async () => {
     await buildLayer(db, project, commit, "types", { force: true, strategy: "type-based" });
     expect(layerRow(db, "types")?.strategy).toBe("type-based");
-    READERS.forEach(([name], at) => expect([name, edgesOf("types", at)]).toEqual([name, expect.arrayContaining(edgesOf("names", at))]));
+    READERS.forEach(([name, r], at) => expect([name, edgesOf("types", at)]).toEqual([name, expect.arrayContaining(r.edges)]));
   });
 });
