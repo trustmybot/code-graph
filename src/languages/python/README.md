@@ -58,16 +58,18 @@ Python has two candidate type checkers, Pyrefly and ty; code-graph uses one, cho
 
 1. A setting names it: `CODE_GRAPH_PYTHON_TOOL`, or the path tools.json gives `pyrefly` or `ty`. For example, `CODE_GRAPH_PYTHON_TOOL=ty` runs ty.
 2. Exactly one of the user's own `pyrefly` and `ty` is on PATH at a supported version (Pyrefly 1.5, ty 1.5.0): it runs, and nothing is installed. For example, Homebrew's `pyrefly` alone runs Pyrefly.
-3. Both are: the one the repo's top configures, `pyrefly.toml` or `[tool.pyrefly]` against `ty.toml` or `[tool.ty]`; configuring neither or both, rule 4's choice. For example, a repo with `[tool.ty]` in its `pyproject.toml` runs ty.
+3. Both are: the one the repo's top configures, `pyrefly.toml`, `.pyrefly.toml` or `[tool.pyrefly]` against `ty.toml` or `[tool.ty]`; configuring neither or both, rule 4's choice. For example, a repo with `[tool.ty]` in its `pyproject.toml` runs ty.
 4. Neither is: code-graph's pinned ty when `uv` or `ruff` is on PATH or in `~/.local/bin` or `~/.cargo/bin`, or the repo has `uv.lock`, `ruff.toml`, `.ruff.toml`, `[tool.uv]` or `[tool.ruff]`; else code-graph's pinned Pyrefly 1.5.3. For example, a repo with `uv.lock` on a machine with neither installs ty; one with no such sign installs Pyrefly. A user's copy below the lowest version counts as not found.
 
 The layer's note says which ran, where and why, such as `python: code-graph's Pyrefly 1.5.3 at <tools folder>/pyrefly (no Pyrefly, ty, uv or ruff found), so type-based resolution`. code-graph's copies go in its tools folder, never into the user's Python.
 
-## The settings files Pyrefly reads
+## The settings files Pyrefly and ty read
 
 Pyrefly runs on a copy of the commit's `.py` files and of each settings file it reads in their folders and the folders above: `pyrefly.toml`, `.pyrefly.toml`, `pyproject.toml`, `mypy.ini` and `pyrightconfig.json` (`CONFIG_FILES` in [pyrefly.rs](../../../rust/tools/src/pyrefly.rs)). Each of its own, `[tool.pyrefly]` among them, reaches it in full, or its answers are not used and the layer's note names the file. Settings for mypy or pyright it cannot read cost themselves alone: Pyrefly goes on without that file's, as in the repo itself, and the note names the file. For example, a `mypy.ini` with `mypy_path = libs` makes `import reqs` find `libs/reqs.py`. Which file it takes for a Python file is Pyrefly's own rule; it, and what keeps Pyrefly from starting, are in CODE_GRAPH.md, [Type-based resolution per language](../../../docs/CODE_GRAPH.md#type-based-resolution-per-language), "Type-based resolution for Python uses the developer's own Python", edge cases 4 and 6. A settings file changed in a commit is read when that commit is indexed.
 
-Stub files (`.pyi`) are not in the copy (edge case 7 there). ty's copy holds `pyrefly.toml` and `pyproject.toml`, and no `ty.toml`: settings ty has only there do not reach it. The environment is chosen the same way for both tools, so an interpreter that `mypy.ini` or `.pyrefly.toml` names at the repo's top also chooses ty's, though ty's copy holds neither file.
+Stub files (`.pyi`) are not in the copy (edge case 7 there). ty's copy holds each `ty.toml` and `pyproject.toml` (`TY_CONFIG_FILES` in [ty.rs](../../../rust/tools/src/ty.rs)). ty takes its settings from the repo's root; when it cannot take them all, the layer's note gives its reason and names the file (edge case 8 there, with the limits). The environment is chosen the same way for both tools, so an interpreter that `mypy.ini` or `.pyrefly.toml` names at the repo's top also chooses ty's, though ty's copy holds neither file.
+
+A `ty server` that ends midway leaves the calls it had answered; each other call is stored unresolved, `tool-error`, and the note counts them. The fixtures, value following and the overlays each add their answers only when ty answered all they asked, so one cut short adds none, and the note says so. With no call answered, name-based resolution makes Python's edges. When Pyrefly fails, the note gives its own error, without the log it writes first.
 
 ## The fixture module
 

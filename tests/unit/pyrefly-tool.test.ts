@@ -659,6 +659,7 @@ describe("settings in .pyrefly.toml, mypy.ini and pyrightconfig.json", () => {
   test.each([
     [".pyrefly.toml", (python: string) => `python-interpreter-path = "${python}"\nsite-package-path = ["${extra}"]\n`, BOTH],
     ["mypy.ini", (python: string) => `[mypy]\npython_executable = ${python}\n`, { extpkg: "external", extra: "unresolved" }],
+    ["pyproject.toml", (python: string) => `[tool.mypy]\npython_executable = "${python}"\n`, { extpkg: "external", extra: "unresolved" }],
   ])("the interpreter %s names stands for its environment and is not started", async (file, text, expected) => {
     const env = path.join(scratch, "env");
     const python = environment(env, "pyvenv.cfg");
@@ -670,30 +671,47 @@ describe("settings in .pyrefly.toml, mypy.ini and pyrightconfig.json", () => {
     expect(existsSync(started)).toBe(false);
   });
 
-  describe("the folder pyrightconfig.json names in stubPath", () => {
-    const STUBS = '{ "stubPath": "stubs" }\n';
+  describe.each([
+    ["pyrightconfig.json", (folder: string) => `{ "stubPath": "${folder}" }\n`],
+    ["pyproject.toml", (folder: string) => `[tool.pyright]\nstubPath = "${folder}"\n`],
+  ])("the folder %s names in stubPath", (file, names) => {
+    const STUBS = names("stubs");
     beforeEach(() => {
       installed(path.join(scratch, "site"), "extpkg");
       pythonOnPath(path.join(scratch, "site"));
     });
 
     test("is read beside the environment's packages, and before them", async () => {
-      const files = { "pyrightconfig.json": STUBS, "stubs/own/__init__.py": GO, "stubs/extpkg/__init__.py": GO };
+      const files = { [file]: STUBS, "stubs/own/__init__.py": GO, "stubs/extpkg/__init__.py": GO };
       const { calls } = await indexed({ "app/__init__.py": "", "app/main.py": callsGo(["own", "extpkg"]), ...files });
       expect(calls.map((c) => c.dst)).toEqual(["stubs/own/__init__.py", "stubs/extpkg/__init__.py"]);
     });
 
     test("for a part of the code keeps Pyrefly from starting, and the note names the file", async () => {
       const checks = countChecks();
-      const { note } = await index({ "one/pyrightconfig.json": STUBS, "one/use.py": "import own\n", "one/stubs/own/__init__.py": GO }, ["extpkg"]);
+      const { note } = await index({ [`one/${file}`]: STUBS, "one/use.py": "import own\n", "one/stubs/own/__init__.py": GO }, ["extpkg"]);
       expect(checks()).toBe(0);
-      expect(note).toContain("one/pyrightconfig.json names a folder of stub files for a part of the code");
+      expect(note).toContain(`one/${file} names a folder of stub files for a part of the code`);
     });
 
     test("stops nothing when it holds stub files alone, which Pyrefly is not given", async () => {
-      const { calls, note } = await index({ "one/pyrightconfig.json": STUBS, "one/use.py": "import own\n", "one/stubs/own/__init__.pyi": "def go() -> None: ...\n" }, ["extpkg"]);
+      const { calls, note } = await index({ [`one/${file}`]: STUBS, "one/use.py": "import own\n", "one/stubs/own/__init__.pyi": "def go() -> None: ...\n" }, ["extpkg"]);
       expect(calls).toEqual({ extpkg: "external" });
       expect(note).not.toContain("stub files");
+    });
+
+    test.each([
+      ["with", true],
+      ["without", false],
+    ])("outside the repo, a change of its files makes the layer stale, %s an environment", async (_, environmentFound) => {
+      if (!environmentFound) rmSync(path.join(bin, "python3"));
+      const stubs = path.join(scratch, "stubs");
+      writeFiles(stubs, { "own/__init__.py": GO });
+      expect((await index({ [file]: names(stubs) }, ["own"])).calls).toEqual({ own: "external" });
+      expect(await runIndex()).toContain("current");
+      writeFiles(stubs, { "own/__init__.py": "gone = 1\n" });
+      expect(await runIndex()).not.toContain("current");
+      expect(read().calls.map((c) => c.state)).toEqual(["unresolved"]);
     });
   });
 });

@@ -129,7 +129,7 @@ struct RepoSigns {
 }
 
 const PYREFLY_CONFIG: RepoSigns = RepoSigns {
-    files: &["pyrefly.toml"],
+    files: &["pyrefly.toml", ".pyrefly.toml"],
     table: "tool.pyrefly",
 };
 const TY_CONFIG: RepoSigns = RepoSigns {
@@ -210,8 +210,8 @@ fn ty() -> &'static dyn LanguageTool {
 /// 1. a setting names it: [`PYTHON_TOOL_ENV`], else the one tool whose path tools.json names;
 /// 2. exactly one of the user's own `pyrefly` and `ty` is found, at a version code-graph supports:
 ///    that one, and nothing is installed;
-/// 3. both are: the one the repo's top configures (`pyrefly.toml` or `[tool.pyrefly]`, `ty.toml` or
-///    `[tool.ty]`); configuring neither or both, rule 4's choice;
+/// 3. both are: the one the repo's top configures (`pyrefly.toml`, `.pyrefly.toml` or
+///    `[tool.pyrefly]`, `ty.toml` or `[tool.ty]`); configuring neither or both, rule 4's choice;
 /// 4. neither is: ty when the user works with uv or ruff ([`astral_sign`]), else Pyrefly; the
 ///    find order then finds code-graph's copy, or names the install.
 ///
@@ -327,11 +327,10 @@ pub fn choose_python_tool(
 }
 
 /// The files that mark a Python project's top when no `.git` is found above a folder.
-const PYTHON_TOP_FILES: [&str; 3] = ["pyproject.toml", "pyrefly.toml", "ty.toml"];
+const PYTHON_TOP_FILES: [&str; 4] = ["pyproject.toml", "pyrefly.toml", ".pyrefly.toml", "ty.toml"];
 
 /// The repo's top for a folder in it: the nearest folder at or above `from` holding `.git`, else
-/// the nearest holding `pyproject.toml`, `pyrefly.toml` or `ty.toml`; None when no folder above
-/// holds any. A relative `from` is read from the working folder.
+/// the nearest holding one of [`PYTHON_TOP_FILES`]; None when no folder above holds any. A relative `from` is read from the working folder.
 pub fn repo_top(from: &Path) -> Option<PathBuf> {
     let from = if from.is_absolute() {
         from.to_path_buf()
@@ -825,6 +824,16 @@ mod choice_tests {
             )
         );
         let m = both();
+        m.repo_file("uv.lock", "");
+        m.repo_file(".pyrefly.toml", "");
+        assert_eq!(
+            chosen(&m.choose()),
+            (
+                "Pyrefly",
+                "ty found too; the repo configures Pyrefly (.pyrefly.toml)"
+            )
+        );
+        let m = both();
         m.repo_file(
             "pyproject.toml",
             "[project]\nname = \"a\"\n\n[tool.pyrefly]\n",
@@ -1044,6 +1053,7 @@ mod choice_tests {
     fn run_from_a_subfolder_the_choice_reads_the_tops_config() {
         for (file, text, tool) in [
             ("pyrefly.toml", "", "Pyrefly"),
+            (".pyrefly.toml", "", "Pyrefly"),
             ("ty.toml", "", "ty"),
             ("pyproject.toml", "[tool.ty]\n", "ty"),
             ("pyproject.toml", "[tool.pyrefly]\n", "Pyrefly"),

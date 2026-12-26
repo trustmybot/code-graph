@@ -35,7 +35,7 @@ use crate::go::folders_of;
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::python_env::{
     Environment, NO_ENVIRONMENT, PyreflySettings, ask_package_paths, environment_of,
-    pyproject_has_tool, pyright_stub_path,
+    lends_settings, pyproject_has_tool, pyproject_stub_path, pyright_stub_path,
 };
 use crate::python_init::Constructions;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
@@ -80,11 +80,8 @@ pub const CONFIG_FILES: [&str; 5] = [
     PYRIGHT_SETTINGS,
 ];
 
-/// The settings files the scratch copy ty runs on holds.
-pub(crate) const TY_CONFIG_FILES: [&str; 2] = ["pyrefly.toml", PROJECT_MARKER];
-
 /// The settings file that marks the root of a repo with none there, empty.
-const PROJECT_MARKER: &str = "pyproject.toml";
+pub(crate) const PROJECT_MARKER: &str = "pyproject.toml";
 
 /// The table of a `pyproject.toml` that holds no settings of Pyrefly's, its head left open, by which
 /// Pyrefly, with no settings file of its own, takes the file's folder for the project's root before
@@ -1316,7 +1313,7 @@ struct SettingsFile {
     /// Whether it is a `pyproject.toml` with a table for one of [`ROOT_TOOLS`].
     marks_root: bool,
     /// The folders `site-package-path` names, as written; of pyright's settings, the one its
-    /// `stubPath` names, which Pyrefly reads as that.
+    /// `stubPath` names, which Pyrefly reads as that, in a `pyrightconfig.json` or a `pyproject.toml`.
     folders: Vec<String>,
 }
 
@@ -1369,7 +1366,11 @@ impl SettingsFile {
                 && ROOT_TOOLS
                     .iter()
                     .any(|tool| pyproject_has_tool(&text, tool)),
-            folders: settings.site_packages(),
+            folders: if settings.present {
+                settings.site_packages()
+            } else {
+                pyproject_stub_path(&text).into_iter().collect()
+            },
             rel,
             text,
         })
@@ -1456,6 +1457,19 @@ fn stub_folders(
         )),
         _ => Ok(all.unwrap_or_default()),
     }
+}
+
+/// The folders of stub files Pyrefly reads for some Python file, by the settings of pyright's it takes
+/// for that file.
+fn stub_places(repo: &Path, python: &[&(String, String)], configs: &[SettingsFile]) -> Vec<String> {
+    let names_one = |f: &SettingsFile| !f.is_pyreflys && !f.folders.is_empty();
+    if !configs.iter().any(names_one) {
+        return Vec::new();
+    }
+    let taken = python
+        .iter()
+        .filter_map(|(rel, _)| settings_above(rel, configs).filter(|f| names_one(f)));
+    each_once(taken.flat_map(|f| own_packages(repo, f)))
 }
 
 /// Whether a settings file of Pyrefly's is in a file's folder or in one above it.
@@ -1599,12 +1613,39 @@ fn may_hold_settings(file: &str, text: &str) -> bool {
 
 /// What Pyrefly says, each file named by its path in the repo: Pyrefly names one by its path in the
 /// repo's copy, at one of `roots`.
-fn in_repo(said: &str, roots: [&Path; 2]) -> String {
+pub(crate) fn in_repo(said: &str, roots: [&Path; 2]) -> String {
     let mut said = said.to_string();
     for root in roots {
         said = said.replace(&format!("{}/", root.display()), "");
     }
     said.replace(OWN_SETTINGS, ".toml")
+}
+
+/// Why a run of Pyrefly gave no report, in its own words: from the first error it logs or the place
+/// it panicked, else what it says after the last line of its log; how it ended when it says neither.
+/// Its log, told to be verbose, comes first and is left out.
+fn why_failed(stderr: &str, status: &str, roots: [&Path; 2]) -> String {
+    let logged = |line: &&str| {
+        let level = line.split_whitespace().next().unwrap_or("");
+        ["TRACE", "DEBUG", "INFO", "WARN"].contains(&level)
+    };
+    let lines: Vec<&str> = stderr.lines().collect();
+    let first_error = lines
+        .iter()
+        .position(|line| line.starts_with("ERROR ") || line.contains(" panicked at "));
+    let from = first_error.unwrap_or_else(|| {
+        let last_logged = lines.iter().rposition(logged);
+        last_logged.map_or(0, |at| at + 1)
+    });
+    let said: Vec<&str> = lines[from..]
+        .iter()
+        .copied()
+        .filter(|line| !logged(line))
+        .collect();
+    match in_repo(said.join("\n").trim().trim_start_matches("ERROR "), roots) {
+        said if said.is_empty() => format!("it ended with {status}"),
+        said => said,
+    }
 }
 
 /// The first settings file Pyrefly says it cannot read, and why: it checked the code under that one
@@ -1735,22 +1776,23 @@ fn run_in(
         .args(python.iter().map(|(rel, _)| rel.as_str()));
     let output = output_of(&mut check)
         .map_err(|error| format!("Pyrefly failed: {}", spawn_failure(program, &error)))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !out.join("pyrefly.pysa.json").exists() {
         return Err(format!(
             "Pyrefly failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            why_failed(&stderr, &output.status.to_string(), [&own, &repo])
         ));
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
     if let Some(said) = unread_settings(&stderr, [&own, &repo]) {
         return Err(format!("Pyrefly could not read its settings in {said}"));
     }
+    let stub_places = stub_places(&own, &python, &configs);
     let report = Report::read(&out, &repo, files, named || !stubs.is_empty())?;
     let folders = projects.iter().flat_map(|(_, folders)| folders);
     let read = folders.filter(|_| folders_not_read_for.is_none());
     Ok(Checked {
         report,
-        site_packages: each_once(read.chain(installed).cloned())
+        site_packages: each_once(read.chain(&stub_places).chain(installed).cloned())
             .into_iter()
             .filter(|place| !Path::new(place).starts_with(&own))
             .collect(),
@@ -1775,7 +1817,8 @@ pub fn run_pyrefly(
 }
 
 /// The settings file Pyrefly reads at the repo's root, as it chooses: the first of [`CONFIG_FILES`]
-/// there, a `pyproject.toml` only with a `[tool.pyrefly]` table; None for Pyrefly's defaults.
+/// there, a `pyproject.toml` with a `[tool.pyrefly]` table, else the `pyproject.toml` whose table for
+/// mypy or pyright it takes; None for Pyrefly's defaults.
 pub fn config_of(repo_dir: &Path) -> Option<&'static str> {
     let is_read = |name: &&str| {
         let file = repo_dir.join(name);
@@ -1787,11 +1830,66 @@ pub fn config_of(repo_dir: &Path) -> Option<&'static str> {
             .and_then(|text| PyreflySettings::read(name, &text))
             .is_some_and(|settings| settings.present)
     };
-    CONFIG_FILES.into_iter().find(is_read)
+    let lends = || {
+        std::fs::read_to_string(repo_dir.join(PROJECT_MARKER))
+            .is_ok_and(|text| lends_settings(&text))
+    };
+    let own = CONFIG_FILES.into_iter().find(is_read);
+    own.or_else(|| lends().then_some(PROJECT_MARKER))
+}
+
+/// The most files of a folder [`held_in`] tells apart.
+const MAX_HELD_FILES: usize = 10_000;
+
+/// What a site-packages folder holds, for the layer's record: the distributions installed there; or,
+/// for a folder with none, as one of stub files, each file of Python code with its size and the time
+/// it was changed, so that a change there makes the layer stale.
+pub(crate) fn held_in(place: &str) -> String {
+    let installed = distributions(place);
+    if !installed.is_empty() {
+        return installed.join(", ");
+    }
+    let mut files: Vec<String> = Vec::new();
+    let mut folders = vec![PathBuf::from(place)];
+    while let Some(folder) = folders.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for entry in entries {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let file = entry.path();
+            if kind.is_dir() {
+                folders.push(file);
+                continue;
+            }
+            let is_python = file.extension().is_some_and(|e| e == "py" || e == "pyi");
+            if !is_python || files.len() >= MAX_HELD_FILES {
+                continue;
+            }
+            let facts = std::fs::metadata(&file).ok();
+            let changed = facts.as_ref().and_then(|m| m.modified().ok());
+            let changed = changed.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+            files.push(format!(
+                "{} ({} bytes, {})",
+                file.strip_prefix(place).unwrap_or(&file).display(),
+                facts.map_or(0, |m| m.len()),
+                changed.map_or(0, |t| t.as_nanos()),
+            ));
+        }
+    }
+    if files.is_empty() {
+        return "none".to_string();
+    }
+    files.join(", ")
 }
 
 /// The installed distributions a site-packages folder lists, by their metadata folders' names.
-pub(crate) fn distributions(place: &str) -> Vec<String> {
+fn distributions(place: &str) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(place)
         .map(|entries| {
             entries
@@ -1961,15 +2059,7 @@ impl LanguageTool for PyreflyTool {
             environment_of(repo_dir, &copy_places.search_path).describe(),
         ];
         for place in places {
-            let held = distributions(place);
-            lines.push(format!(
-                "site-packages {place}: {}",
-                if held.is_empty() {
-                    "none".to_string()
-                } else {
-                    held.join(", ")
-                }
-            ));
+            lines.push(format!("site-packages {place}: {}", held_in(place)));
         }
         BuiltWith {
             packages: lines.join("\n"),
@@ -2409,6 +2499,67 @@ mod tests {
             ),
             ["a/mypy.ini: line 1: no closing bracket"]
         );
+    }
+
+    #[test]
+    fn a_failed_run_gives_pyreflys_own_error_without_its_log() {
+        let roots = [Path::new("/r/s/repo"), Path::new("/s/repo")];
+        let why = |stderr: &str| why_failed(stderr, "signal: 9 (SIGKILL)", roots);
+        let log = "DEBUG Checking 1 files (listing took 0.00s)\n INFO Running\n WARN Slow\n";
+        // What Pyrefly 1.5.3 writes when it cannot write its report, and when it cannot start to check.
+        let last = "When creating directory `/s/repo/x`: Operation not permitted (os error 1)\n";
+        let said = "When creating directory `x`: Operation not permitted (os error 1)";
+        assert_eq!(why(&format!("{log}{last}")), said);
+        assert_eq!(why(last), said);
+        let config = "ERROR /s/repo/pyrefly.toml: TOML parse error\n  |\nunclosed array\n\nFatal configuration error\n";
+        assert_eq!(
+            why(&format!("{log}{config}{log}")),
+            "pyrefly.toml: TOML parse error\n  |\nunclosed array\n\nFatal configuration error"
+        );
+        let panicked = "thread 'main' (1) panicked at crates/x.rs:1:2:\nno entry\n";
+        assert_eq!(
+            why(&format!("{log}{panicked}{log}")),
+            panicked.trim(),
+            "a line another thread logs after it is left out"
+        );
+        assert_eq!(why(log), "it ended with signal: 9 (SIGKILL)");
+        assert_eq!(why(""), "it ended with signal: 9 (SIGKILL)");
+    }
+
+    #[test]
+    fn a_folder_of_stub_files_is_recorded_by_its_files_and_an_environment_by_its_distributions() {
+        let folder = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-held-").unwrap();
+        let place = folder.to_string_lossy().into_owned();
+        assert_eq!(held_in(&place), "none");
+        std::fs::create_dir_all(folder.join("own")).unwrap();
+        std::fs::write(folder.join("own/notes.txt"), "x").unwrap();
+        assert_eq!(held_in(&place), "none");
+        std::fs::write(folder.join("own/a.py"), "x = 1\n").unwrap();
+        let first = held_in(&place);
+        assert!(first.contains("a.py (6 bytes, "), "{first}");
+        std::fs::write(folder.join("own/a.py"), "x = 12\n").unwrap();
+        assert_ne!(held_in(&place), first);
+        std::fs::create_dir_all(folder.join("own-1.0.dist-info")).unwrap();
+        let installed = held_in(&place);
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(installed, "own-1.0.dist-info");
+        assert_eq!(held_in("/nowhere/site"), "none");
+    }
+
+    #[test]
+    fn the_settings_file_read_at_the_root_may_be_a_pyproject_with_another_tools_table() {
+        let root = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-config-").unwrap();
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+        write(PROJECT_MARKER, "[tool.ruff]\n");
+        let ruff = config_of(&root);
+        write(PROJECT_MARKER, "[tool.mypy]\n");
+        let mypy = config_of(&root);
+        write(PYRIGHT_SETTINGS, "{}");
+        let pyright = config_of(&root);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(ruff, None);
+        assert_eq!(mypy, Some(PROJECT_MARKER));
+        assert_eq!(pyright, Some(PYRIGHT_SETTINGS));
     }
 
     #[test]

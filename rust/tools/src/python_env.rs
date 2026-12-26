@@ -195,6 +195,11 @@ impl PyreflySettings {
             .or_else(|| text(&CONDA_KEYS).map(Named::Conda))
     }
 
+    /// The one text the last setting with one of these keys holds.
+    fn text(&self, keys: &[&str]) -> Option<String> {
+        self.of(keys).last()?.texts.first().cloned()
+    }
+
     /// The folders `site-package-path` names, as written.
     pub fn site_packages(&self) -> Vec<String> {
         self.of(&SITE_PACKAGES_KEYS)
@@ -237,6 +242,59 @@ pub fn pyright_stub_path(text: &str) -> Option<String> {
     settings.get("stubPath")?.as_str().map(str::to_string)
 }
 
+/// The tool whose settings Pyrefly 1.5.3 takes from a `pyproject.toml` with no table of its own, as
+/// runs of it show: mypy, else pyright, by a table whose head begins a line and is written with no
+/// blanks or quotes. One set by a dotted key or an inline table is not read.
+fn lent_by(text: &str) -> Option<&'static str> {
+    let has_head = |tool: &str| {
+        text.lines().any(|line| {
+            let line = line.trim_start();
+            let head = line.strip_prefix("[[").or_else(|| line.strip_prefix('['));
+            head.and_then(|head| head.strip_prefix("tool."))
+                .and_then(|head| head.strip_prefix(tool))
+                .is_some_and(|rest| rest.starts_with(['.', ']']))
+        })
+    };
+    ["mypy", "pyright", "basedpyright"]
+        .into_iter()
+        .find(|tool| has_head(tool))
+}
+
+/// Whether Pyrefly takes settings of mypy's or pyright's from a `pyproject.toml` of this text.
+pub fn lends_settings(text: &str) -> bool {
+    lent_by(text).is_some()
+}
+
+/// The folder a `pyproject.toml` names in pyright's `stubPath`, as written, where Pyrefly reads it.
+pub fn pyproject_stub_path(text: &str) -> Option<String> {
+    let tool = lent_by(text).filter(|tool| *tool != "mypy")?;
+    PyreflySettings::below(&["tool", tool], text)?.text(&["stubPath"])
+}
+
+/// The interpreter a `pyproject.toml` names in mypy's `python_executable`, relative to the file's
+/// folder, where Pyrefly reads it.
+fn pyproject_interpreter(text: &str) -> Option<String> {
+    let tool = lent_by(text).filter(|tool| *tool == "mypy")?;
+    of_config_folder(&PyreflySettings::below(&["tool", tool], text)?.text(&["python_executable"])?)
+}
+
+/// A path of mypy's settings, relative to their file's folder; None when it is empty.
+fn of_config_folder(path: &str) -> Option<String> {
+    let own = path.strip_prefix("$MYPY_CONFIG_FILE_DIR/").unwrap_or(path);
+    (!own.is_empty()).then(|| own.to_string())
+}
+
+/// The Python environment ty's settings name in `environment.python`, as written: those of a
+/// `ty.toml`, or of the `[tool.ty]` table of a `pyproject.toml`.
+pub fn ty_environment(file: &str, text: &str) -> Option<String> {
+    let above: &[&str] = if is_pyproject(file) {
+        &["tool", "ty", "environment"]
+    } else {
+        &["environment"]
+    };
+    PyreflySettings::below(above, text)?.text(&["python"])
+}
+
 /// The interpreter a `mypy.ini` names in `python_executable`, relative to the file's folder: the last
 /// one its `[mypy]` section sets, a comment after it left out. None when Pyrefly 1.5.3 takes nothing
 /// of the file, as it cannot read a section left open or a key with no name.
@@ -251,9 +309,7 @@ fn mypy_interpreter(text: &str) -> Option<String> {
             && key.key.eq_ignore_ascii_case("python_executable")
     };
     let value = &ini.keys.iter().rev().find(is_mypys)?.value;
-    let path = value.split(['#', ';']).next().unwrap_or("").trim();
-    let own = path.strip_prefix("$MYPY_CONFIG_FILE_DIR/").unwrap_or(path);
-    (!own.is_empty()).then(|| own.to_string())
+    of_config_folder(value.split(['#', ';']).next().unwrap_or("").trim())
 }
 
 /// Whether a settings file is a `pyproject.toml`, which other tools' settings share.
@@ -436,7 +492,14 @@ fn root_config_environment(root: &Path) -> Option<Named> {
         crate::pyrefly::MYPY_SETTINGS => mypy_interpreter(&text).map(Named::Interpreter),
         // pyright's settings name no interpreter that Pyrefly takes.
         crate::pyrefly::PYRIGHT_SETTINGS => None,
-        _ => PyreflySettings::read(name, &text)?.environment(),
+        _ => {
+            let own = PyreflySettings::read(name, &text)?;
+            if own.present {
+                own.environment()
+            } else {
+                pyproject_interpreter(&text).map(Named::Interpreter)
+            }
+        }
     }
 }
 
@@ -644,6 +707,62 @@ mod tests {
         for text in ["", "{}", "{\"stubPath\": 3}", "[\"stubPath\"]"] {
             assert_eq!(pyright_stub_path(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_pyproject_lends_pyrefly_mypys_settings_or_pyrights() {
+        let stubs = "[tool.pyright]\nstubPath = 'stubs'\n";
+        for text in [
+            stubs,
+            "  [tool.basedpyright] # ours\n\"stubPath\" = \"stubs\"\n",
+            "[tool.pyright]\nstubPath = 'stubs'\n# [tool.mypy]\n",
+            "[tool.pyright]\nstubPath = 'stubs'\n[tool]\nmypy = {}\n",
+        ] {
+            assert_eq!(
+                pyproject_stub_path(text).as_deref(),
+                Some("stubs"),
+                "{text}"
+            );
+            assert!(lends_settings(text), "{text}");
+            assert_eq!(pyproject_interpreter(text), None, "{text}");
+        }
+        // Pyrefly reads neither table set so, and mypy's before pyright's.
+        for text in [
+            "tool.pyright.stubPath = 'stubs'\n",
+            "[tool]\npyright = { stubPath = 'stubs' }\n",
+            "[ tool . pyright ]\nstubPath = 'stubs'\n",
+            "[project]\nname = 'x'\n",
+        ] {
+            assert_eq!(pyproject_stub_path(text), None, "{text}");
+            assert!(!lends_settings(text), "{text}");
+        }
+        for mypy in ["[tool.mypy]\n", "[[tool.mypy.overrides]]\nmodule = 'x'\n"] {
+            assert_eq!(pyproject_stub_path(&format!("{stubs}{mypy}")), None);
+        }
+        assert_eq!(pyproject_stub_path("[tool.pyright]\nstubPath = 3\n"), None);
+        for path in ["v/bin/python", "$MYPY_CONFIG_FILE_DIR/v/bin/python"] {
+            let text = format!("{stubs}[tool.mypy]\npython_executable = '{path}'\n");
+            let named = pyproject_interpreter(&text);
+            assert_eq!(named.as_deref(), Some("v/bin/python"), "{text}");
+        }
+        for text in [
+            "[tool.mypy]\n",
+            "[tool.mypy]\npython_executable = ''\n",
+            "tool.mypy.python_executable = 'v/bin/python'\n",
+        ] {
+            assert_eq!(pyproject_interpreter(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn the_environment_tys_settings_name_is_read_from_either_file() {
+        let named = |file: &str, text: &str| ty_environment(file, text);
+        let own = "[environment]\npython = 'env'\n";
+        assert_eq!(named("ty.toml", own).as_deref(), Some("env"));
+        assert_eq!(named("pyproject.toml", own), None);
+        let table = "[tool.ty]\nenvironment = { python = 'env' }\n";
+        assert_eq!(named("pyproject.toml", table).as_deref(), Some("env"));
+        assert_eq!(named("ty.toml", "[environment]\nroot = ['src']\n"), None);
     }
 
     #[test]

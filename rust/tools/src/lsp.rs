@@ -3,7 +3,7 @@
 //! language server. Each message is framed by its Content-Length header; a request waits for the
 //! response of its id, a notification waits for nothing, and a request from the server, such as one
 //! for its work-done progress, is answered with nothing. The diagnostics the server publishes are
-//! kept by document, the latest standing.
+//! kept by document, the latest standing, and so is each error it shows the user.
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -19,6 +19,8 @@ use crate::spawn::{command_in, spawn_failure};
 const CONTENT_MODIFIED: i64 = -32801;
 /// LSP's error code for a request the server cancelled, as when it is busy.
 const SERVER_CANCELLED: i64 = -32802;
+/// The type of a `window/showMessage` that shows an error.
+const MESSAGE_ERROR: u64 = 1;
 /// How many times [`LanguageServer::request_all`] sends one request again that the server dropped.
 pub const MAX_RESENDS: usize = 3;
 
@@ -31,6 +33,8 @@ pub struct LanguageServer {
     incoming: Receiver<Value>,
     next: u64,
     diagnostics: HashMap<String, Vec<Value>>,
+    /// Each error the server asked to show the user, by its text.
+    shown_errors: Vec<String>,
     /// Why the server can answer no more: it stopped, or it never started.
     failed: Option<String>,
     /// What a `workspace/configuration` request is answered with, for each item it asks; None
@@ -140,6 +144,7 @@ impl LanguageServer {
             incoming,
             next: 0,
             diagnostics: HashMap::new(),
+            shown_errors: Vec::new(),
             failed: None,
             settings: None,
         })
@@ -148,6 +153,11 @@ impl LanguageServer {
     /// Why the server can answer no more, once it cannot.
     pub fn stopped_why(&self) -> Option<&str> {
         self.failed.as_deref()
+    }
+
+    /// The errors the server asked to show the user so far (`window/showMessage`).
+    pub fn shown_errors(&self) -> &[String] {
+        &self.shown_errors
     }
 
     /// Marks the server stopped, with how it ended, and returns why.
@@ -181,8 +191,8 @@ impl LanguageServer {
         if written { Ok(()) } else { Err(self.stopped()) }
     }
 
-    /// Takes in one message that is no response: diagnostics are kept, a request is answered with
-    /// nothing, any other notification is dropped.
+    /// Takes in one message that is no response: diagnostics and errors shown are kept, a request is
+    /// answered with nothing, any other notification is dropped.
     fn take_in(&mut self, message: Value) {
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id").cloned();
@@ -195,6 +205,13 @@ impl LanguageServer {
                     .and_then(Value::as_array);
                 if let (Some(uri), Some(list)) = (uri, list) {
                     self.diagnostics.insert(uri.to_string(), list.clone());
+                }
+            }
+            (Some("window/showMessage"), None) => {
+                let kind = message.pointer("/params/type").and_then(Value::as_u64);
+                let text = message.pointer("/params/message").and_then(Value::as_str);
+                if let (Some(MESSAGE_ERROR), Some(text)) = (kind, text) {
+                    self.shown_errors.push(text.to_string());
                 }
             }
             (Some("workspace/configuration"), Some(id)) if self.settings.is_some() => {
@@ -271,30 +288,52 @@ impl LanguageServer {
     /// Sends requests with at most `in_flight` unanswered at a time, and gives each one's result or
     /// the error the server answers with, by its message, in the order sent. One the server
     /// cancels as it is busy (LSP's `ContentModified` or `ServerCancelled`) is sent again, up to
-    /// [`MAX_RESENDS`] times.
+    /// [`MAX_RESENDS`] times. A server that stops before it answered them all is an error.
     pub fn request_all(
         &mut self,
         requests: &[(&str, Value)],
         in_flight: usize,
     ) -> Result<Vec<Result<Value, String>>, String> {
-        if let Some(why) = &self.failed {
-            return Err(why.clone());
-        }
+        self.request_each(requests, in_flight)
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| self.stopped())
+    }
+
+    /// As [`LanguageServer::request_all`], but a server that stops midway leaves the answers it had
+    /// given: None for each request it did not answer.
+    pub fn request_each(
+        &mut self,
+        requests: &[(&str, Value)],
+        in_flight: usize,
+    ) -> Vec<Option<Result<Value, String>>> {
         let mut out: Vec<Option<Result<Value, String>>> = vec![None; requests.len()];
+        if self.failed.is_some() {
+            return out;
+        }
         let mut sent: HashMap<u64, usize> = HashMap::new();
         let mut resends = vec![0usize; requests.len()];
         let mut waiting: std::collections::VecDeque<usize> = (0..requests.len()).collect();
         while !waiting.is_empty() || !sent.is_empty() {
-            while sent.len() < in_flight.max(1)
+            while self.failed.is_none()
+                && sent.len() < in_flight.max(1)
                 && let Some(i) = waiting.pop_front()
             {
                 self.next += 1;
                 let (method, params) = &requests[i];
-                self.send(json!({ "id": self.next, "method": method, "params": params }))?;
-                sent.insert(self.next, i);
+                let request = json!({ "id": self.next, "method": method, "params": params });
+                if self.send(request).is_ok() {
+                    sent.insert(self.next, i);
+                }
             }
-            let Some(message) = self.receive(None)? else {
-                continue;
+            // What a stopped server had written is still read, to its end.
+            let message = if self.failed.is_some() {
+                self.incoming.recv().ok()
+            } else {
+                self.receive(None).ok().flatten()
+            };
+            let Some(message) = message else {
+                break;
             };
             if message.get("method").is_some() {
                 self.take_in(message);
@@ -323,10 +362,7 @@ impl LanguageServer {
                 None => Some(Ok(message.get("result").cloned().unwrap_or(Value::Null))),
             };
         }
-        Ok(out
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err("no answer".to_string())))
-            .collect())
+        out
     }
 
     /// Sends a notification.
@@ -470,6 +506,38 @@ mod tests {
         assert!(why.starts_with("x stopped ("), "{why}");
         assert_eq!(server.request("third", json!({})), Err(why));
         server.close();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_ends_midway_leaves_the_answers_it_had_given_and_the_errors_it_showed() {
+        let framed = |body: &str| format!("Content-Length: {}\\r\\n\\r\\n{body}", body.len());
+        let script = format!(
+            "read -r line; printf '{}{}{}'; exit 3",
+            framed(
+                r#"{"method":"window/showMessage","params":{"type":1,"message":"no settings"}}"#
+            ),
+            framed(r#"{"method":"window/showMessage","params":{"type":3,"message":"hello"}}"#),
+            framed(r#"{"id":2,"result":7}"#),
+        );
+        let args = ["-c".to_string(), script];
+        let requests: Vec<(&str, Value)> = (0..500).map(|_| ("ask", json!({}))).collect();
+        let start = || LanguageServer::start("x", "/bin/sh", &args, Path::new("/"), &[]).unwrap();
+        let mut server = start();
+        let answers = server.request_each(&requests, 64);
+        assert_eq!(answers[1], Some(Ok(json!(7))));
+        assert_eq!(answers.iter().flatten().count(), 1);
+        assert_eq!(server.shown_errors(), ["no settings"]);
+        assert!(server.stopped_why().is_some());
+        assert!(
+            server
+                .request_each(&requests, 64)
+                .iter()
+                .all(Option::is_none)
+        );
+        server.close();
+        let why = start().request_all(&requests, 64).unwrap_err();
+        assert!(why.starts_with("x stopped ("), "{why}");
     }
 
     #[test]

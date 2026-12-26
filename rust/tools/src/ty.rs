@@ -2,7 +2,7 @@
 //! of Pyrefly by Python's tool rule (`choose_python_tool` in python_types.rs). The user's own `ty` is found by the
 //! find order, at 1.5.0 or later, else code-graph installs its pinned 1.5.0 from PyPI. One
 //! `ty server` runs over LSP on a scratch copy of the commit's tracked `.py` files and the settings
-//! files above them, with `return-type-inference = "always"`, and is asked, with at most
+//! files above them ([`TY_CONFIG_FILES`]), with `return-type-inference = "always"`, and is asked, with at most
 //! [`MAX_IN_FLIGHT`] requests unanswered:
 //! - at each call's name, its definition and its type's definition;
 //! - at each base of each class of the repo, the same, for the class's method resolution order
@@ -34,13 +34,14 @@
 //! back after each question was tried: value following asks the commit and the overlay in turn, so
 //! on flask that sent 90,735 `didChange`s and took 12.9 s, against 1.8 s with the second server and
 //! the same answers (docs/RUST_MIGRATION.md, "Step 6"). A question ty does not answer so is unknown,
-//! and gives no edge.
+//! and gives no edge. A server that ends midway leaves the calls it had answered
+//! ([`TyTypes::answer_in`]).
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::LazyLock;
 use tree_sitter::{Node, Parser};
@@ -52,9 +53,12 @@ use crate::contract::{
 };
 use crate::kit::{CopyPlaces, at_least, version_numbers};
 use crate::lsp::{LanguageServer, file_uri, uri_path};
-use crate::pyrefly::{TY_CONFIG_FILES, distributions, name_of, packages_of, write_repo};
+use crate::marked::{Lost, counted, failed_answer};
+use crate::pyrefly::{PROJECT_MARKER, held_in, in_repo, name_of, packages_of, write_repo};
 use crate::pytest_fixtures::answer_fixtures;
-use crate::python_env::{Environment, NO_ENVIRONMENT, environment_of};
+use crate::python_env::{
+    Environment, NO_ENVIRONMENT, environment_of, pyproject_has_tool, ty_environment,
+};
 use crate::python_init::Constructions;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
@@ -70,6 +74,22 @@ pub const LOWEST_TY: &str = "1.5.0";
 
 /// The ty code-graph installs.
 pub const TY_RELEASE: &str = "1.5.0";
+
+/// ty's own settings file, which it reads before the `[tool.ty]` table of a `pyproject.toml` beside
+/// it: with both, it takes nothing of the table.
+const TY_SETTINGS: &str = "ty.toml";
+
+/// The settings files the scratch copy holds, as ty 1.5.0 reads them. Asked of a repo, ty takes the
+/// settings at the repo's root for all its code, and none further down.
+const TY_CONFIG_FILES: [&str; 2] = [TY_SETTINGS, PROJECT_MARKER];
+
+/// What ty's log says before why it could not take its settings, and what it says after.
+const NOT_LOADED: &str = "Failed to load project for workspace `";
+const GOES_ON: &str = ". Continuing with";
+
+/// How many calls ty is asked about before the next ones: each call among them has its whole
+/// answer when ty ends at a later one.
+const CALLS_AT_ONCE: usize = 1024;
 
 /// The most requests sent to ty that it has not answered yet.
 pub const MAX_IN_FLIGHT: usize = 64;
@@ -963,6 +983,9 @@ struct Server {
     originals: Rc<Vec<String>>,
     /// Each state's texts that differ from the commit's, by file: state 0 is the commit.
     states: Vec<HashMap<usize, String>>,
+    /// Why a question had no answer since [`Server::take_lost`] was last asked: a server ended, or
+    /// did not start.
+    lost: Option<String>,
     /// Each library file read, None for one that cannot be read.
     library_files: HashMap<String, Option<LibraryFile>>,
     parser: Parser,
@@ -998,6 +1021,7 @@ impl Server {
             root,
             originals: Rc::new(originals),
             states: vec![HashMap::new()],
+            lost: None,
             library_files: HashMap::new(),
             parser,
         }
@@ -1038,12 +1062,54 @@ impl Server {
         if requests.is_empty() {
             return Ok(Vec::new());
         }
-        Ok(self
-            .lsp(state)?
-            .request_all(requests, MAX_IN_FLIGHT)?
+        // What asks on is left out as a whole ([`ask_rules`]), so ty is asked no more for it.
+        if let Some(why) = &self.lost {
+            return Err(why.clone());
+        }
+        let answers = self
+            .lsp(state)
+            .and_then(|lsp| lsp.request_all(requests, MAX_IN_FLIGHT));
+        match answers {
+            Ok(answers) => Ok(answers
+                .into_iter()
+                .map(|r| r.unwrap_or(Value::Null))
+                .collect()),
+            Err(why) => {
+                self.lost = Some(why.clone());
+                Err(why)
+            }
+        }
+    }
+
+    /// As [`Server::ask`], but a server that ends midway leaves the answers it had given: None for
+    /// each request it did not answer.
+    fn ask_each(
+        &mut self,
+        state: usize,
+        requests: &[(&str, Value)],
+    ) -> Result<Vec<Option<Value>>, String> {
+        if requests.is_empty() {
+            return Ok(Vec::new());
+        }
+        let lsp = self.lsp(state)?;
+        let answers = lsp.request_each(requests, MAX_IN_FLIGHT);
+        if let Some(why) = lsp.stopped_why().map(str::to_string) {
+            self.lost.get_or_insert(why);
+        }
+        Ok(answers
             .into_iter()
-            .map(|r| r.unwrap_or(Value::Null))
+            .map(|a| a.map(|r| r.unwrap_or(Value::Null)))
             .collect())
+    }
+
+    /// Why a question had no answer since this was last asked; None when each had one.
+    fn take_lost(&mut self) -> Option<String> {
+        self.lost.take()
+    }
+
+    /// Whether the commit's server still runs.
+    fn answers(&self) -> bool {
+        matches!(self.lsps.first(), Some(Some(lsp)) if lsp.stopped_why().is_none())
     }
 
     /// The class of a library file whose name is at a place: its module, its name and its bases.
@@ -1259,6 +1325,16 @@ impl TyTypes {
             .map(|(f, line, column)| at_place(method, &server.uris[*f], *line, *column))
             .collect();
         server.ask(self.state, &requests)
+    }
+
+    /// Asks each method at its place, as [`Server::ask_each`].
+    fn ask_each(&self, places: &[(&'static str, At)]) -> Result<Vec<Option<Value>>, String> {
+        let mut server = self.server.borrow_mut();
+        let requests: Vec<(&str, Value)> = places
+            .iter()
+            .map(|(method, (f, line, column))| at_place(method, &server.uris[*f], *line, *column))
+            .collect();
+        server.ask_each(self.state, &requests)
     }
 
     /// One question, whose failure is no answer.
@@ -1624,13 +1700,14 @@ impl TyTypes {
     }
 
     /// The answers for the calls from ty's definitions at each call's name in this state; `proven`
-    /// gates each constructor by the constructions (python_init.rs).
+    /// gates each constructor by the constructions (python_init.rs). A call ty ended before it had
+    /// answered whole is a tool error, and is listed.
     fn answer_in(
         &self,
         nodes: &[ToolNode],
         calls: &[ToolCall],
         constructions: &Constructions,
-    ) -> Result<Vec<ToolAnswer>, String> {
+    ) -> Result<CallsAnswered, String> {
         // Each call's place: its line and UTF-16 column.
         let line_starts: Vec<Vec<usize>> = self
             .texts
@@ -1658,58 +1735,79 @@ impl TyTypes {
             let line = starts.partition_point(|s| *s <= call.pos as usize) - 1;
             asked.push((i, (f, line as u32, call.pos - starts[line] as u32)));
         }
-        let places: Vec<At> = asked.iter().map(|a| a.1).collect();
-        let definitions = self.ask(DEFINITION, &places)?;
-        let types = self.ask(TYPE_DEFINITION, &places)?;
-        // The hover where the type is a class of the repo the definition is not: the class object or
-        // an instance of it.
-        let mut hover_at: Vec<usize> = Vec::new();
-        for (k, ty) in types.iter().enumerate() {
-            let classes: Vec<Written> = self
-                .goals(ty)
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|g| self.repo.class(g))
-                .collect();
-            if classes.is_empty() {
-                continue;
-            }
-            let defined: HashSet<Written> = self
-                .goals(&definitions[k])
-                .unwrap_or_default()
-                .iter()
-                .filter_map(|g| self.repo.class(g))
-                .collect();
-            if !classes.iter().all(|c| defined.contains(c)) {
-                hover_at.push(k);
-            }
-        }
-        let hovers = self.ask(
-            HOVER,
-            &hover_at.iter().map(|k| places[*k]).collect::<Vec<_>>(),
-        )?;
-        let hover: HashMap<usize, &str> = hover_at
-            .iter()
-            .zip(&hovers)
-            .map(|(k, h)| (*k, hover_text(h)))
-            .collect();
         let by_name = Nodes::new(nodes);
         let rels: Vec<&str> = self.rels.iter().map(String::as_str).collect();
         let proven = |class, by, new| self.proven(constructions, class, by, new);
-        let mut answers: Vec<ToolAnswer> = calls
-            .iter()
-            .map(|_| unresolved(UnresolvedReason::Indirect))
-            .collect();
-        for (k, (i, _)) in asked.iter().enumerate() {
-            let at = AtCall {
-                definition: self.goals(&definitions[k]),
-                type_definition: self.goals(&types[k]),
-                hover: hover.get(&k).copied(),
-            };
-            answers[*i] = answer_call(&self.repo, &rels, &by_name, &calls[*i].name, &at, &proven);
+        let mut out = CallsAnswered {
+            answers: calls
+                .iter()
+                .map(|_| unresolved(UnresolvedReason::Indirect))
+                .collect(),
+            answered: 0,
+            left: Vec::new(),
+        };
+        for asked in asked.chunks(CALLS_AT_ONCE) {
+            let places: Vec<At> = asked.iter().map(|a| a.1).collect();
+            // A call's two questions follow each other, so ty ends between two calls.
+            let both: Vec<(&'static str, At)> = places
+                .iter()
+                .flat_map(|at| [(DEFINITION, *at), (TYPE_DEFINITION, *at)])
+                .collect();
+            let both = self.ask_each(&both)?;
+            let given: Vec<Option<(&Value, &Value)>> = both
+                .chunks(2)
+                .map(|two| Some((two[0].as_ref()?, two[1].as_ref()?)))
+                .collect();
+            let hover_at: Vec<usize> = given
+                .iter()
+                .enumerate()
+                .filter(|(_, two)| {
+                    two.is_some_and(|(definition, ty)| self.needs_hover(definition, ty))
+                })
+                .map(|(k, _)| k)
+                .collect();
+            let hovers: Vec<(&'static str, At)> =
+                hover_at.iter().map(|k| (HOVER, places[*k])).collect();
+            let hovers: HashMap<usize, Option<Value>> =
+                hover_at.into_iter().zip(self.ask_each(&hovers)?).collect();
+            for (k, (i, _)) in asked.iter().enumerate() {
+                let hover = hovers.get(&k);
+                let (Some((definition, ty)), false) = (given[k], matches!(hover, Some(None)))
+                else {
+                    out.answers[*i] = failed_answer();
+                    out.left.push(*i);
+                    continue;
+                };
+                let at = AtCall {
+                    definition: self.goals(definition),
+                    type_definition: self.goals(ty),
+                    hover: hover.and_then(Option::as_ref).map(hover_text),
+                };
+                out.answers[*i] =
+                    answer_call(&self.repo, &rels, &by_name, &calls[*i].name, &at, &proven);
+                out.answered += 1;
+            }
         }
-        Ok(answers)
+        Ok(out)
     }
+
+    /// Whether the hover must tell what a call calls: its type is a class of the repo that its
+    /// definition is not, so it is the class object or an instance of it.
+    fn needs_hover(&self, definition: &Value, ty: &Value) -> bool {
+        let classes = |answer: &Value| -> HashSet<Written> {
+            let goals = self.goals(answer).unwrap_or_default();
+            goals.iter().filter_map(|g| self.repo.class(g)).collect()
+        };
+        !classes(ty).is_subset(&classes(definition))
+    }
+}
+
+/// What ty answered of the calls: an answer for each, how many of them ty answered, and the calls
+/// it ended before it had answered.
+struct CallsAnswered {
+    answers: Vec<ToolAnswer>,
+    answered: usize,
+    left: Vec<usize>,
 }
 
 impl PythonTypes for TyTypes {
@@ -1880,7 +1978,9 @@ impl PythonTypes for TyTypes {
         constructions: &Constructions,
     ) -> Vec<ToolAnswer> {
         self.answer_in(nodes, calls, constructions)
-            .unwrap_or_else(|_| {
+            .map(|given| given.answers)
+            .unwrap_or_else(|why| {
+                self.server.borrow_mut().lost.get_or_insert(why);
                 calls
                     .iter()
                     .map(|_| unresolved(UnresolvedReason::Indirect))
@@ -1917,10 +2017,133 @@ pub fn answer_with_ty(
     program: &str,
     environment: &Environment,
     place: &ScratchPlace,
+    repo_dir: &Path,
+    sink: &mut dyn ToolSink,
 ) -> Result<Vec<ToolAnswer>, String> {
     let modules = PythonModules::chosen(PythonTool::Ty)?;
     let scratch = place.make()?;
-    run_in(scratch.path(), input, program, environment, modules)
+    run_in(
+        scratch.path(),
+        input,
+        program,
+        environment,
+        modules,
+        repo_dir,
+        sink,
+    )
+}
+
+/// The settings file ty takes its settings from at the repo's root, and its text; None when the root
+/// has none of ty's.
+fn settings_at_root(read: &dyn Fn(&str) -> Option<String>) -> Option<(&'static str, String)> {
+    read(TY_SETTINGS)
+        .map(|text| (TY_SETTINGS, text))
+        .or_else(|| {
+            read(PROJECT_MARKER)
+                .filter(|text| pyproject_has_tool(text, TY))
+                .map(|text| (PROJECT_MARKER, text))
+        })
+}
+
+/// Why ty could not take its settings, from its log: what it says up to where it goes on, on one
+/// line and without the lines of the file it shows; None when the log says nothing of it.
+fn why_not_loaded(log: &str, roots: [&Path; 2]) -> Option<String> {
+    let said = log.split_once(NOT_LOADED)?.1.split_once("`: ")?.1;
+    let said = said.split_once(GOES_ON).map_or(said, |(why, _)| why);
+    let lines: Vec<&str> = said
+        .lines()
+        .map(|line| {
+            line.trim()
+                .trim_start_matches("--> ")
+                .trim_start_matches(": ")
+        })
+        .filter(|line| !line.is_empty() && !line.split(' ').take(2).any(|word| word == "|"))
+        .collect();
+    (!lines.is_empty()).then(|| in_repo(&lines.join(": "), roots))
+}
+
+/// The folder of the environment an interpreter is in, as ty takes it: the one above its `bin`.
+fn folder_above(program: &Path) -> Option<PathBuf> {
+    program
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+}
+
+/// Whether ty's reason is about the environment it is given, which it then names whole, and not
+/// about a setting.
+fn is_of_environment(why: &str, environment: &Environment) -> bool {
+    let given = match environment {
+        Environment::Folder(dir) => PathBuf::from(absolute(&dir.to_string_lossy())),
+        Environment::Interpreter(program) => PathBuf::from(absolute(program)),
+        Environment::None(_) => return false,
+    };
+    let folder = folder_above(&given);
+    let mut named = std::iter::once(&given).chain(&folder);
+    named.any(|path| why.contains(&format!("`{}`", path.display())))
+}
+
+/// The note for what ty could not take as it started: `why` is its own reason, `settings` the
+/// settings file at the root.
+fn not_taken_note(why: Option<&str>, settings: Option<&str>, environment: &Environment) -> String {
+    if let Some(why) = why.filter(|why| is_of_environment(why, environment)) {
+        // ty gives one reason only, so one of its settings may be left out for another.
+        let hidden = settings.map_or(String::new(), |file| {
+            format!("; ty gives no other reason, so not all of {file} may be in use")
+        });
+        return format!("ty could not read the Python environment it is given: {why}{hidden}");
+    }
+    let named = why.is_some_and(|why| TY_CONFIG_FILES.iter().any(|name| why.contains(name)));
+    let said: Vec<&str> = settings.filter(|_| !named).into_iter().chain(why).collect();
+    if said.is_empty() {
+        return "ty could not take all its settings".to_string();
+    }
+    format!("ty could not take all its settings: {}", said.join(": "))
+}
+
+/// Whether the environment a settings file names, a folder or an interpreter relative to the repo's
+/// root, is the one chosen.
+fn is_chosen(named: &str, environment: &Environment, repo_dir: &Path) -> bool {
+    let named = repo_dir.join(named);
+    // An interpreter stands for the folder of its environment; it is often a link out of it.
+    let is_one = |file: &Path| {
+        let real = |file: &Path| file.canonicalize().ok();
+        let file = real(file);
+        file.is_some()
+            && (real(&named) == file || folder_above(&named).and_then(|dir| real(&dir)) == file)
+    };
+    match environment {
+        Environment::Folder(dir) => is_one(dir),
+        Environment::Interpreter(program) => {
+            let program = Path::new(program);
+            let real = program.canonicalize().ok();
+            let folders = [
+                folder_above(program),
+                real.as_deref().and_then(folder_above),
+            ];
+            is_one(program) || folders.iter().flatten().any(|dir| is_one(dir))
+        }
+        Environment::None(_) => false,
+    }
+}
+
+/// Asks one of the rules that ask ty on after its answers (python_types.rs), whose answers are whole
+/// or none: with ty ended midway, a rule would take a question with no answer for one ty cannot
+/// answer. Gives what the rule gives, or why its answers are left out.
+fn ask_rules<T>(
+    types: &TyTypes,
+    answers: &mut Vec<ToolAnswer>,
+    rule: impl FnOnce(&mut Vec<ToolAnswer>) -> T,
+) -> Result<T, String> {
+    let before = answers.clone();
+    let out = rule(answers);
+    match types.server.borrow_mut().take_lost() {
+        None => Ok(out),
+        Some(why) => {
+            *answers = before;
+            Err(why)
+        }
+    }
 }
 
 fn run_in(
@@ -1929,6 +2152,8 @@ fn run_in(
     program: &str,
     environment: &Environment,
     modules: PythonModules,
+    repo_dir: &Path,
+    sink: &mut dyn ToolSink,
 ) -> Result<Vec<ToolAnswer>, String> {
     let folder = scratch.join("repo");
     let files = write_repo(&folder, &input.files, &TY_CONFIG_FILES, input.read)?;
@@ -1937,14 +2162,19 @@ fn run_in(
     let root = folder.to_string_lossy().into_owned();
     let uri = file_uri(&root);
     let settings = settings_of(environment);
+    // ty names a settings file it cannot take in its log alone.
+    let log = scratch.join("ty.log");
     let start = {
         let (program, folder, root, uri) = (program.to_string(), folder.clone(), root.clone(), uri);
+        let mut options = settings.clone();
+        options["logLevel"] = json!("error");
+        options["logFile"] = json!(log.to_string_lossy());
         let first = rels.first().cloned();
         move || {
             let mut lsp =
                 LanguageServer::start(TY, &program, &["server".to_string()], &folder, &SERVER_ENV)?;
             lsp.answer_configuration(settings.clone());
-            match start_session(&mut lsp, &uri, &root, settings.clone(), first.as_ref()) {
+            match start_session(&mut lsp, &uri, &root, options.clone(), first.as_ref()) {
                 Ok(()) => Ok(lsp),
                 Err(e) => {
                     lsp.close();
@@ -1953,50 +2183,131 @@ fn run_in(
             }
         }
     };
-    let server = Server::new(start()?, Box::new(start), format!("{root}/"), &rels, texts);
+    let lsp = start()?;
+    let of_ty = settings_at_root(input.read);
+    if !lsp.shown_errors().is_empty() {
+        let own = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let said = std::fs::read_to_string(&log).unwrap_or_default();
+        let why = why_not_loaded(&said, [&own, &folder]);
+        sink.note(&not_taken_note(
+            why.as_deref(),
+            of_ty.as_ref().map(|(name, _)| *name),
+            environment,
+        ));
+    } else if let Some((name, text)) = &of_ty
+        && !matches!(environment, Environment::None(_))
+        && let Some(named) = ty_environment(name, text)
+        && !is_chosen(&named, environment, repo_dir)
+    {
+        sink.note(&format!(
+            "the Python environment {name} names ({named}) is not read, as ty is given the one chosen for the repo"
+        ));
+    }
+    let server = Server::new(lsp, Box::new(start), format!("{root}/"), &rels, texts);
     let types = TyTypes::open(server, rels)?;
     let constructions = if modules.construction {
         Constructions::read(&input.files, &types)
     } else {
         Constructions::off()
     };
-    let mut answers = types.answer_in(&input.nodes, &input.calls, &constructions)?;
+    // What the constructions rest on must be whole, as each answer rests on it.
+    if let Some(why) = types.server.borrow_mut().take_lost() {
+        return Err(why);
+    }
+    let CallsAnswered {
+        mut answers,
+        answered,
+        left,
+    } = types.answer_in(&input.nodes, &input.calls, &constructions)?;
+    let ended = types.server.borrow_mut().take_lost();
+    if let Some(why) = &ended {
+        if answered == 0 {
+            return Err(why.clone());
+        }
+        let calls = left.iter().map(|i| &input.calls[*i]);
+        let failed: HashMap<(&str, u32, &str), &str> = calls
+            .map(|call| ((call.path.as_str(), call.pos, call.name.as_str()), &**why))
+            .collect();
+        let lost = Lost {
+            answered: input.calls.iter().map(|call| call.path.clone()).collect(),
+            ended: Some(why.clone()),
+            ..Lost::default()
+        };
+        if let Some(note) = lost.note(input, &failed) {
+            sink.note(&note);
+        }
+    }
     let again =
         |files: &[(String, String)]| Ok(Box::new(types.overlaid(files)) as Box<dyn PythonTypes>);
     let again: RunAgain = &again;
-    let second = if modules.fixtures {
-        answer_fixtures(
-            input,
-            &types,
-            &constructions,
-            again,
-            &mut answers,
-            modules.contextmanager,
-        )
-    } else {
-        None
+    let mut left_out: Option<String> = None;
+    // Whether ty can be asked on; the first reason it could not is kept for the note.
+    let mut goes_on = |lost: Option<String>| {
+        if left_out.is_none() {
+            left_out = lost;
+        }
+        types.server.borrow().answers()
     };
-    if modules.values {
-        answer_values(
-            input,
-            &types,
-            second.as_ref(),
-            &mut answers,
-            Infer {
-                returns: modules.returns,
-                attributes: modules.attributes,
-            },
-        );
+    let mut runs = goes_on(ended);
+    let mut second = None;
+    if runs && modules.fixtures {
+        let fixtures = ask_rules(&types, &mut answers, |answers| {
+            answer_fixtures(
+                input,
+                &types,
+                &constructions,
+                again,
+                answers,
+                modules.contextmanager,
+            )
+        });
+        match fixtures {
+            Ok(given) => second = given,
+            Err(why) => runs = goes_on(Some(why)),
+        }
     }
-    if modules.asserts
-        && let Some(overlay) = crate::python_own::assert_overlay(&input.files)
-    {
-        crate::python_own::answer_again(input, &overlay, again, &constructions, &mut answers);
+    if runs && modules.values {
+        let values = ask_rules(&types, &mut answers, |answers| {
+            answer_values(
+                input,
+                &types,
+                second.as_ref(),
+                answers,
+                Infer {
+                    returns: modules.returns,
+                    attributes: modules.attributes,
+                },
+            );
+        });
+        runs = goes_on(values.err());
     }
-    if modules.submodules
-        && let Some(overlay) = crate::python_own::submodule_overlay(&input.files)
-    {
-        crate::python_own::answer_again(input, &overlay, again, &constructions, &mut answers);
+    let own_rules = [
+        (
+            modules.asserts,
+            crate::python_own::assert_overlay as fn(&[(String, String)]) -> _,
+        ),
+        (modules.submodules, crate::python_own::submodule_overlay),
+    ];
+    for (on, overlay) in own_rules {
+        if runs
+            && on
+            && let Some(overlay) = overlay(&input.files)
+        {
+            let own = ask_rules(&types, &mut answers, |answers| {
+                crate::python_own::answer_again(input, &overlay, again, &constructions, answers);
+            });
+            runs = goes_on(own.err());
+        }
+    }
+    if let Some(why) = left_out {
+        let open = answers
+            .iter()
+            .filter(|a| matches!(a, ToolAnswer::Unresolved { .. }))
+            .count();
+        sink.note(&format!(
+            "{why} before code-graph's rules for fixtures, values and overlays had every answer, so those cut short add none: {} unresolved in all",
+            counted(open, "call")
+        ));
     }
     Ok(answers)
 }
@@ -2046,6 +2357,7 @@ struct OpenedTy {
     program: String,
     environment: Environment,
     scratch: ScratchPlace,
+    repo_dir: PathBuf,
 }
 
 impl OpenedTool for OpenedTy {
@@ -2056,8 +2368,15 @@ impl OpenedTool for OpenedTy {
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
             )),
         }
-        answer_with_ty(input, &self.program, &self.environment, &self.scratch)
-            .map(Answered::Answers)
+        answer_with_ty(
+            input,
+            &self.program,
+            &self.environment,
+            &self.scratch,
+            &self.repo_dir,
+            sink,
+        )
+        .map(Answered::Answers)
     }
 }
 
@@ -2083,11 +2402,13 @@ impl LanguageTool for TyTool {
             program: found.path.clone(),
             environment: environment_of(repo_dir, &places.search_path),
             scratch,
+            repo_dir: repo_dir.to_path_buf(),
         }))
     }
 
-    /// ty's version, the settings it runs with, the environment chosen for the repo, and each
-    /// site-packages folder it read with the distributions installed there.
+    /// ty's version, the settings it runs with, the settings files it is given, so a layer built when
+    /// it was given fewer is stale, the environment chosen for the repo, and each site-packages folder
+    /// it read with what is installed there.
     fn built_with(
         &self,
         repo_dir: &Path,
@@ -2106,18 +2427,11 @@ impl LanguageTool for TyTool {
         let mut lines = vec![
             format!("ty: {}", version.as_deref().unwrap_or("none")),
             format!("settings: return-type-inference = {RETURN_TYPE_INFERENCE}"),
+            format!("settings files: {}", TY_CONFIG_FILES.join(", ")),
             environment_of(repo_dir, &copy_places.search_path).describe(),
         ];
         for place in places {
-            let held = distributions(place);
-            lines.push(format!(
-                "site-packages {place}: {}",
-                if held.is_empty() {
-                    "none".to_string()
-                } else {
-                    held.join(", ")
-                }
-            ));
+            lines.push(format!("site-packages {place}: {}", held_in(place)));
         }
         BuiltWith {
             packages: lines.join("\n"),
@@ -2144,6 +2458,7 @@ pub static TY_TOOL: LazyLock<TyTool> = LazyLock::new(|| TyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::contract::NoSink;
 
     fn node(name: &str, start: u32, end: u32) -> ToolNode {
         ToolNode {
@@ -2449,6 +2764,7 @@ class Own:
                 .collect(),
             originals: Rc::new(texts.clone()),
             states: vec![HashMap::new()],
+            lost: None,
             library_files: HashMap::new(),
             parser,
         };
@@ -2908,6 +3224,112 @@ class Other:
         tool.assert_started_in_own_folder(1);
     }
 
+    #[test]
+    fn tys_reason_for_settings_it_does_not_take_is_read_from_its_log() {
+        let log = |why: &str| {
+            format!(
+                "2026-12-25 17:29:11 ERROR Failed to load project for workspace `file:///r/repo`: {why}. Continuing with valid settings\n"
+            )
+        };
+        let roots = [Path::new("/r/repo"), Path::new("/s/repo")];
+        let why = |text: &str| why_not_loaded(&log(text), roots).unwrap();
+        // What ty 1.5.0 logs of a file with an unknown key, an environment that is not there and a
+        // folder that is not there, which it does not name the file of.
+        let broken = why(
+            "Failed to discover project configuration: /r/repo/ty.toml is not a valid `ty.toml`: TOML parse error at line 2, column 1\n  |\n2 | foo=1\n  | ^^^\nunknown field `foo`, expected `root`\n",
+        );
+        assert_eq!(
+            broken,
+            "Failed to discover project configuration: ty.toml is not a valid `ty.toml`: TOML parse error at line 2, column 1: unknown field `foo`, expected `root`"
+        );
+        let environment = why(
+            "Invalid `environment.python` setting\n\n--> Invalid setting in configuration file `/r/repo/ty.toml`\n  |\n2 | python='no'\n  |        ^^^^ does not point to a directory\n  |\n: No such file or directory (os error 2)",
+        );
+        assert_eq!(
+            environment,
+            "Invalid `environment.python` setting: Invalid setting in configuration file `ty.toml`: No such file or directory (os error 2)"
+        );
+        let folder = why("/r/repo/stubs does not point to a directory");
+        assert_eq!(folder, "stubs does not point to a directory");
+        assert_eq!(why_not_loaded("", roots), None);
+        let start = "ty could not take all its settings";
+        let note = |why: Option<&str>| {
+            not_taken_note(why, Some("ty.toml"), &Environment::None(String::new()))
+        };
+        assert_eq!(note(Some(&broken)), format!("{start}: {broken}"));
+        assert_eq!(note(Some(&folder)), format!("{start}: ty.toml: {folder}"));
+        assert_eq!(note(None), format!("{start}: ty.toml"));
+        assert_eq!(
+            not_taken_note(None, None, &Environment::None(String::new())),
+            start
+        );
+        // The environment ty is given is no setting of the file's.
+        let given = "Failed to iterate over the contents of the Python installation `/home/a`";
+        let interpreter = Environment::Interpreter("/home/a/bin/python3".to_string());
+        assert_eq!(
+            not_taken_note(Some(given), Some("ty.toml"), &interpreter),
+            format!(
+                "ty could not read the Python environment it is given: {given}; ty gives no other reason, so not all of ty.toml may be in use"
+            )
+        );
+        assert_eq!(
+            not_taken_note(Some(given), None, &interpreter),
+            format!("ty could not read the Python environment it is given: {given}")
+        );
+        let folder_note = not_taken_note(Some(&folder), Some("ty.toml"), &interpreter);
+        assert_eq!(folder_note, format!("{start}: ty.toml: {folder}"));
+    }
+
+    #[test]
+    fn ty_takes_its_settings_from_its_own_file_before_the_table_of_a_pyproject() {
+        let table = "[tool.ty]\n";
+        let taken = |files: &[(&str, &str)]| {
+            let read = |rel: &str| {
+                let found = files.iter().find(|(name, _)| *name == rel);
+                found.map(|(_, text)| text.to_string())
+            };
+            settings_at_root(&read).map(|(name, _)| name)
+        };
+        let both = [("ty.toml", ""), ("pyproject.toml", table)];
+        assert_eq!(taken(&both), Some("ty.toml"));
+        assert_eq!(taken(&both[1..]), Some("pyproject.toml"));
+        assert_eq!(taken(&[("pyproject.toml", "[project]\n")]), None);
+        assert_eq!(taken(&[("a/ty.toml", "")]), None);
+        assert!(TY_TOOL.reads("ty.toml") && TY_TOOL.reads("a/pyproject.toml"));
+        assert!(!TY_TOOL.reads("pyrefly.toml"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_environment_named_by_its_folder_or_its_interpreter_is_the_one_chosen() {
+        let own = crate::scratch::testing::PrivateFolder::new("ty-chosen");
+        let made = own.place().make().unwrap();
+        let repo = made.path().canonicalize().unwrap();
+        for dir in [".venv/bin", "other/bin", "base/bin"] {
+            std::fs::create_dir_all(repo.join(dir)).unwrap();
+        }
+        std::fs::write(repo.join("base/bin/python3"), "").unwrap();
+        for env in [".venv", "other"] {
+            let link = repo.join(env).join("bin/python");
+            std::os::unix::fs::symlink(repo.join("base/bin/python3"), link).unwrap();
+        }
+        let folder = Environment::Folder(repo.join(".venv"));
+        let base = repo.join("base/bin/python3").to_string_lossy().into_owned();
+        let interpreter = Environment::Interpreter(base);
+        let chosen = |named: &str, environment: &Environment| is_chosen(named, environment, &repo);
+        for named in [".venv", "./.venv/", ".venv/bin/python"] {
+            assert!(chosen(named, &folder), "{named}");
+        }
+        for named in ["other", "other/bin/python", "base/bin/python3", "gone"] {
+            assert!(!chosen(named, &folder), "{named}");
+        }
+        assert!(chosen("base", &interpreter));
+        assert!(chosen("base/bin/python3", &interpreter));
+        assert!(!chosen(".venv", &interpreter));
+        assert!(!chosen("gone", &interpreter));
+        assert!(!chosen(".venv", &Environment::None(String::new())));
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_server_is_told_to_start_no_uv() {
@@ -2923,7 +3345,16 @@ class Other:
         };
         let none = Environment::None(String::new());
         let own = crate::scratch::testing::PrivateFolder::new("ty-server");
-        assert!(answer_with_ty(&input, &ty.program, &none, &own.place()).is_err());
+        let nowhere = Path::new("/nowhere");
+        let answered = answer_with_ty(
+            &input,
+            &ty.program,
+            &none,
+            &own.place(),
+            nowhere,
+            &mut NoSink,
+        );
+        assert!(answered.is_err());
         let told = std::fs::read_to_string(format!("{}.uv", ty.program)).unwrap();
         assert_eq!(told, "off\n");
     }
