@@ -515,7 +515,8 @@ impl Query {
                 telling.push(word.clone());
             }
         }
-        let typed = text.to_lowercase();
+        // Letter by letter, as `Name` is: a whole text's last Σ would become ς.
+        let typed: String = text.chars().flat_map(char::to_lowercase).collect();
         let is_one = !typed.contains(char::is_whitespace) && typed.contains(char::is_alphanumeric);
         Ok(Query {
             words,
@@ -1714,9 +1715,16 @@ mod tests {
     #[test]
     fn a_half_typed_word_finds_the_names_that_start_with_it_in_any_script() {
         let db = graph_of(&[]);
-        for (i, name) in ["über", "großeZahl", "处理订单", "обработатьЗаказ", "नमस्ते"]
-            .iter()
-            .enumerate()
+        for (i, name) in [
+            "über",
+            "großeZahl",
+            "处理订单",
+            "обработатьЗаказ",
+            "नमस्ते",
+            "ΟΔΟΣΑρχή",
+        ]
+        .iter()
+        .enumerate()
         {
             add_function(&db, &format!("src/f{i}.ts"), name, "");
         }
@@ -1734,6 +1742,9 @@ mod tests {
             ("Зак", "обработатьЗаказ"),
             ("обработатьЗ", "обработатьЗаказ"),
             ("नमस्", "नमस्ते"),
+            ("ΟΔΟΣ", "ΟΔΟΣΑρχή"),
+            // Inside a word, so only the comparison of names finds it.
+            ("ΔΟΣ", "ΟΔΟΣΑρχή"),
         ] {
             assert_eq!(found(&db, query, 10), [name], "{query}");
         }

@@ -19,6 +19,8 @@ const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
 /** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
+/** The tests whose saved answers hold the list of tools: a tool or a text of one changed in tools.json changes them. */
+const SAVED_TOOL_LIST = ["native/mcp-parity", "native/graph-session", "package-switch"];
 const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "python-bindings", "python-possible-bindings", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
@@ -47,7 +49,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/main": ["cli/cli", "native/cli-parity", "cli/diff-interrupt"],
   "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity", "cli/diff-interrupt"],
   "rust/cli/src/old_names": ["old-names"],
-  "rust/cli/src/tools.json": ["mcp/server", "native/mcp-parity"],
+  "rust/cli/src/tools.json": ["mcp/server", ...SAVED_TOOL_LIST],
 
   "rust/core": ["package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
   "rust/core/src/handle": ["native/graph-database", "graph-read-only"],

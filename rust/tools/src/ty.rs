@@ -2023,15 +2023,20 @@ fn make_empty_environment(scratch: &Path) -> Result<PathBuf, String> {
 }
 
 /// The variables by which the shell would have ty read more packages than the environment it is
-/// given, each naming the folder `empty` instead. `XDG_CONFIG_HOME`, else the home folder, holds the
-/// user's own `ty.toml`, whose `extra-paths` ty adds to the repo's. ty reads `PYTHONPATH` itself: it
-/// stays when the Python on the PATH is `given`, which reports those folders among the ones it
-/// imports from.
+/// given, each naming the folder `empty` instead. `XDG_CONFIG_HOME`, else the home folder, and on
+/// Windows `APPDATA`, holds the user's own `ty.toml`, whose `extra-paths` ty adds to the repo's. ty
+/// reads `PYTHONPATH` itself: it stays when the Python on the PATH is `given`, which reports those
+/// folders among the ones it imports from.
 fn shell_env(
+    on_windows: bool,
     (environment, given): (&Environment, Option<&Path>),
     empty: &Path,
 ) -> Vec<(&'static str, String)> {
-    let mut names = vec!["XDG_CONFIG_HOME"];
+    let mut names = vec![if on_windows {
+        "APPDATA"
+    } else {
+        "XDG_CONFIG_HOME"
+    }];
     if given.is_none() || !matches!(environment, Environment::Interpreter(_)) {
         names.push("PYTHONPATH");
     }
@@ -2214,7 +2219,7 @@ fn run_in(
     let uri = file_uri(&root);
     let empty = make_empty_environment(scratch)?;
     let settings = settings_of(given.unwrap_or(&empty));
-    let shell = shell_env((environment, given), &empty);
+    let shell = shell_env(cfg!(windows), (environment, given), &empty);
     // ty names a settings file it cannot take in its log alone.
     let log = scratch.join("ty.log");
     let start = {
@@ -2804,22 +2809,25 @@ class Own:
 
     #[test]
     fn the_shells_folders_of_packages_reach_ty_only_with_the_python_on_the_path() {
-        let names = |environment: &Environment, given: Option<&str>| -> Vec<&str> {
-            let given = given.map(Path::new);
-            let env = shell_env((environment, given), Path::new("/none"));
-            assert!(env.iter().all(|(_, folder)| folder == "/none"));
-            env.into_iter().map(|(name, _)| name).collect()
-        };
-        let both = ["XDG_CONFIG_HOME", "PYTHONPATH"];
-        assert_eq!(names(&Environment::None(String::new()), None), both);
-        assert_eq!(
-            names(&Environment::Folder("/env".into()), Some("/env")),
-            both
-        );
-        let on_path = Environment::Interpreter("/bin/python3".to_string());
-        assert_eq!(names(&on_path, Some("/")), ["XDG_CONFIG_HOME"]);
-        // One that did not say where its packages are is no environment.
-        assert_eq!(names(&on_path, None), both);
+        // The folder of the user's own settings is another variable's on Windows.
+        for (on_windows, settings) in [(false, "XDG_CONFIG_HOME"), (true, "APPDATA")] {
+            let names = |environment: &Environment, given: Option<&str>| -> Vec<&str> {
+                let given = given.map(Path::new);
+                let env = shell_env(on_windows, (environment, given), Path::new("/none"));
+                assert!(env.iter().all(|(_, folder)| folder == "/none"));
+                env.into_iter().map(|(name, _)| name).collect()
+            };
+            let both = [settings, "PYTHONPATH"];
+            assert_eq!(names(&Environment::None(String::new()), None), both);
+            assert_eq!(
+                names(&Environment::Folder("/env".into()), Some("/env")),
+                both
+            );
+            let on_path = Environment::Interpreter("/bin/python3".to_string());
+            assert_eq!(names(&on_path, Some("/")), [settings]);
+            // One that did not say where its packages are is no environment.
+            assert_eq!(names(&on_path, None), both);
+        }
     }
 
     /// The answers' types of a repo with no `ty server` behind them: every question to ty is
