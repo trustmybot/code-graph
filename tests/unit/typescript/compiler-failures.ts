@@ -3,9 +3,10 @@
 // type-based resolution"): an error thrown at one place costs that place, a file the compiler cannot
 // read costs that file, and a note says what was lost. The errors are the compiler's own, a stack that
 // runs out on made-up code nested deep enough, but for a project with no program and a file with no
-// symbols, which a copy of the compiler that counts the programs it makes is told to fail at. Each case runs its process on Bun and on Node.
+// symbols, which a copy of the compiler that counts the programs it makes is told to fail at.
+// Each case runs its process on Bun and on Node, a test file for each, compiler-failures-bun.test.ts and
+// compiler-failures-node.test.ts, so that the shards of a pull request can share the time (scripts/test-changed.ts).
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -16,29 +17,17 @@ import { REPO_ROOT } from "../../lib/paths.ts";
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { ensureNativeAddon, lines } from "../native/parity.ts";
 
-setDefaultTimeout(120_000);
-beforeAll(() => {
-  ensureNativeAddon();
-});
+export const SCRIPT = path.join(REPO_ROOT, "src", "languages", "typescript", "process.ts");
+export const COMPILER = dependencyFolder("typescript5");
 
-const SCRIPT = path.join(REPO_ROOT, "src", "languages", "typescript", "process.ts");
-const COMPILER = dependencyFolder("typescript5");
-const NODE = spawnSync("sh", ["-c", "command -v node"], { encoding: "utf8" }).stdout.trim();
-const RUNTIMES: [string, string][] = [["Bun", process.execPath], ...(NODE === "" ? [] : [["Node", NODE] as [string, string]])];
-
-let scratch: string;
-beforeEach(() => {
-  scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-compiler-failures-")));
-});
-afterEach(() => {
-  rmSync(scratch, { recursive: true, force: true });
-});
+/** A folder of the running test's own, empty at its start. */
+export let scratch: string;
 
 type Input = { files: [string, string][]; configs: [string, string][]; commit: Record<string, string>; nodes: ToolNode[]; calls: ToolCall[] };
 type Heard = { answers: ToolAnswer[]; notes: string[] };
 
 /** The build's input for a repo's files, the calls and nodes of `unread` left out, a file only the compiler reads. */
-function inputOf(repo: Record<string, string>, unread: readonly string[] = []): Input {
+export function inputOf(repo: Record<string, string>, unread: readonly string[] = []): Input {
   const input: Input = { files: [], configs: [], commit: repo, nodes: [], calls: [] };
   for (const [file, text] of Object.entries(repo)) {
     if (file.endsWith(".json")) {
@@ -102,7 +91,7 @@ const programsMade = (): number => readFileSync(path.join(scratch, "programs"), 
 const TSCONFIG = (options: Record<string, unknown> = {}): string => JSON.stringify({ compilerOptions: { strict: true, module: "esnext", moduleResolution: "bundler", ...options }, include: ["src"] });
 
 /** The calls that are answered by a node of the graph in the small repo below, and the one that is not. */
-const SHOP: Record<string, string> = {
+export const SHOP: Record<string, string> = {
   "tsconfig.json": TSCONFIG(),
   "src/price.ts": lines("export class Price {", "  total(): number {", "    return 1;", "  }", "}", "export const price = (): Price => new Price();"),
   "src/shop.ts": lines('import { price } from "./price";', "export function sell(): number {", "  return price().total();", "}"),
@@ -146,8 +135,23 @@ const DEEP_PRICE = lines("export class Price { total(): number { return 1; } }",
 const failing = (count: number, from = "./deep"): string => lines(`import { f0 } from "${from}";`, ...each(count, (i) => `export const a${i} = f0().total();`));
 const lostIn = (heard: Heard): number => heard.answers.filter((answer) => "reason" in answer && answer.reason === "tool-error").length;
 
-for (const [name, runtime] of RUNTIMES) {
-  describe(`on ${name}`, () => {
+/**
+ * The cases on one runtime, `runtime` the path of its program, empty when this machine has none. A
+ * test file calls it at its top level, for the hooks and the time limit are that file's.
+ */
+export function compilerFailuresOn(name: string, runtime: string): void {
+  setDefaultTimeout(120_000);
+  beforeAll(() => {
+    ensureNativeAddon();
+  });
+  beforeEach(() => {
+    scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-compiler-failures-")));
+  });
+  afterEach(() => {
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  describe.skipIf(runtime === "")(`on ${name}`, () => {
     test("a config that makes the compiler print every module it resolves changes no answer", () => {
       const quiet = answersOf(inputOf(SHOP), runtime);
       expect(quiet.answers.some((answer) => "nodes" in answer)).toBe(true);
@@ -348,15 +352,3 @@ for (const [name, runtime] of RUNTIMES) {
     }
   });
 }
-
-test("the process says which file it goes on to answer, on lines that start with its mark", () => {
-  const input = inputOf(SHOP);
-  mkdirSync(path.join(scratch, "src"));
-  const request = JSON.stringify({ compiler: COMPILER, repoDir: scratch, files: input.files, configs: input.configs, nodes: input.nodes, calls: input.calls });
-  const ran = spawnSync(process.execPath, [SCRIPT, "the-mark"], { input: `${request}\n`, encoding: "utf8" });
-  const said = ran.stdout.split("\n").filter((line) => line !== "");
-  expect(said.every((line) => line.startsWith("the-mark "))).toBe(true);
-  const files = said.map((line) => (JSON.parse(line.slice("the-mark ".length)) as { answering?: string | null }).answering).filter((file) => file !== undefined);
-  expect(files.slice(0, 3)).toEqual(["src/price.ts", "src/shop.ts", "src/till.ts"]);
-  expect(files.at(-1)).toBeNull();
-});

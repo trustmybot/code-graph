@@ -103,12 +103,13 @@ describe("the table", () => {
 });
 
 describe("the shards", () => {
+  const COMPILER_FAILURES = [unit("typescript/compiler-failures-bun"), unit("typescript/compiler-failures-node")];
   const TABLE = [...new Set([...Object.values(COVERS).flat(), ...FIXED_SET])].map(unit);
   const secondsOf = (files: string[]): number => files.reduce((sum, file) => sum + (SECONDS[file.replace(/^tests\/|\.test\.ts$/g, "")] ?? 1), 0);
 
   test("each picked test runs in exactly one, whatever is picked and in whatever order", () => {
     const made = (count: number): string[] => Array.from({ length: count }, (_, i) => unit(`made-${i}`));
-    const picks = [[], made(1), made(59), made(61), made(500), [unit("typescript/compiler-failures")], [...made(3), unit("graph"), unit("pyrefly-tool"), "tests/lint/test-changed.test.ts"], TABLE, ...Object.values(COVERS).map((row) => row.map(unit))];
+    const picks = [[], made(1), made(59), made(61), made(500), [COMPILER_FAILURES[0]!], COMPILER_FAILURES, [...made(3), unit("graph"), unit("pyrefly-tool"), "tests/lint/test-changed.test.ts"], TABLE, ...Object.values(COVERS).map((row) => row.map(unit))];
     for (const pick of picks) {
       const shards = shardsOf(pick);
       expect(shards.flat().sort()).toEqual([...new Set(pick)].sort());
@@ -118,12 +119,25 @@ describe("the shards", () => {
     }
   });
 
-  test("a change of every file of the table splits so that no shard but a slow file's own is far from the rest", () => {
-    const seconds = shardsOf(TABLE).map((shard) => ({ files: shard, seconds: secondsOf(shard) }));
+  test("a change of every file of the table splits into shards of about the same time", () => {
+    const seconds = shardsOf(TABLE).map(secondsOf);
     expect(seconds).toHaveLength(MOST_SHARDS);
-    const [slowest, ...rest] = seconds.sort((a, b) => b.seconds - a.seconds);
-    expect(slowest!.files).toEqual([unit("typescript/compiler-failures")]);
-    expect(rest[0]!.seconds - rest.at(-1)!.seconds).toBeLessThan(10);
+    expect(Math.max(...seconds) - Math.min(...seconds)).toBeLessThan(10);
+  });
+
+  test.each([
+    "rust/tools/src/marked.rs",
+    "rust/tools/src/typescript.rs",
+    "src/languages/typescript/failures.ts",
+    "src/languages/typescript/process.ts",
+    "src/languages/typescript/projects.ts",
+    "src/languages/typescript/tool.ts",
+    "tests/unit/typescript/compiler-failures.ts",
+  ])("a change to %s runs the compiler's failures on each runtime, in two shards", (file) => {
+    const shards = shardsOf(select([file], ROOT).tests.keys());
+    const holding = COMPILER_FAILURES.map((name) => shards.findIndex((shard) => shard.includes(name)));
+    expect(holding).not.toContain(-1);
+    expect(new Set(holding).size).toBe(2);
   });
 
   test("a small pick takes one machine", () => {

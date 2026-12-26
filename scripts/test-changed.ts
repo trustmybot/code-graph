@@ -27,6 +27,8 @@ const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "types
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
 /** The tests whose saved answers hold the list of tools: a tool or a text of one changed in tools.json changes them. */
 const SAVED_TOOL_LIST = ["native/mcp-parity", "native/graph-session", "package-switch"];
+/** The same cases on each runtime, a file for each, so that two shards share their time. */
+const COMPILER_FAILURES = ["typescript/compiler-failures-bun", "typescript/compiler-failures-node"];
 const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "python-bindings", "python-possible-bindings", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
@@ -153,7 +155,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/go": [...GO_TOOL, "native/go-tools", "helper-failures"],
   "rust/tools/src/java": [...JAVA_TOOL, "native/java-tools", "helper-failures"],
   "rust/tools/src/lsp": ["c-tool", "native/c-cpp-tools", "native/ty-tool"],
-  "rust/tools/src/marked": ["helper-failures", "typescript/compiler-failures"],
+  "rust/tools/src/marked": ["helper-failures", ...COMPILER_FAILURES],
   "rust/tools/src/pyrefly": PYTHON_TOOL,
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
   "rust/tools/src/python": PYTHON_TOOL,
@@ -163,7 +165,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/running": ["cli/diff-interrupt", "helper-failures", "native/typescript-tools", "native/go-tools", "native/java-tools", "native/rust-tools", "pyrefly-tool"],
   "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates", "rust-vendored-crates"],
   "rust/tools/src/ty": ["native/ty-tool", "python-scripts"],
-  "rust/tools/src/typescript": ["native/typescript-tools", "typescript/compiler-failures"],
+  "rust/tools/src/typescript": ["native/typescript-tools", ...COMPILER_FAILURES],
 
   "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],
   "src/languages/bash": ["bash"],
@@ -177,17 +179,17 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "src/languages/settings": ["settings-keys"],
   "src/languages/sql": ["sql", "sql-shape", "native/sql"],
   "src/languages/typescript": ["typescript/edges", "native/typescript-tools"],
-  "src/languages/typescript/failures": ["typescript/compiler-failures"],
+  "src/languages/typescript/failures": COMPILER_FAILURES,
   "src/languages/typescript/missing": ["typescript/missing-dependencies"],
   "src/languages/typescript/own_name": ["typescript/missed-uses"],
   "src/languages/typescript/produced": ["typescript/outside-produced", "typescript/outside-results"],
-  "src/languages/typescript/process": ["native/typescript-tools", "typescript/compiler-failures", "tool-cannot-run"],
-  "src/languages/typescript/projects": ["typescript/edges", "typescript/compiler-failures", "project-configs", "typescript/missed-uses"],
+  "src/languages/typescript/process": ["native/typescript-tools", ...COMPILER_FAILURES, "tool-cannot-run"],
+  "src/languages/typescript/projects": ["typescript/edges", ...COMPILER_FAILURES, "project-configs", "typescript/missed-uses"],
   "src/languages/typescript/rules/local": ["typescript/edges", "typescript/local-may-edges"],
   "src/languages/typescript/rules/member": ["typescript/edges", "typescript/member-may-edges", "typescript/holder-defaults"],
   "src/languages/typescript/rules/parameter": ["typescript/edges", "typescript/parameter-may-edges", "typescript/holder-defaults"],
   "src/languages/typescript/rules/value": ["typescript/edges", "native/typescript-tools", "typescript/holder-defaults"],
-  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons", "typescript/compiler-failures", "value-references"],
+  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons", ...COMPILER_FAILURES, "value-references"],
   "src/linguist": ["linguist/detect-data", "linguist/detect-index"],
   "src/mcp": ["mcp/server"],
   "src/native/constants": ["package-switch", ...SAVED_VERSION],
@@ -261,7 +263,8 @@ const SHARD_SECONDS = 60;
  * them, so a stale time makes a run slower, never wrong. A file not named counts as OTHER_SECONDS.
  */
 export const SECONDS: Readonly<Record<string, number>> = {
-  "unit/typescript/compiler-failures": 447,
+  "unit/typescript/compiler-failures-node": 225,
+  "unit/typescript/compiler-failures-bun": 224,
   "unit/pyrefly-tool": 68,
   "unit/native/rust-tools": 42,
   "unit/helper-failures": 40,
