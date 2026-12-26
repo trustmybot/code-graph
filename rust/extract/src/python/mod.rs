@@ -2,6 +2,7 @@
 //! calls, the names a module gives other modules, and the SQL in its strings. Type-based resolution
 //! is no part of the extraction: code-graph-tools does it.
 pub mod builtins;
+mod flow;
 mod holders;
 mod reads;
 mod scopes;
@@ -27,6 +28,7 @@ use crate::tree16::{
     field_children, named, normalized_hash, signature_of, start, start_line,
 };
 use builtins::BUILTINS;
+use flow::{Several, Use};
 use holders::{AttributeDefaults, Defaults, attribute_defaults, parameter_defaults};
 use reads::{dotted_pattern, is_read};
 use scopes::{
@@ -92,6 +94,15 @@ fn is_receiver_of_class(name: &str) -> bool {
 /// Whether a name starts with an ASCII capital, `/^[A-Z]/`.
 fn capitalized(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_uppercase())
+}
+
+/// The kind of a call of an imported name, which its spelling alone tells a class from a function.
+fn call_kind(name: &str) -> &'static str {
+    if capitalized(name) {
+        "instantiates"
+    } else {
+        "calls"
+    }
 }
 
 /// `exportedName`: 0 for a name that starts with `_`.
@@ -907,6 +918,8 @@ struct Py<'t> {
     module_names: BodyNames,
     /// The names the module binds once, and how; filled before the walk.
     module_once: HashMap<String, Binding>,
+    /// The names the module binds to more than one thing; filled before the walk.
+    several_names: Several,
     /// The module's names a function or a class rebinds through `global`.
     rebound: HashSet<String>,
     /// Each value read already written.
@@ -1197,9 +1210,31 @@ impl<'t> Py<'t> {
             || (self.bound.contains(name) && capitalized(&self.target(name)))
     }
 
-    /// `moduleReference`: a module-level name, looked up in the module a `from m import A as B` names.
+    /// What a use of a module-level name is of, among the things the module binds it to.
+    fn module_use(&self, node: Node<'_>, name: &str) -> Use {
+        self.several_names
+            .at(node, name, self.src, &|d| self.is_stub(d))
+    }
+
+    /// Whether the name a member is read on is one the module binds to several things, of which no
+    /// one that a lookup of the name in the file gives holds there on proof.
+    fn is_unproven_object(&self, object: Node<'_>, name: &str) -> bool {
+        match self.module_use(object, name) {
+            Use::Only => false,
+            Use::Of(Binding::Import { .. } | Binding::Module { .. }) => {
+                self.several_names.defines(name)
+            }
+            Use::Of(_) => false,
+            Use::Unproven => true,
+        }
+    }
+
+    /// `moduleReference`: a module-level name, looked up in the module a `from m import A as B` names,
+    /// or the one of its several bindings that holds at `node`.
+    #[allow(clippy::too_many_arguments)]
     fn module_reference(
         &mut self,
+        node: Node<'_>,
         scope: usize,
         kind: &str,
         name: &str,
@@ -1207,9 +1242,33 @@ impl<'t> Py<'t> {
         call: Option<(usize, Option<ExternalLookup>)>,
         at: Option<usize>,
     ) {
-        let module = self.sources.get(name).cloned();
-        let bound = module.is_some().then_some("import");
-        let dst = self.target(name);
+        let mut kind = kind;
+        let mut call = call;
+        let (dst, module, bound) = match self.module_use(node, name) {
+            Use::Only => {
+                let module = self.sources.get(name).cloned();
+                let bound = module.is_some().then_some("import");
+                (self.target(name), module, bound)
+            }
+            Use::Of(Binding::Import {
+                name: original,
+                module,
+            }) => {
+                if let Some((_, external)) = &mut call {
+                    *external = import_mark(&module);
+                    kind = call_kind(&original);
+                }
+                (original, Some(module), Some("import"))
+            }
+            Use::Of(one @ (Binding::Function { line } | Binding::Class { line })) => {
+                if call.is_some() {
+                    let is_class = matches!(one, Binding::Class { .. });
+                    kind = if is_class { "instantiates" } else { "calls" };
+                }
+                (name.to_string(), Some(line.to_string()), Some("function"))
+            }
+            Use::Of(_) | Use::Unproven => (name.to_string(), None, Some("value")),
+        };
         self.edge(
             scope,
             Edge {
@@ -1565,7 +1624,7 @@ impl<'t> Py<'t> {
                 let at = Some(start(c));
                 let b = self.local_binding(c, &text);
                 match &b {
-                    None => self.module_reference(cls, "instantiates", &text, line, None, at),
+                    None => self.module_reference(c, cls, "instantiates", &text, line, None, at),
                     Some(Binding::Import { name, module }) => self.edge(
                         cls,
                         Edge {
@@ -1605,7 +1664,8 @@ impl<'t> Py<'t> {
             if c.kind() == "identifier" {
                 let text = self.text(c);
                 if text != "object" {
-                    let local = self.local_binding(c, &text).is_some();
+                    let local =
+                        self.local_binding(c, &text).is_some() || self.is_unproven_object(c, &text);
                     bases.push(if local { String::new() } else { text });
                 }
             } else {
@@ -1645,14 +1705,11 @@ impl<'t> Py<'t> {
                         "calls"
                     };
                     let external = self.external_mark(function, &text, None);
-                    self.module_reference(scope, kind, &text, line, Some((pos, external)), None);
+                    let call = Some((pos, external));
+                    self.module_reference(function, scope, kind, &text, line, call, None);
                 }
                 Some(Binding::Import { name, module }) => {
-                    let kind = if capitalized(&name) {
-                        "instantiates"
-                    } else {
-                        "calls"
-                    };
+                    let kind = call_kind(&name);
                     let external = import_mark(&module);
                     self.edge(
                         scope,
@@ -1738,7 +1795,8 @@ impl<'t> Py<'t> {
         } else {
             None
         };
-        let local = place.is_some();
+        let local = place.is_some()
+            || is_name && of_class.is_none() && self.is_unproven_object(object, &object_text);
         let local_class = place.as_ref().is_some_and(|(b, s)| {
             matches!(b, Binding::Class { .. }) && s.kind() == "function_definition"
         });
@@ -1896,6 +1954,9 @@ impl<'t> Py<'t> {
 
     /// `pyExports`: the names a module gives other modules without declaring them.
     fn exports(&mut self) {
+        for (name, line) in self.several_names.settled() {
+            self.out.export(ExtractedExport::Settled { name, line });
+        }
         for stmt in named(self.root) {
             if stmt.kind() != "import_from_statement" {
                 continue;
@@ -2107,7 +2168,8 @@ impl<'t> Py<'t> {
                                 let value = place.is_some_and(|(b, s)| {
                                     !(matches!(b, Binding::Class { .. })
                                         && s.kind() == "function_definition")
-                                });
+                                }) || is_name
+                                    && self.is_unproven_object(object, &object_text);
                                 self.edge(
                                     at.scope,
                                     Edge {
@@ -2407,6 +2469,7 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         stub_nodes: HashMap::new(),
         module_names: body_names(root, &source),
         module_once: HashMap::new(),
+        several_names: Several::default(),
         rebound: rebound_globals(root, &source),
         read: HashSet::new(),
         globals: global_names(root, &source),
@@ -2417,6 +2480,7 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         language_marked: language_marked_lines(src),
     };
     py.module_once = module_bindings_once(root, &source, &|d| py.is_stub(d));
+    py.several_names = Several::of(root, &source, &|d| py.is_stub(d), &py.rebound);
     py.imports();
     py.exports();
     let at = Around {

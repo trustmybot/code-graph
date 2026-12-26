@@ -339,6 +339,22 @@ fn bind(names: &mut HashMap<String, Option<ImportBinding>>, name: String, bindin
     names.insert(name, next);
 }
 
+/// Each file's names that are bound to more than one thing, as `Resolver::settled` holds them.
+fn settled_names(
+    exports: &HashMap<String, Vec<ExtractedExport>>,
+) -> HashMap<String, HashMap<String, Option<u32>>> {
+    let mut settled: HashMap<String, HashMap<String, Option<u32>>> = HashMap::new();
+    for (path, list) in exports {
+        for export in list {
+            if let ExtractedExport::Settled { name, line } = export {
+                let names = settled.entry(path.clone()).or_default();
+                names.insert(name.clone(), *line);
+            }
+        }
+    }
+    settled
+}
+
 /// Whether a reference is of a name its file takes from a module it loads by a call.
 fn is_loaded(edge: &ExtractedEdge) -> bool {
     matches!(edge.bound.as_deref(), Some(LOADED | LOADED_VARIABLE))
@@ -414,6 +430,9 @@ pub struct Resolver {
     config: ImportConfig,
     go: GoPackages,
     exports: HashMap<String, Vec<ExtractedExport>>,
+    /// Each Python file's names its top binds to more than one thing, with the line of the function
+    /// or class each is in the end, if it is one on proof (`ExtractedExport::Settled`).
+    settled: HashMap<String, HashMap<String, Option<u32>>>,
     java_packages: java::JavaPackages,
     rust_modules: ModuleTree,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
@@ -453,6 +472,7 @@ impl Resolver {
             config,
             rust_modules: ModuleTree::default(),
             go,
+            settled: settled_names(&exports),
             exports,
             unresolved_imports: 0,
         };
@@ -704,6 +724,9 @@ impl Resolver {
         {
             return Step::end(Some(own));
         }
+        if self.settled(path, name).is_some() {
+            return Step::end(None);
+        }
         let entries: &[ExtractedExport] = self.exports.get(path).map_or(&[], Vec::as_slice);
         // A name the file exports by name wins over every star.
         let mut by_name = entries.iter().filter(|e| match e {
@@ -746,6 +769,7 @@ impl Resolver {
                 ExtractedExport::Name { original, .. } => Step::end(declared(original)),
                 ExtractedExport::Star { .. }
                 | ExtractedExport::All { .. }
+                | ExtractedExport::Settled { .. }
                 | ExtractedExport::Item { .. }
                 | ExtractedExport::Placed { .. }
                 | ExtractedExport::Loads { .. }
@@ -900,6 +924,7 @@ impl Resolver {
                         }
                     }
                     ExtractedExport::All { .. }
+                    | ExtractedExport::Settled { .. }
                     | ExtractedExport::Item { .. }
                     | ExtractedExport::Placed { .. }
                     | ExtractedExport::Loads { .. }
@@ -939,10 +964,19 @@ impl Resolver {
         Ok(None)
     }
 
-    /// The symbols named `name` at the top level of `path`, one inside a function left out.
-    fn at_top<'a>(&'a self, path: &'a str, name: &str) -> impl Iterator<Item = &'a Candidate> {
+    /// What a name the top of the Python file `path` binds to more than one thing is in the end: the
+    /// line of a function or a class, or nothing proven. None for any other name.
+    fn settled(&self, path: &str, name: &str) -> Option<Option<u32>> {
+        self.settled.get(path)?.get(name).copied()
+    }
+
+    /// The symbols named `name` at the top level of `path`, one inside a function left out, and one
+    /// that is not what the name is in the end.
+    fn at_top<'a>(&'a self, path: &str, name: &str) -> impl Iterator<Item = &'a Candidate> {
+        let settled = self.settled(path, name);
         self.named(name).filter(move |c| {
             c.path == path
+                && settled.is_none_or(|line| line.is_some() && c.line == line)
                 && c.reach.is_none()
                 && c.parent
                     .and_then(|p| self.candidate(p))
@@ -1008,6 +1042,9 @@ impl Resolver {
 
     /// The classes named `name` that `path` declares and a lookup written on `line` of it sees.
     fn classes_at(&self, path: &str, name: &str, line: Option<u32>) -> Vec<&Candidate> {
+        if line.is_none() && self.settled(path, name).is_some() {
+            return self.at_top(path, name).filter(|c| c.is_class()).collect();
+        }
         let all: Vec<&Candidate> = self
             .named(name)
             .filter(|c| c.path == path && c.is_class())
@@ -1478,6 +1515,9 @@ impl Resolver {
                 path: path.to_string(),
                 name: name.to_string(),
             };
+            if let Some(line) = self.settled(&file, &name) {
+                return Ok(line.map(|_| declared(&file, &name)));
+            }
             let held = match (import_of(&file, &name), self.declares(&file, &name)) {
                 (Some(_), true) | (Some(None), _) => None,
                 (None, true) => Some(declared(&file, &name)),
@@ -1860,6 +1900,11 @@ impl Resolver {
                 let Some(file) = self.import_target(from, edge, None).file else {
                     return Ok(None);
                 };
+                if self.settled(&file, name).is_some() {
+                    return Ok(exact(
+                        self.declaration_at(self.origin_of(&file, name)?, call),
+                    ));
+                }
                 let there: Vec<&Candidate> = declared
                     .iter()
                     .copied()
@@ -1965,8 +2010,9 @@ impl Resolver {
                 .copied()
                 .filter(|c| c.path == *via_import)
                 .collect();
+            let again = self.settled(via_import, name).is_some();
             // A name the imported file re-exports resolves to where it is declared.
-            return Ok(exact(if direct.is_empty() {
+            return Ok(exact(if direct.is_empty() || again {
                 self.declaration_at(self.origin_of(via_import, name)?, call)
             } else {
                 sole(&ids(&direct))

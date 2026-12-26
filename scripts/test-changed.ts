@@ -19,7 +19,7 @@ const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
 /** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
-const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
+const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "python-bindings", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
  * The bun tests of each part of the code whose tests do not import it: a path, or the start of a
@@ -64,9 +64,10 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/html": ["selector-links"],
   "rust/extract/src/java": ["java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
-  "rust/extract/src/python": ["type-only-imports", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "native/python", "dead-languages"],
+  "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "native/python", "dead-languages"],
+  "rust/extract/src/python/flow": ["python-bindings", "native/python"],
   "rust/extract/src/python/reads": ["value-references", "native/python"],
-  "rust/extract/src/python/scopes": ["local-class-scope", "python-annotations", "python-holder-defaults", "python-nested", "native/python", "dead-languages"],
+  "rust/extract/src/python/scopes": ["local-class-scope", "python-bindings", "python-annotations", "python-holder-defaults", "python-nested", "native/python", "dead-languages"],
   "rust/extract/src/rust": ["rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks"],
   "rust/extract/src/rust/macro_calls": ["rust-macro-calls", "rust-value-reads", "rust-tool", "native/rust-language"],
   "rust/extract/src/rust/paths": ["dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust", "native/rust-language", "rust-test-marks"],

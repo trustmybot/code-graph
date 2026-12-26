@@ -353,6 +353,13 @@ pub enum ExtractedExport {
     Namespace { name: String, source: String },
     /// A Python module's `__all__`: its names, `None` when code builds it.
     All { names: Option<Vec<String>> },
+    /// A name a Python module's top binds to more than one thing, with the line of the function or
+    /// class it is once the module has run; no line when no one definition is proven to hold then.
+    Settled {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+    },
     /// What a module of a Rust file has under `name`: one entry for its values, when one item is
     /// proven to give them, and one for each of its modules. `module` is the path of an inline
     /// module from the file's own, '' for that one. The name `self` is the file's own module, which each file

@@ -388,7 +388,7 @@ describe("nested functions, members and names with no proof", () => {
   test("two declarations of one name, or data bound twice, prove neither", () => {
     const twice = resolveInput(
       repo({
-        "dup.py": lines("def f():", "    return 1", "", "def f():", "    return 2", "", "def g():", "    return f()"),
+        "dup.py": lines("if given:", "    def f():", "        return 1", "else:", "    def f():", "        return 2", "", "def g():", "    return f()"),
         "data.py": lines("from other import value", "value = 1", "", "def h():", "    return value()"),
         "other.py": lines("def value():", "    return 2"),
       }),

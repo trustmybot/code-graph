@@ -281,6 +281,8 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 // - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
 // - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
 //   null when code builds it;
+// - settled: `name` is one a Python module's top binds to more than one thing; `line` is that of the
+//   function or class it is once the module has run, left out when no one definition is proven;
 // - item: what a module of a Rust file has under `name`, for the reads of other files. `module` is
 //   the path of an inline module, '' for the file's own, and the name `self` is that module itself.
 //   `is` says what the name gives (RustModuleItem);
@@ -302,6 +304,7 @@ export type ExtractedExport =
   | { kind: 'star'; source: string }
   | { kind: 'namespace'; name: string; source: string }
   | { kind: 'all'; names: string[] | null }
+  | { kind: 'settled'; name: string; line?: number }
   | { kind: 'item'; module: string; name: string; is: RustModuleItem }
   | { kind: 'placed'; module: string; path: string; in_macro?: true }
   | { kind: 'loads'; path: string; by_path: boolean; beside: boolean; in_test: boolean }
