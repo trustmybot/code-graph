@@ -511,6 +511,34 @@ fn import_marks(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn a_type_in_a_function_is_never_the_one_the_file_exports_under_its_name() {
+    let src = "function wrap() { interface Row { a: 1 } type Size = 1; enum Color { Red } }
+export interface Row { b: 2 }
+export interface Row { c: 3 }
+export type Size = 2;
+export enum Color { Blue }";
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let types: Vec<(&str, usize, u32)> = out
+        .symbols
+        .iter()
+        .filter(|s| s.kind == crate::contract::labels::TYPE)
+        .map(|s| (s.qualified_name.as_str(), s.start_line as usize, s.exported))
+        .collect();
+    // The two exported declarations of `Row` are one interface.
+    assert_eq!(
+        types,
+        [
+            ("Row", 1, 0),
+            ("Size", 1, 0),
+            ("Color", 1, 0),
+            ("Row", 2, 1),
+            ("Size", 4, 1),
+            ("Color", 5, 1),
+        ]
+    );
+}
+
+#[test]
 fn an_import_marked_type_is_type_only() {
     for (src, expected) in [
         (
@@ -1488,14 +1516,12 @@ fn a_name_the_file_does_not_bind_or_binds_nearer_is_no_use() {
         let src = format!("interface Row {{}}\nconst V = 1;\n{written}\n");
         assert_eq!(type_uses(&src), Vec::<String>::new(), "{written}");
     }
-    // A type of the function or the namespace hides the file's: it is one symbol with it.
-    for written in [
-        "function f() { type Row = 1; let r: Row; }",
-        "namespace N { interface Row {} let r: Row; }",
-    ] {
-        let src = format!("interface Row {{}}\n{written}\n");
-        assert_eq!(type_uses(&src), Vec::<String>::new(), "{written}");
-    }
+    // A type of the namespace hides the file's: it is one symbol with it.
+    let src = "interface Row {}\nnamespace N { interface Row {} let r: Row; }\n";
+    assert_eq!(type_uses(src), Vec::<String>::new());
+    // A type of the function hides the file's, and is a symbol of its own.
+    let src = "interface Row {}\nfunction f() { type Row = 1; let r: Row; }\n";
+    assert_eq!(type_uses(src), ["f 2 Row@2"]);
     // A type of a namespace is no name of the file around it.
     let src = "namespace N { export interface Row {} }\nfunction f(r: Row) {}\n";
     assert_eq!(type_uses(src), Vec::<String>::new());

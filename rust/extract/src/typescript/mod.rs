@@ -1828,6 +1828,12 @@ impl<'t> Walk<'t, '_> {
         self.out.symbol(symbol, key)
     }
 
+    /// What tells a type declared in a function from the one the file's top has under its name, which
+    /// alone the file may export. None at the top.
+    fn type_key(&self, name: &str, container: usize) -> Option<String> {
+        (container != self.module).then(|| format!("type in a function\u{0}{name}"))
+    }
+
     /// What the types the file declares say of their members.
     fn data_members(&self) -> DataMembers<'_> {
         DataMembers {
@@ -1945,7 +1951,8 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "interface_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let row = self.definition(node, labels::TYPE, n, at.container, None);
+                let key = self.type_key(&n, at.container);
+                let row = self.definition(node, labels::TYPE, n, at.container, key);
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
                 let bases = interface_bases(src, node);
@@ -1976,7 +1983,8 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let row = self.definition(node, labels::TYPE, n, at.container, None);
+                let key = self.type_key(&n, at.container);
+                let row = self.definition(node, labels::TYPE, n, at.container, key);
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
                 if t == "type_alias_declaration" {

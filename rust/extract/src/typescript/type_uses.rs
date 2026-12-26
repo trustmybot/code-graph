@@ -247,8 +247,8 @@ struct Lookup<'t> {
 }
 
 impl<'t> Walk<'t, '_> {
-    /// Keeps `row` as the symbol the type declaration `node` is. Two types of one name in a file are
-    /// one symbol: only those of one scope, as a merged interface is, are the same type.
+    /// Keeps `row` as the symbol the type declaration `node` is. Two types of one name at a file's
+    /// top, and two in its functions, are one symbol: only those of one scope, as a merged interface is, are the same type.
     pub(super) fn keep_type_row(&mut self, node: Node<'t>, row: usize) {
         let scope = outermost_statement(node).parent().map(|p| p.id());
         if *self.type_scopes.entry(row).or_insert(scope) == scope {

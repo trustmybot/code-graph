@@ -636,7 +636,7 @@ impl Resolver {
         let local = hint.is_some_and(|h| h.starts_with('.'));
         let module = resolve_python_import(from, hint, files);
         if let Some(module) = &module
-            && self.named(&edge.dst_name).any(|c| c.path == *module)
+            && self.declares(module, &edge.dst_name)
         {
             return ImportTarget {
                 file: Some(module.clone()),
@@ -813,10 +813,8 @@ impl Resolver {
             Origin::Namespace(_) => return None,
         };
         let ids: Vec<u64> = self
-            .named(&name)
-            .filter(|c| {
-                c.path == path && c.reach.is_none() && c.kind != labels::METHOD && c.namable(call)
-            })
+            .at_top(&path, &name)
+            .filter(|c| c.kind != labels::METHOD && c.namable(call))
             .map(|c| c.id)
             .collect();
         sole(&ids)
@@ -995,13 +993,8 @@ impl Resolver {
     /// The symbol `path` declares as `name` at its top level, of any kind. Declarations of one name
     /// in one file are one name to an import: the first stands for them.
     fn first_declared(&self, path: &str, name: &str) -> Option<u64> {
-        self.named(name)
-            .find(|c| {
-                c.path == path
-                    && c.reach.is_none()
-                    && c.kind != labels::METHOD
-                    && c.kind != labels::FIELD
-            })
+        self.at_top(path, name)
+            .find(|c| c.kind != labels::METHOD && c.kind != labels::FIELD)
             .map(|c| c.id)
     }
 
@@ -1557,6 +1550,22 @@ impl Resolver {
         true
     }
 
+    /// Whether a Python import binds a module, never a name of that module's own: `import conf`, and
+    /// `from pkg import conf` when `pkg` gives nothing else under that name.
+    fn takes_module(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        if edge.key.is_some() {
+            return true;
+        }
+        edge.hint.as_deref().is_some_and(|spec| {
+            let held = self.held(
+                &Module::new(from, spec),
+                &edge.dst_name,
+                &mut HashSet::new(),
+            );
+            matches!(held, Ok(Some(Held::Module(_))))
+        })
+    }
+
     /// What `module.name` is, as an attribute of the module: what the module holds under that name.
     /// Loading a submodule of that name sets the attribute too, at a time no file says, so a name
     /// that is both is not proven; unless the module got it through that submodule, which was then
@@ -1758,10 +1767,10 @@ impl Resolver {
             };
             let hit = if builtins::is_script(&target) {
                 self.exported_there(&target, &edge.dst_name)
+            } else if self.takes_module(from, edge) {
+                None
             } else {
-                self.named(&edge.dst_name)
-                    .find(|c| c.path == target)
-                    .map(|c| c.id)
+                self.first_declared(&target, &edge.dst_name)
             };
             return Ok(exact(hit.or_else(|| self.modules.get(&target).copied())));
         }
@@ -2247,6 +2256,31 @@ mod tests {
         assert_eq!(r.resolve("a.ts", &call("helper", 2)), exact(Some(3)));
         assert_eq!(r.resolve("a.ts", &import("helper", "./b")), exact(Some(3)));
         assert_eq!(r.unresolved_imports, 0);
+    }
+
+    #[test]
+    fn an_import_never_reaches_a_name_inside_the_file_s_code() {
+        // In m.py and m.ts, `outer` holds a class `Box` before the file's own, and `part` is a method.
+        let file_of = |at: u64, path: &str| {
+            let held = |id: u64, kind: &str, name: &str, parent: u64| Candidate {
+                parent: Some(at + parent),
+                ..candidate(at + id, path, kind, name)
+            };
+            vec![
+                file(at, path),
+                held(1, labels::FUNCTION, "outer", 0),
+                held(2, labels::TYPE, "Box", 1),
+                held(3, labels::TYPE, "Box", 0),
+                held(4, labels::METHOD, "Box.part", 3),
+            ]
+        };
+        let candidates = [file_of(0, "m.py"), file_of(10, "m.ts")].concat();
+        let r = resolver(candidates, &[]);
+        let of = |from, name, spec| r.resolve(from, &import(name, spec)).map(|t| t.dst);
+        assert_eq!(of("a.py", "Box", "m"), Some(3));
+        assert_eq!(of("a.py", "part", "m"), Some(0));
+        assert_eq!(of("a.ts", "Box", "./m"), Some(13));
+        assert_eq!(of("a.ts", "part", "./m"), Some(10));
     }
 
     fn exported(name: &str, original: &str, source: Option<&str>) -> ExtractedExport {
