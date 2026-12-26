@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { EXTRACTOR_VERSION } from "../../src/native/constants.ts";
-import { COVERS, FIXED_SET, LEFT_OUT, missingRows, needsOf, select, unreachedTests } from "../../scripts/test-changed.ts";
+import { COVERS, FIXED_SET, jobsFor, LEFT_OUT, missingRows, MOST_SHARDS, needsOf, SECONDS, select, shardsOf, unreachedTests } from "../../scripts/test-changed.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
 setDefaultTimeout(30_000);
@@ -102,6 +102,47 @@ describe("the table", () => {
   });
 });
 
+describe("the shards", () => {
+  const TABLE = [...new Set([...Object.values(COVERS).flat(), ...FIXED_SET])].map(unit);
+  const secondsOf = (files: string[]): number => files.reduce((sum, file) => sum + (SECONDS[file.replace(/^tests\/|\.test\.ts$/g, "")] ?? 1), 0);
+
+  test("each picked test runs in exactly one, whatever is picked and in whatever order", () => {
+    const made = (count: number): string[] => Array.from({ length: count }, (_, i) => unit(`made-${i}`));
+    const picks = [[], made(1), made(59), made(61), made(500), [unit("typescript/compiler-failures")], [...made(3), unit("graph"), unit("pyrefly-tool"), "tests/lint/test-changed.test.ts"], TABLE, ...Object.values(COVERS).map((row) => row.map(unit))];
+    for (const pick of picks) {
+      const shards = shardsOf(pick);
+      expect(shards.flat().sort()).toEqual([...new Set(pick)].sort());
+      expect(shards.every((shard) => shard.length > 0)).toBe(true);
+      expect(shards.length).toBeLessThanOrEqual(MOST_SHARDS);
+      expect(shardsOf([...pick].reverse())).toEqual(shards);
+    }
+  });
+
+  test("a change of every file of the table splits so that no shard but a slow file's own is far from the rest", () => {
+    const seconds = shardsOf(TABLE).map((shard) => ({ files: shard, seconds: secondsOf(shard) }));
+    expect(seconds).toHaveLength(MOST_SHARDS);
+    const [slowest, ...rest] = seconds.sort((a, b) => b.seconds - a.seconds);
+    expect(slowest!.files).toEqual([unit("typescript/compiler-failures")]);
+    expect(rest[0]!.seconds - rest.at(-1)!.seconds).toBeLessThan(10);
+  });
+
+  test("a small pick takes one machine", () => {
+    expect(shardsOf([unit("near-names"), unit("impact")])).toEqual([[unit("impact"), unit("near-names")]]);
+  });
+
+  test("the times name only test files that exist", () => {
+    expect(Object.keys(SECONDS).filter((name) => !existsSync(path.join(ROOT, "tests", `${name}.test.ts`)))).toEqual([]);
+  });
+
+  test("a job has something to run when its part of the pick is not empty; tests that call nothing of the Rust core need no build of it", () => {
+    const picked = (crates: string[], tests: string[]) => jobsFor({ crates: new Set(crates), tests: new Map(tests.map((name) => [name, new Set(["changed"])])), untested: [] });
+    expect(picked([], [])).toEqual({ core: "false", cargo: "false", crates: "", tests: "false", shards: "[]" });
+    expect(picked(["b", "a"], [])).toEqual({ core: "false", cargo: "true", crates: "a b", tests: "false", shards: "[]" });
+    expect(picked([], ["tests/lint/links.test.ts", "tests/unit/release/workflows.test.ts"])).toMatchObject({ core: "false", tests: "true", shards: '["1/1"]' });
+    expect(picked([], [unit("graph"), unit("pyrefly-tool")])).toMatchObject({ core: "true", tests: "true", shards: '["1/2","2/2"]' });
+  });
+});
+
 describe("in a made-up repo", () => {
   let repo: string;
 
@@ -120,6 +161,11 @@ describe("in a made-up repo", () => {
     const { GITHUB_OUTPUT: _, ...inherited } = process.env;
     const run = spawnSync(process.execPath, [SCRIPT, base, "--list"], { cwd: repo, encoding: "utf8", env: { ...inherited, ...env } });
     return { status: run.status, out: run.stdout, err: run.stderr, picked: Object.fromEntries([...run.stdout.matchAll(/^ {2}(\S.*?) {2}\((.*)\)$/gm)].map((match) => [match[1]!, match[2]!])) };
+  }
+  /** Runs one job's part of what is changed since the first commit. */
+  function part(...args: string[]): { status: number | null; out: string; err: string } {
+    const run = spawnSync(process.execPath, [SCRIPT, "base", ...args], { cwd: repo, encoding: "utf8" });
+    return { status: run.status, out: run.stdout, err: run.stderr };
   }
   /** The files of the made-up repo, by what each is for. */
   const FILES: Record<string, string> = {
@@ -226,13 +272,39 @@ describe("in a made-up repo", () => {
     expect(list()).toMatchObject({ status: 0, picked: {} });
   });
 
-  test("a workflow step gets the tools the picked tests need", () => {
+  test("a shard runs its own tests and no cargo test, and a failure in it fails", () => {
+    const config = "tests/lint/bunfig.toml";
+    const ok = 'import { test } from "bun:test";\ntest("fine", () => {});\n';
+    write({ [config]: "", "rust/read/src/near.rs": "// new", [unit("near-names")]: ok, [unit("cart")]: ok });
+    const run = part("--shard", "1/1");
+    expect(run.out).toContain("$ bun test ./tests/unit/cart.test.ts ./tests/unit/near-names.test.ts");
+    expect(run.out).not.toContain("cargo test");
+    expect({ status: run.status, err: run.status === 0 ? "" : run.err }).toEqual({ status: 0, err: "" });
+    write({ [unit("cart")]: ok.replace("{}", '{ throw new Error("broken"); }') });
+    expect(part("--shard", "1/1").status).toBe(1);
+  });
+
+  test("a shard that the pick does not make, or two parts at once, is refused", () => {
+    write({ [unit("cart")]: "// new" });
+    expect(part("--shard", "2/2")).toMatchObject({ status: 1, err: expect.stringContaining("there is no shard '2/2': the picked tests are split into 1") });
+    expect(part("--shard", "1/1", "--crates")).toMatchObject({ status: 1, err: expect.stringContaining("name one base ref") });
+  });
+
+  test("the crates' part runs no bun test", () => {
+    write({ [unit("cart")]: "// new" });
+    const run = part("--crates");
+    expect(run.status).toBe(0);
+    expect(run.out).toContain("0 test files and 0 crates");
+    expect(run.out).not.toContain("$ bun test");
+  });
+
+  test("a workflow step gets the tools the picked tests need, and which jobs have something to run", () => {
     const output = path.join(repo, "..", `${path.basename(repo)}-output`);
     writeFileSync(output, "");
     try {
       write({ "tests/unit/helper.ts": "export const help = 2;\n" });
       list("base", { GITHUB_OUTPUT: output });
-      expect(readFileSync(output, "utf8")).toBe("java=false\ngo=true\npython=false\nclangd=false\nrust-analyzer=false\nhono=false\n");
+      expect(readFileSync(output, "utf8")).toBe("java=false\ngo=true\npython=false\nclangd=false\nrust-analyzer=false\nhono=false\ncore=true\ncargo=false\ncrates=\ntests=true\nshards=[\"1/1\"]\n");
     } finally {
       rmSync(output, { force: true });
     }

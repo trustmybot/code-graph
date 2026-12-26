@@ -3,6 +3,11 @@
 //   bun run test:changed <base ref>            runs them, each printed first with why it is picked
 //   bun run test:changed <base ref> --list     prints them and runs nothing; in a workflow step it
 //                                              also writes to $GITHUB_OUTPUT which tools they need
+//                                              and which jobs of ci.yml have something to run
+//   bun run test:changed <base ref> --crates   runs the `cargo test` of the changed crates alone
+//   bun run test:changed <base ref> --shard 2/4
+//                                              runs the second of the four shards the picked bun
+//                                              tests are split into, each test in one of them
 //
 // Takes the files changed since the merge base with <base ref>, committed or not. A changed crate
 // runs its own `cargo test`. Its bun tests cannot be read off the imports, since a test reaches the
@@ -11,6 +16,7 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
 const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts"];
@@ -242,6 +248,46 @@ const CRATE_NEEDS: Readonly<Record<string, readonly (keyof typeof NEEDS)[]>> = {
   "code-graph-build": ["python"],
 };
 
+/** The most shards a pull request's bun tests are split into, each a job of its own. */
+export const MOST_SHARDS = 4;
+/** A shard holds at least this many seconds of tests when they fill more than one, so a small pick takes few machines. */
+const SHARD_SECONDS = 60;
+
+/**
+ * The seconds each slow test file took on GitHub's Linux runner, the longer of two pull requests' runs
+ * (51970540948 and 51932454792), below tests/ without `.test.ts`. Only the spread over the shards reads
+ * them, so a stale time makes a run slower, never wrong. A file not named counts as OTHER_SECONDS.
+ */
+export const SECONDS: Readonly<Record<string, number>> = {
+  "unit/typescript/compiler-failures": 447,
+  "unit/pyrefly-tool": 68,
+  "unit/native/rust-tools": 42,
+  "unit/helper-failures": 40,
+  "unit/rust-tool": 37,
+  "unit/graph": 33,
+  "unit/native/build": 31,
+  "unit/native/build-types": 31,
+  "unit/native/typescript-tools": 26,
+  "lint/test-changed": 22,
+  "unit/tool-cannot-run": 19,
+  "unit/type-based-stale": 18,
+  "unit/native/ty-tool": 17,
+  "unit/rust-macro-calls": 17,
+  "unit/rust-vendored-crates": 17,
+  "unit/cli/diff-interrupt": 14,
+  "unit/rust-test-marks": 13,
+  "unit/knowledge-transfer": 11,
+  "unit/native/python-tools": 9,
+  "unit/dead-languages": 8,
+  "unit/native/knowledge-recheck": 8,
+  "unit/native/resolve": 7,
+  "unit/tool-start-folder": 7,
+  "unit/value-references": 7,
+  "unit/cli/checkout-layers": 6,
+  "unit/native/java-tools": 6,
+};
+const OTHER_SECONDS = 1;
+
 const TEST_FILE = /\.test\.ts$/;
 const FROZEN = /^tests\/fixtures\/expected\/(.*)\.json$/;
 
@@ -429,6 +475,46 @@ export function needsOf(selection: Selection, root: string): Record<keyof typeof
   return Object.fromEntries(Object.entries(NEEDS).map(([need, pattern]) => [need, crates.has(need) || said.some((text) => pattern.test(text))])) as Record<keyof typeof NEEDS, boolean>;
 }
 
+/**
+ * The picked test files split into shards, each file in exactly one: the slowest first, each into the
+ * shard with the least to do, so a slow file is alone while the others fill the rest. The same files
+ * give the same shards in any order, so each job of a run finds its own.
+ */
+export function shardsOf(tests: Iterable<string>): string[][] {
+  const files = [...new Set(tests)].map((file) => ({ file, seconds: SECONDS[file.slice("tests/".length).replace(TEST_FILE, "")] ?? OTHER_SECONDS }));
+  files.sort((a, b) => b.seconds - a.seconds || (a.file < b.file ? -1 : 1));
+  const total = files.reduce((sum, { seconds }) => sum + seconds, 0);
+  const count = Math.min(MOST_SHARDS, files.length, Math.ceil(total / SHARD_SECONDS));
+  const shards = Array.from({ length: count }, () => ({ files: [] as string[], seconds: 0 }));
+  for (const { file, seconds } of files) {
+    const least = shards.reduce((a, b) => (b.seconds < a.seconds ? b : a));
+    least.files.push(file);
+    least.seconds += seconds;
+  }
+  return shards.map((shard) => shard.files.sort());
+}
+
+/** What the jobs of .github/workflows/ci.yml read: which of them have something to run, and the names of the shards. */
+export function jobsFor({ crates, tests }: Selection): Record<"core" | "cargo" | "crates" | "tests" | "shards", string> {
+  const shards = shardsOf(tests.keys());
+  return {
+    core: String([...tests.keys()].some((test) => !NO_ADDON.test(test))),
+    cargo: String(crates.size > 0),
+    crates: [...crates].sort().join(" "),
+    tests: String(shards.length > 0),
+    shards: JSON.stringify(shards.map((_, i) => `${i + 1}/${shards.length}`)),
+  };
+}
+
+/** The part of the selection one job runs: the crates' `cargo test`s, or the bun tests of the shard named, such as `2/4`. */
+function partOf(selection: Selection, part: { crates: true } | { shard: string }): Selection {
+  if ("crates" in part) return { ...selection, tests: new Map() };
+  const shards = shardsOf(selection.tests.keys());
+  const index = shards.findIndex((_, i) => part.shard === `${i + 1}/${shards.length}`);
+  if (index < 0) fail(`there is no shard '${part.shard}': the picked tests are split into ${shards.length}`);
+  return { crates: new Set(), tests: new Map(shards[index]!.map((test) => [test, selection.tests.get(test)!])), untested: selection.untested };
+}
+
 function fail(message: string): never {
   console.error(`test:changed: ${message}`);
   process.exit(1);
@@ -475,19 +561,26 @@ function run({ crates, tests }: Selection, root: string): boolean {
 }
 
 if (import.meta.main) {
-  const args = process.argv.slice(2);
-  const list = args.includes("--list");
-  const [base, ...extra] = args.filter((arg) => arg !== "--list");
-  if (!base || extra.length > 0 || base.startsWith("-")) fail("name one base ref, such as: bun run test:changed origin/dev [--list]");
+  const usage = "name one base ref, such as: bun run test:changed origin/dev [--list | --crates | --shard 2/4]";
+  let parsed;
+  try {
+    parsed = parseArgs({ args: process.argv.slice(2), allowPositionals: true, options: { list: { type: "boolean" }, crates: { type: "boolean" }, shard: { type: "string" } } });
+  } catch (error) {
+    fail(`${(error as Error).message}; ${usage}`);
+  }
+  const { list, crates, shard } = parsed.values;
+  const [base, ...extra] = parsed.positionals;
+  if (!base || extra.length > 0 || [list, crates, shard !== undefined].filter(Boolean).length > 1) fail(usage);
   const root = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
   const resolved = spawnSync("git", ["rev-parse", "--verify", "--quiet", "--end-of-options", `${base}^{commit}`], { cwd: root });
   if (resolved.status !== 0) fail(`the base ref '${base}' does not resolve to a commit; fetch it, or name one that exists`);
   const mergeBase = git(["merge-base", base, "HEAD"], root).trim();
   const changed = changedSince(mergeBase, root);
-  const selection = select(changed, root);
+  const all = select(changed, root);
+  const selection = crates ? partOf(all, { crates }) : shard !== undefined ? partOf(all, { shard }) : all;
   const needs = needsOf(selection, root);
   console.log(`test:changed: ${changed.length} files changed since ${mergeBase.slice(0, 7)}, the merge base with ${base}`);
   print(selection, needs);
-  if (list && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(needs).map(([need, wanted]) => `${need}=${wanted}\n`).join(""));
+  if (list && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries({ ...needs, ...jobsFor(selection) }).map(([need, wanted]) => `${need}=${wanted}\n`).join(""));
   if (!list) process.exit(run(selection, root) ? 0 : 1);
 }

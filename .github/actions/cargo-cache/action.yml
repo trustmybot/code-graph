@@ -1,0 +1,34 @@
+name: cargo cache
+description: >-
+  Installs the pinned Rust toolchain, and restores Cargo's registry and the dependencies' builds of one
+  profile, saved again at the end of a job that passed and found no exact match. The job must run
+  `cargo clean` on the repo's own crates as its last step, so the cache never holds them.
+
+inputs:
+  profile:
+    description: What the builds were made with, such as `release` or `test`; a word per set of settings.
+    required: true
+  crates:
+    description: The crates built, when a job does not build them all; another set's cache is the next best.
+    default: all
+
+runs:
+  using: composite
+  steps:
+    - name: Install the pinned Rust toolchain
+      shell: bash
+      working-directory: rust
+      run: rustup show active-toolchain || rustup toolchain install
+    # The runner's image too: the dependencies' C sources are built with its compiler and libraries.
+    - id: runner
+      shell: bash
+      run: echo "image=$RUNNER_OS-$RUNNER_ARCH-$ImageOS" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          rust/target
+        key: cargo-${{ steps.runner.outputs.image }}-${{ inputs.profile }}-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.toml', 'rust/Cargo.lock') }}-${{ inputs.crates }}
+        restore-keys: |
+          cargo-${{ steps.runner.outputs.image }}-${{ inputs.profile }}-${{ hashFiles('rust/rust-toolchain.toml', 'rust/Cargo.toml', 'rust/Cargo.lock') }}-

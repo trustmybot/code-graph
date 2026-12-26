@@ -1,10 +1,16 @@
 name: ci
 
-# The `test` job, the status check the rulesets on dev and main require, on Linux. A push to dev or
-# main runs static checks and lint only. A pull request runs the same, then only the tests its change
-# reaches (scripts/test-changed.ts). The whole suite, the native jobs and the other systems run on an
-# rc or stable tag (release.yml). docs/RELEASE.md, "What runs when", says it all in one place. Ported
-# from trustmybot/tmb's ci.yml. Needs no secret.
+# The `test` job is the status check the rulesets on dev and main require. It runs nothing itself: it
+# passes only when each job before it did what it had to. A push to dev or main runs static checks and
+# lint only. A pull request runs the same, and beside it the tests its change reaches
+# (scripts/test-changed.ts), split over several machines:
+#
+#   static ------------------------+
+#   pick --+-- crates -------------+-- test
+#          +-- core -- shard x 4 --+
+#
+# The whole suite, the native jobs and the other systems run on an rc or stable tag (release.yml).
+# docs/RELEASE.md, "What runs when", says it all in one place. Needs no secret.
 
 on:
   pull_request:
@@ -14,13 +20,17 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request cancels its older run. A push to dev or main is a group of its own, so
+# nothing cancels it, not even while it waits.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  test:
+  static:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0 # the base branch, for the merge base of a pull request
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4"
@@ -38,36 +48,199 @@ jobs:
       - run: bun run test:lint
       - run: bun tests/lint/links.ts
 
-      # Pull requests only, from here. The list says why each test is picked; the step's outputs say
-      # which language tools they need, so only those are installed.
-      - name: Pick the tests the change reaches
-        id: pick
-        if: github.event_name == 'pull_request'
+  # Which tests the change reaches, what they need, and which of the jobs below have something to run.
+  pick:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      java: ${{ steps.pick.outputs.java }}
+      go: ${{ steps.pick.outputs.go }}
+      python: ${{ steps.pick.outputs.python }}
+      clangd: ${{ steps.pick.outputs.clangd }}
+      rust-analyzer: ${{ steps.pick.outputs.rust-analyzer }}
+      hono: ${{ steps.pick.outputs.hono }}
+      core: ${{ steps.pick.outputs.core }}
+      cargo: ${{ steps.pick.outputs.cargo }}
+      crates: ${{ steps.pick.outputs.crates }}
+      tests: ${{ steps.pick.outputs.tests }}
+      shards: ${{ steps.pick.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the base branch, for the merge base
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      - id: pick
         env:
           BASE: origin/${{ github.base_ref }}
         run: bun run test:changed "$BASE" --list
-      - uses: ./.github/actions/test-tools
-        if: github.event_name == 'pull_request'
+
+  # The one build of the Rust core: the addon and the command, handed to each shard.
+  core:
+    needs: pick
+    if: needs.pick.outputs.core == 'true'
+    runs-on: ubuntu-latest
+    env:
+      # A pull request's build is thrown away, so it is made to be quick; the packages that ship keep the
+      # profile of rust/Cargo.toml.
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
         with:
-          java: ${{ steps.pick.outputs.java }}
-          go: ${{ steps.pick.outputs.go }}
-          python: ${{ steps.pick.outputs.python }}
-          clangd: ${{ steps.pick.outputs.clangd }}
-          rust-analyzer: ${{ steps.pick.outputs.rust-analyzer }}
+          bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      - uses: ./.github/actions/cargo-cache
+        with:
+          profile: release-quick
+      - run: bun run build:native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-core
+          path: |
+            src/native/*.node
+            rust/target/release/code-graph
+          if-no-files-found: error
+          retention-days: 1
+      # The cache keeps the dependencies' builds alone: every crate with no registry as its source is the
+      # repo's own, always built from the checkout.
+      - name: Leave the repo's own crates out of the cache
+        working-directory: rust
+        run: cargo clean --release $(cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.source == null) | "-p " + .name')
+
+  # The `cargo test` of each changed crate.
+  crates:
+    needs: pick
+    if: needs.pick.outputs.cargo == 'true'
+    runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the base branch, for the merge base
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      - uses: ./.github/actions/test-tools
+        with:
+          java: ${{ needs.pick.outputs.java }}
+          go: ${{ needs.pick.outputs.go }}
+          python: ${{ needs.pick.outputs.python }}
+          clangd: ${{ needs.pick.outputs.clangd }}
+          rust-analyzer: ${{ needs.pick.outputs.rust-analyzer }}
+      - uses: ./.github/actions/cargo-cache
+        with:
+          profile: test
+          crates: ${{ needs.pick.outputs.crates }}
+      - env:
+          BASE: origin/${{ github.base_ref }}
+        run: bun run test:changed "$BASE" --crates
+      # The cache keeps the dependencies' builds alone: every crate with no registry as its source is the
+      # repo's own, always built from the checkout.
+      - name: Leave the repo's own crates out of the cache
+        working-directory: rust
+        run: cargo clean $(cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.source == null) | "-p " + .name')
+
+  # The picked bun tests, each in one shard. Without a test that calls the Rust core, `core` is skipped
+  # and the shards run all the same.
+  shard:
+    name: shard ${{ matrix.shard }}
+    needs: [pick, core]
+    if: "!cancelled() && needs.pick.outputs.tests == 'true' && (needs.core.result == 'success' || needs.pick.outputs.core == 'false')"
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.pick.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the base branch, for the merge base
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4"
+      - run: bun install --frozen-lockfile
+      - uses: ./.github/actions/test-tools
+        with:
+          java: ${{ needs.pick.outputs.java }}
+          go: ${{ needs.pick.outputs.go }}
+          python: ${{ needs.pick.outputs.python }}
+          clangd: ${{ needs.pick.outputs.clangd }}
+          rust-analyzer: ${{ needs.pick.outputs.rust-analyzer }}
       # Some tests also run on hono at one pinned commit (tests/lib/pinned-repo.ts): one shallow fetch
       # of that commit, kept in the cache after the first run. The tests themselves use no network.
       - uses: actions/cache@v4
-        if: steps.pick.outputs.hono == 'true'
+        if: needs.pick.outputs.hono == 'true'
         with:
           path: ${{ runner.temp }}/pinned/hono
           key: pinned-hono-75ff8e3ea18485589816881c6278bc9783e56602
       - run: bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"
-        if: steps.pick.outputs.hono == 'true'
-      # A test that calls the Rust core builds the addon first (tests/lib/native-addon.ts).
+        if: needs.pick.outputs.hono == 'true'
+      - uses: actions/download-artifact@v4
+        if: needs.pick.outputs.core == 'true'
+        with:
+          name: rust-core
+      # An artifact keeps no file mode. The build is of this very commit, so it is newer than the
+      # sources, whose file times are the checkout's.
+      - name: Make the handed-over build runnable, and newer than the checkout
+        if: needs.pick.outputs.core == 'true'
+        run: |
+          chmod +x rust/target/release/code-graph
+          touch src/native/*.node rust/target/release/code-graph
       - name: Run them
-        if: github.event_name == 'pull_request'
         env:
           BASE: origin/${{ github.base_ref }}
+          SHARD: ${{ matrix.shard }}
+          CODE_GRAPH_HANDED_OVER_BUILD: "1"
           CODE_GRAPH_PINNED_HONO: ${{ runner.temp }}/pinned/hono
           CODE_GRAPH_REQUIRE_JDK: "1"
-        run: bun run test:changed "$BASE"
+        run: bun run test:changed "$BASE" --shard "$SHARD"
+
+  # The check the rulesets require. GitHub counts a skipped check as passed, so this job always runs, and
+  # takes a skipped job as right only when the pick had nothing for it.
+  test:
+    needs: [static, pick, core, crates, shard]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job that had something to run succeeded
+        env:
+          EVENT: ${{ github.event_name }}
+          STATIC: ${{ needs.static.result }}
+          PICK: ${{ needs.pick.result }}
+          CORE: ${{ needs.core.result }}
+          CORE_PICKED: ${{ needs.pick.outputs.core }}
+          CRATES: ${{ needs.crates.result }}
+          CRATES_PICKED: ${{ needs.pick.outputs.cargo }}
+          SHARD: ${{ needs.shard.result }}
+          SHARD_PICKED: ${{ needs.pick.outputs.tests }}
+        run: |
+          failed=0
+          check() { # <job> <result> <whether it had something to run>
+            case "$3" in
+              true) want=success ;;
+              false) want=skipped ;;
+              *) want="a pick that says whether it runs" ;;
+            esac
+            echo "$1: $2, expected $want"
+            if [ "$2" != "$want" ]; then
+              echo "::error::the job $1 ended as $2, expected $want"
+              failed=1
+            fi
+          }
+          check static "$STATIC" true
+          if [ "$EVENT" = pull_request ]; then
+            check pick "$PICK" true
+          else
+            check pick "$PICK" false
+            CORE_PICKED=false CRATES_PICKED=false SHARD_PICKED=false
+          fi
+          check core "$CORE" "$CORE_PICKED"
+          check crates "$CRATES" "$CRATES_PICKED"
+          check shard "$SHARD" "$SHARD_PICKED"
+          exit "$failed"

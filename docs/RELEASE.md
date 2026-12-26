@@ -38,9 +38,25 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 
 | Event | Workflow | What runs |
 |---|---|---|
-| a push to `dev` or `main` | `ci.yml`, job `test`, on Linux | Typecheck, the import boundaries, `cargo fmt --check`, `tests/lint` and the link check. No other test, no build of the Rust core, no language tool. A push to `dev` also makes the dev build (section 2). |
-| a pull request | `ci.yml`, job `test`, the check the rulesets require, on Linux | The same, then `bun run test:changed origin/<base>`, with only what the picked tests need built or installed. |
+| a push to `dev` or `main` | `ci.yml`, jobs `static` and `test`, on Linux | Typecheck, the import boundaries, `cargo fmt --check`, `tests/lint` and the link check. No other test, no build of the Rust core, no language tool. A push to `dev` also makes the dev build (section 2). |
+| a pull request | `ci.yml`, on Linux, several jobs side by side | The same, and the tests `bun run test:changed origin/<base>` picks, with only what they need built or installed. |
 | a tag `vX.Y.Z-rc.N` or `vX.Y.Z` | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; `install.ps1` on Windows; the six packages, `alpine`'s in its container. |
+
+The jobs of `ci.yml`. `test` is the one check the rulesets require:
+
+| Job | Waits for | What it does |
+|---|---|---|
+| `static` | nothing | Static checks and lint. The one job beside `test` that a push to `dev` or `main` runs. |
+| `pick` | nothing | Picks the tests, and says which jobs below have something to run. |
+| `core` | `pick` | Builds the Rust core once, the addon and the command, and hands them on as an artifact. Skipped when no picked test needs it. |
+| `crates` | `pick` | The `cargo test` of each changed crate (`--crates`). Skipped when none changed. |
+| `shard 1/4` to `shard 4/4` | `pick`, `core` | The picked bun tests, each file in exactly one shard (`--shard 2/4`). A small pick makes fewer shards. |
+| `test` | all of them | Always runs. Passes only when each job succeeded, or was skipped because the pick had nothing for it. |
+
+- **The shards** are spread by the script's `SECONDS`, how long each slow test file took on GitHub's runner. A file is never split, so the slowest one, `tests/unit/typescript/compiler-failures.test.ts` (about 7 minutes), sets how soon the checks can end. Update a time when a file grows slow; a wrong one costs time, never a test.
+- **The build of the Rust core** leaves out link-time optimization (`CARGO_PROFILE_RELEASE_*` in the `core` job), as nobody installs it. The packages of a release keep the profile of `rust/Cargo.toml`. A shard never builds: `CODE_GRAPH_HANDED_OVER_BUILD` makes a build started there fail, saying why.
+- **The cache** keeps Cargo's registry and the dependencies' builds, by runner image, profile, pinned toolchain and `Cargo.lock` (the `cargo-cache` action). The repo's own crates are removed from it and always built from the checkout.
+- **A newer push** to a pull request cancels its older run. A push to `dev` or `main` cancels none.
 
 [scripts/test-changed.ts](../scripts/test-changed.ts) picks a pull request's tests from the files changed since the merge base, and prints each with why; `--list` prints and runs nothing.
 
@@ -117,7 +133,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 | `build` | `build-packages.yml`: one job per target, on the machine the table above names. It installs the Rust toolchain `rust/rust-toolchain.toml` pins and runs `bun scripts/build-package.ts <target>` (the addon, the binary and the script into `npm/<target>`). Where the package is run, it runs the binary's `--help`, then `bun scripts/smoke-package.ts <target>`: the binary indexes a one-file git repo it makes, and Node loads the package's addon and finds a function in that graph. It then uploads `npm/<target>` as an artifact. |
 | `publish` | Needs every `build`. Downloads the six folders into `npm/`, runs `bun scripts/set-version.ts <version>` (the version of the main package, of each `npm/<target>/package.json` and of each optional dependency), checks with `bun scripts/build-package.ts verify` that each folder holds its addon, binary and script, builds `dist/` with `bun scripts/build-package.ts dist`, then makes the assets and the GitHub release (section 3b). |
 
-The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflows (`build-packages.yml`, `native-tests.yml`) and composite action (`test-tools`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
+The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflows (`build-packages.yml`, `native-tests.yml`) and composite actions (`test-tools`, `cargo-cache`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
 
 - **Example.** A push to `dev` builds `0.2.0-dev.7.gh41`. The prerelease `v0.2.0-dev.7.gh41` gets `trustmybot-code-graph-darwin-arm64-0.2.0-dev.7.gh41.tgz` and the five other platform tarballs, and `trustmybot-code-graph-0.2.0-dev.7.gh41.tgz`, whose optional dependencies are those six tarballs' URLs in the same release.
 - **Edge case.** One target fails to build. No release is made, so no main tarball names a platform tarball that is missing.
