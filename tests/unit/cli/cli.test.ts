@@ -212,7 +212,8 @@ describe("the reads", () => {
       expect((await cg(["index", "--strategy", "name-based"], common)).code).toBe(0);
       const query = ["find", "the quokka file"];
       expect(JSON.parse((await cg([...query, "--json"], common)).out).onlyCommonWords).toEqual(["file"]);
-      expect((await cg(query, common)).out).toContain("match only words that much of the repo holds (file)");
+      expect(JSON.parse((await cg(["find", "reads the file", "--json"], common)).out)).not.toHaveProperty("onlyCommonWords");
+      expect((await cg(query, common)).out).toContain("matches just one word of the query, and one that much of the repo holds (file)");
       expect(JSON.parse((await cg(["find", "read7", "--json"], common)).out)).not.toHaveProperty("onlyCommonWords");
     } finally {
       rmSync(common, { recursive: true, force: true });

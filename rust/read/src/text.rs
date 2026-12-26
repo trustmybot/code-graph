@@ -349,7 +349,7 @@ pub fn find_lines(answer: &Value) -> Vec<String> {
     let common = list(answer, "onlyCommonWords");
     if !common.is_empty() {
         lines.push(format!(
-            "These hits match only words that much of the repo holds ({}): search again with a name or a rarer word.",
+            "Each of these hits matches just one word of the query, and one that much of the repo holds ({}): search again with a name or a rarer word.",
             join(common, ", ")
         ));
     }

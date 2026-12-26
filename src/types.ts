@@ -461,7 +461,7 @@ export declare function indexedLine(ref: string, stats: BuildStats): string;
 export declare function mapLines(answer: MapResult): string[];
 export declare function findLines(answer: {
   hits: Hit[];
-  /** The query's common words, when the hits match no other word of it. */
+  /** The query's common words, when the hits match no other word of it and none holds two of its words. */
   onlyCommonWords?: string[];
 } & NotReadNote): string[];
 export declare function cardLines(card: SymbolCard): string[];

@@ -147,8 +147,8 @@ pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
   One word, whole or half-typed, in any script: the names that start with it, then the
   names that hold it, the shorter first, then docs, and last matches on the path alone.
   Several words: the matches of every word, then, when these are few, those of any word,
-  those with a rare word first. When the hits match only words that much of the repo
-  holds, the answer says so: search again with a name or a rarer word.
+  those with a rare word first. When each hit matches just one of the words, and one that
+  much of the repo holds, the answer says so: search again with a name or a rarer word.
   In each step product code comes before test code, and settings keys and selectors
   that only their words match come after both.
   --ref <ref>    the commit to compare the graph to; default HEAD

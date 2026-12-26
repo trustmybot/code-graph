@@ -1204,8 +1204,8 @@ fn kept_by_areas(
 #[derive(Debug, Default, PartialEq)]
 pub struct Search {
     pub hits: Vec<Found>,
-    /// The query's common words, when no hit is named by the query or holds another word of it: the
-    /// hits then say little of what was asked for. Else empty.
+    /// The query's common words, when it has several words, no hit is named by it, and each hit holds
+    /// just one of its words, a common one: the hits then say little of what was asked for. Else empty.
     pub only_common_words: Vec<String>,
 }
 
@@ -1283,8 +1283,11 @@ pub fn find(
         let any = fts_hits(db, layer, &query, "OR", ranked, row_kept, &tests)?;
         telling += add_matches(any)[0];
     }
-    let only_common = named == 0 && telling == 0 && !hits.is_empty();
     hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+    let only_common = named == 0
+        && telling == 0
+        && !hits.is_empty()
+        && !holds_two_words(db, layer, &query.words, &hits)?;
     Ok(Search {
         hits: with_areas(db, layer, tests.areas(), hits)?,
         only_common_words: if only_common {
@@ -1293,6 +1296,30 @@ pub fn find(
             Vec::new()
         },
     })
+}
+
+/// Whether one of the hits holds two of the words, in any of their forms, or the only one.
+fn holds_two_words(
+    db: &Connection,
+    layer: &str,
+    words: &[SearchWord],
+    hits: &[Hit],
+) -> rusqlite::Result<bool> {
+    let mut held = vec![0; hits.len()];
+    for word in words {
+        let form = word.any_form();
+        let symbols: HashSet<i64> = SYMBOLS_TABLE.keys(db, layer, &form)?;
+        let files: HashSet<String> = FILES_TABLE.keys(db, layer, &form)?;
+        let dirs: HashSet<String> = DIRS_TABLE.keys(db, layer, &form)?;
+        for (hit, held) in hits.iter().zip(&mut held) {
+            *held += usize::from(match hit {
+                Hit::Symbol(symbol) => symbols.contains(&symbol.id),
+                Hit::File { path, .. } => files.contains(path),
+                Hit::Dir { path, .. } => dirs.contains(path),
+            });
+        }
+    }
+    Ok(held.into_iter().any(|held| held >= words.len().min(2)))
 }
 
 /// The hits with the areas a search shows: a file's by `areasOf`, a symbol's by `areasOfSymbols` with its lane.
@@ -1814,8 +1841,12 @@ mod tests {
             assert!(!answer.hits.is_empty(), "{query}");
             answer.only_common_words
         };
-        assert_eq!(common("the file and its paths"), ["file", "paths"]);
         assert_eq!(common("every quokka in the file"), ["file"]);
+        assert_eq!(common("the quokka file"), ["file"]);
+        // A hit that holds every word, or two together, answers the query, however common they are.
+        assert!(common("the file").is_empty());
+        assert!(common("the file and its paths").is_empty());
+        assert!(common("file paths of a quokka").is_empty());
         // A word being typed may be a name's, and a name is what was asked for.
         assert!(common("file").is_empty());
         assert!(common("read7").is_empty());
