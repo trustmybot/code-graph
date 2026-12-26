@@ -190,6 +190,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   npm: ["release/package", "release/set-version"],
 
   "tests/lib/frozen": ["native/frozen"],
+  "tests/lib/pinned-needs": ["pinned-needs"],
   "tests/unit/native/frozen-commit": ["native/frozen-commit"],
 };
 

@@ -11,11 +11,11 @@
 // missing header and a compile error, a repo with its compile database at its root and one in
 // build/, repos with none or a partial one, a run with no clangd on the PATH, and a program that
 // does not start, for C/C++ and for Java. Every answer is clangd's own, run with a real clangd:
-// these tests fail, never skip, without one (the pinned repos skip when their copy is missing, as
-// the benchmark does). Each test asserts its case is present.
+// these tests fail, never skip, without one (a pinned repo is skipped, saying so, when its copy or its
+// compile database is missing). Each test asserts its case is present.
 import { afterEach, beforeAll, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -23,7 +23,8 @@ import type { CopyPlaces, ToolRow } from "../../../src/index.ts";
 import type { MadeNode, MayEdgeGroup, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
-import { PINNED_LEVELDB, PINNED_LIBUV, type PinnedRepo, pinnedRepo } from "../../lib/pinned-repo.ts";
+import { compileDatabaseNeed, DATABASE_PLACES, pinnedTest } from "../../lib/pinned-needs.ts";
+import { PINNED_LEVELDB, PINNED_LIBUV } from "../../lib/pinned-repo.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { savedInput, scrubbed } from "./saved-inputs.ts";
 import { privateStateDir } from "../../lib/private-folder.ts";
@@ -49,9 +50,6 @@ const frozen = frozenAnswers(import.meta.path);
 
 /** clangd, named as the addon names it (clangdTool.name of the deleted src/languages/c/clangd.ts). */
 const CLANGD_TOOL = JSON.stringify({ tool: "clangd" });
-
-/** Where a repo's compile database is looked for (DATABASE_PLACES of the deleted src/languages/c/clangd.ts). */
-const DATABASE_PLACES = ["compile_commands.json", "build/compile_commands.json"] as const;
 
 /** The note of document symbols with no tags (UNTAGGED_NOTE of the deleted src/languages/c/clangd.ts). */
 const UNTAGGED_NOTE = "its document symbols carry no tags, which tell a definition from a declaration, so no function a macro's expansion defines is a node";
@@ -482,23 +480,19 @@ process.stdin.on("data", (data) => {
   return path.join(dir, "clangd");
 }
 
-// The benchmark's C and C++ corpora: libuv and leveldb at their pinned commits. The benchmark
-// measures type-based resolution only with the compile database at the repo's own place; without
-// one, both halves give the same reason.
-for (const repo of [PINNED_LIBUV, PINNED_LEVELDB] as PinnedRepo[]) {
-  const found = pinnedRepo(repo);
-  const name = `the benchmark's ${repo.name}: every call answered alike`;
-  if ("skip" in found) console.warn(`skipped: ${name}: ${found.skip}`);
-  test.skipIf("skip" in found)(
-    name,
-    async () => {
-      if (!("folder" in found)) throw new Error("error" in found ? found.error : found.skip);
-      const listed = spawnSync("git", ["ls-files", "-z", "*.c", "*.h", "*.cc", "*.cpp", "*.hpp"], { cwd: found.folder, encoding: "utf8" });
+// The benchmark's C and C++ corpora: libuv and leveldb at their pinned commits, each with its compile
+// database at the repo's own place, as its counts were saved.
+for (const repo of [PINNED_LIBUV, PINNED_LEVELDB]) {
+  pinnedTest(
+    `the benchmark's ${repo.name}: every call answered alike`,
+    [{ repo, needs: [compileDatabaseNeed] }],
+    (folder) => {
+      const listed = spawnSync("git", ["ls-files", "-z", "*.c", "*.h", "*.cc", "*.cpp", "*.hpp"], { cwd: folder, encoding: "utf8" });
       const files = Object.fromEntries(
         listed.stdout
           .split("\0")
           .filter((f) => f !== "")
-          .map((f) => [f, readFileSync(path.join(found.folder, f), "utf8")]),
+          .map((f) => [f, readFileSync(path.join(folder, f), "utf8")]),
       );
       expect(Object.keys(files).length).toBeGreaterThan(50);
       // A pinned repo's answers are frozen as counts: how many calls, answers of each kind, headers, made nodes and notes.
@@ -510,15 +504,11 @@ for (const repo of [PINNED_LIBUV, PINNED_LEVELDB] as PinnedRepo[]) {
           const kind = "nodes" in a ? ("may" in a && a.may !== undefined ? "nodes with may edges" : "nodes") : "state" in a ? a.state : "other";
           kinds[kind] = (kinds[kind] ?? 0) + 1;
         }
-        return { calls: input.calls.length, answers: kinds, readFrom: answer.readFrom.filter((p) => p.startsWith(`${found.folder}/`)).length, made: answer.made.length, notes: answer.notes };
+        return { calls: input.calls.length, answers: kinds, readFrom: answer.readFrom.filter((p) => p.startsWith(`${folder}/`)).length, made: answer.made.length, notes: answer.notes };
       };
-      const native = JSON.parse(addon().clangdAnswer(JSON.stringify(input), clangd(), found.folder)) as Answer | { unavailable: string };
+      const native = JSON.parse(addon().clangdAnswer(JSON.stringify(input), clangd(), folder)) as Answer | { unavailable: string };
       frozen.expect(`the benchmark's ${repo.name}`, counts(native));
-      if (DATABASE_PLACES.some((p) => existsSync(path.join(found.folder, p)))) {
-        expect("answers" in native && native.answers.some((a) => "nodes" in a)).toBe(true);
-      } else {
-        expect("unavailable" in native && native.unavailable).toStartWith("no compile database");
-      }
+      expect("answers" in native && native.answers.some((a) => "nodes" in a)).toBe(true);
     },
     3_600_000,
   );

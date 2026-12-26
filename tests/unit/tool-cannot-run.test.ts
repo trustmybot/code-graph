@@ -340,7 +340,9 @@ describe("a settings file of the user's own above the state folder that makes a 
 
   test("Pyrefly's: a note, and name-based resolution for Python", async () => {
     const { note, calls } = await buildBelow("pyrefly.toml", "not toml [\n");
-    expect(note).toContain("failed (Pyrefly failed: ERROR ");
+    expect(note).toContain("failed (Pyrefly failed: ");
+    // The settings file is named first, with its place, and no word of Pyrefly's log before it.
+    expect(note).toMatch(/Pyrefly failed: [^ ]*pyrefly\.toml: /);
     expect(calls).toEqual([B, { ...RING, strategy: "name-based" }]);
   });
 

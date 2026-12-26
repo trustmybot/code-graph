@@ -113,6 +113,12 @@ The repos go to `~/.cache/code-graph/pinned` (or the folder each repo's variable
 also needs a language's own tool, such as `go`, a JDK, `rust-analyzer` or `clangd`, skips and says
 so when it is not installed.
 
+A saved answer of a pinned repo is compared only where the repo and what its answer was saved with
+are on the machine: the crates it uses (`cargo fetch --locked` in the repo), or its compile database
+(`cmake -S <repo> -B <repo>/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, for leveldb also with
+`-DLEVELDB_BUILD_TESTS=OFF -DLEVELDB_BUILD_BENCHMARKS=OFF`). Without them the test skips and prints
+the repo and what is missing ([tests/lib/pinned-needs.ts](tests/lib/pinned-needs.ts)).
+
 The parity tests compare the Rust core's answers with those saved in `tests/fixtures/expected/`.
 When a change moves an answer on purpose, `CODE_GRAPH_FREEZE=1 bun test tests/unit/native` saves
 the new answers, and `git diff tests/fixtures/expected` names the cases that moved.

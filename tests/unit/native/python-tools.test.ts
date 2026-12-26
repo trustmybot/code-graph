@@ -21,10 +21,11 @@ import path from "node:path";
 import type { SourceLanguage, ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
 import type { CopyPlaces } from "../../../src/languages/tool-kit.ts";
 import { extractFileNative, nativeAddonPath } from "../../../src/native/index.ts";
-import { type PinnedRepo, pinnedRepo, PINNED_DATASETTE, PINNED_FLASK, PINNED_HTTPX, PINNED_REQUESTS, PINNED_RICH } from "../../lib/pinned-repo.ts";
+import { pinnedTest } from "../../lib/pinned-needs.ts";
+import { type PinnedRepo, PINNED_DATASETTE, PINNED_FLASK, PINNED_HTTPX, PINNED_REQUESTS, PINNED_RICH } from "../../lib/pinned-repo.ts";
 import { languageTexts, withGraph } from "../../benchmark/graph.ts";
 import { scoreRuntime } from "../../benchmark/python.ts";
-import { readRuntime } from "../../benchmark/python_runtime.ts";
+import { readRuntime, runtimeKeysNeed } from "../../benchmark/python_runtime.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
 import { privateStateDir } from "../../lib/private-folder.ts";
@@ -1199,32 +1200,23 @@ const MUST_PRECISION_FLOOR = 0.98;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 
-/** Each repo's pooled runtime score with Pyrefly's answers, or why it cannot be scored. */
-async function pyreflyRuntimeScores(): Promise<{ scores: { repo: string; n: number; of: number; right: number; contradicted: number }[]; missing: string[] }> {
+/** Each repo's runtime score with Pyrefly's answers, for the pooled one; `folders` are the repos' checkouts, in order. */
+async function pyreflyRuntimeScores(folders: string[]): Promise<{ repo: string; n: number; of: number; right: number; contradicted: number }[]> {
   const scores: { repo: string; n: number; of: number; right: number; contradicted: number }[] = [];
-  const missing: string[] = [];
-  for (const repo of RUNTIME_REPOS) {
-    const at = pinnedRepo(repo);
-    if (!("folder" in at)) {
-      missing.push("skip" in at ? at.skip : at.error);
-      continue;
-    }
+  for (const [i, repo] of RUNTIME_REPOS.entries()) {
+    const folder = folders[i]!;
     const runtime = readRuntime(repo.name, repo.commit);
-    if ("error" in runtime) {
-      missing.push(runtime.error);
-      continue;
-    }
-    const score = await withGraph(at.folder, repo.commit, { strategy: "type-based" }, (db) => scoreRuntime(db, runtime, languageTexts(at.folder, repo.commit, PYTHON_FILES)));
+    if ("error" in runtime) throw new Error(runtime.error);
+    const score = await withGraph(folder, repo.commit, { strategy: "type-based" }, (db) => scoreRuntime(db, runtime, languageTexts(folder, repo.commit, PYTHON_FILES)));
     scores.push({ repo: repo.name, n: score.recall.n, of: score.recall.of, right: score.must.asJudged.right, contradicted: score.must.asJudged.contradicted });
   }
-  return { scores, missing };
+  return scores;
 }
 
 describe("the recall gate on the 11 Python runtime keys", () => {
-  const present = RUNTIME_REPOS.every((repo) => "folder" in pinnedRepo(repo) && !("error" in readRuntime(repo.name, repo.commit)));
-  test.skipIf(!present)(`pooled runtime recall is at least ${RECALL_FLOOR * 100}% and must precision at least ${MUST_PRECISION_FLOOR * 100}%`, async () => {
-    const { scores, missing } = await pyreflyRuntimeScores();
-    expect(missing).toEqual([]);
+  const name = `pooled runtime recall is at least ${RECALL_FLOOR * 100}% and must precision at least ${MUST_PRECISION_FLOOR * 100}%`;
+  pinnedTest(name, RUNTIME_REPOS.map((repo) => ({ repo, needs: [runtimeKeysNeed(repo)] })), async (...folders) => {
+    const scores = await pyreflyRuntimeScores(folders);
     expect(scores).toHaveLength(RUNTIME_REPOS.length);
     const sum = (key: "n" | "of" | "right" | "contradicted"): number => scores.reduce((a, s) => a + s[key], 0);
     const recall = sum("n") / sum("of");
