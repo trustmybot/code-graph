@@ -39,39 +39,47 @@ fn is_parameter_name(parameter: Node<'_>) -> bool {
             .is_some_and(|list| named(list).into_iter().any(has_name))
 }
 
-/// Whether an expression's name may be a type's: `Row` in `(*Row)(x)` and in `f[Row]`.
-fn may_be_type(node: Node<'_>) -> bool {
-    let Some(parent) = node.parent() else {
-        return false;
-    };
-    if parent.kind() == "index_expression" {
-        return parent.child_by_field_name("index") == Some(node);
+/// The part of an expression whose name may be a type's: `Row` in `(*Row)(x)` and in `f[Row]`.
+fn maybe_type(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() == "index_expression" {
+        return node.child_by_field_name("index");
     }
-    let is_pointer = parent.kind() == "unary_expression"
-        && parent
+    let called = node.child_by_field_name("function")?;
+    if called.kind() != "parenthesized_expression" {
+        return None;
+    }
+    let pointer = named(called).first().copied()?;
+    let is_pointer = pointer.kind() == "unary_expression"
+        && pointer
             .child_by_field_name("operator")
             .is_some_and(|operator| operator.kind() == "*");
-    let around = parent.parent().filter(|_| is_pointer);
-    around
-        .filter(|p| p.kind() == "parenthesized_expression")
-        .and_then(|p| Some((p, p.parent()?)))
-        .is_some_and(|(p, call)| {
-            call.kind() == "call_expression" && call.child_by_field_name("function") == Some(p)
-        })
+    pointer
+        .child_by_field_name("operand")
+        .filter(|_| is_pointer)
 }
 
 impl Go<'_> {
     /// Keeps the use of a type that `node` is, if it is one, from the symbol that writes it: the one
     /// a call there starts from, or the type or the interface's method whose declaration it is in.
     pub(super) fn type_use(&mut self, node: Node<'_>, scope: usize) {
+        // The walk asks at each node, so its kind comes before its parent, which tree-sitter finds
+        // from the root.
+        let node = match node.kind() {
+            "type_identifier" | "qualified_type" => node,
+            "index_expression" | "call_expression" => match maybe_type(node) {
+                Some(part) if matches!(part.kind(), "identifier" | "selector_expression") => part,
+                _ => return,
+            },
+            _ => return,
+        };
         let (package, name) = match node.kind() {
             "type_identifier" if !is_other(node) => (None, Some(node)),
             "qualified_type" => (
                 node.child_by_field_name("package"),
                 node.child_by_field_name("name"),
             ),
-            "identifier" if may_be_type(node) => (None, Some(node)),
-            "selector_expression" if may_be_type(node) => (
+            "identifier" => (None, Some(node)),
+            "selector_expression" => (
                 node.child_by_field_name("operand")
                     .filter(|on| on.kind() == "identifier"),
                 node.child_by_field_name("field"),
@@ -83,15 +91,6 @@ impl Go<'_> {
             return;
         }
         let (name, qualifier) = (self.text(at), package.map(|p| self.text(p)));
-        let first = qualifier.as_ref().unwrap_or(&name);
-        let top = top_around(node);
-        let in_receiver = top.kind() == "method_declaration"
-            && top
-                .child_by_field_name("receiver")
-                .is_some_and(|r| r.byte_range().contains(&node.start_byte()));
-        if in_receiver || top.has_error() || self.is_hidden(node, first) {
-            return;
-        }
         let owner = if scope == 0 {
             self.declaring.unwrap_or(0)
         } else {
@@ -104,22 +103,32 @@ impl Go<'_> {
             .filter(|_| qualifier.is_none());
         let asked = match &qualifier {
             Some(package) => exported_name(&name) == 1 && !self.declares(package),
-            None => !self.declares(&name) && self.is_of_package(node, &name),
+            None => !self.declares(&name) && !(self.dot_import && exported_name(&name) == 1),
         };
-        if (target.is_some() || asked)
-            && self.typed.insert((owner, name.clone(), qualifier.clone()))
-        {
-            self.type_uses.push(ExtractedEdge {
-                src: owner,
-                kind: TYPE_USE.to_string(),
-                dst_name: name,
-                line: start_line(at),
-                hint: qualifier,
-                bound: target.is_none().then(|| PACKAGE_NAME.to_string()),
-                target,
-                ..Default::default()
-            });
+        let key = (owner, name.clone(), qualifier.clone());
+        if !(target.is_some() || asked) || self.typed.contains(&key) {
+            return;
         }
+        let first = qualifier.as_ref().unwrap_or(&name);
+        let top = top_around(node);
+        let in_receiver = top.kind() == "method_declaration"
+            && top
+                .child_by_field_name("receiver")
+                .is_some_and(|r| r.byte_range().contains(&node.start_byte()));
+        if in_receiver || top.has_error() || self.is_hidden(node, first) {
+            return;
+        }
+        self.typed.insert(key);
+        self.type_uses.push(ExtractedEdge {
+            src: owner,
+            kind: TYPE_USE.to_string(),
+            dst_name: name,
+            line: start_line(at),
+            hint: qualifier,
+            bound: target.is_none().then(|| PACKAGE_NAME.to_string()),
+            target,
+            ..Default::default()
+        });
     }
 
     /// Whether `name`, the first of a type's written at `node`, is a type parameter's, or in a

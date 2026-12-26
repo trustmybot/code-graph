@@ -86,6 +86,7 @@ class Library extends Thread {
   State held(State s) { return s; }
 }
 class State { }
+enum Phase { OPEN { Row held(Row r) { return r; } } }
 `,
   "app/none/Holds.java": "package app.none;\nclass Holds { static class Row { } }\n",
   "app/dead/Signature.java": "package app.dead;\nclass Signature { }\n",
@@ -113,6 +114,7 @@ describeTypeUses("Java", FILES, { runs: javaFound, required: jdkRequired, name: 
     // `Inherits` has the `Row` of the class above it, and `Library` may have one of the JDK's.
     expect(from("app/none/Nearer.java").filter((edge) => edge.includes(".own"))).toEqual(["Nearer.own -> app/none/Nearer.java#Nearer.Row"]);
     expect(from("app/none/Nearer.java").filter((edge) => edge.startsWith("Inherits.") || edge.startsWith("Library."))).toEqual([]);
+    expect(from("app/none/Nearer.java").filter((edge) => edge.startsWith("held "))).toEqual([`held -> ${at("Row")}`]);
     expect(db().query("SELECT count(*) AS n FROM edges WHERE kind = 'uses_type' AND dst_id IS NULL").get()).toEqual({ n: 0 });
   });
 

@@ -24,7 +24,7 @@ use crate::tree16::{
     named, normalized_hash_with, signature_of, start, start_line,
 };
 use builtins::{BUILTINS, JAVA_LANG_TYPES};
-use type_uses::is_type_use;
+use type_uses::type_use_at;
 
 /// The grammar's node types for a comment.
 const JAVA_COMMENTS: &[&str] = &["line_comment", "block_comment"];
@@ -881,8 +881,8 @@ impl<'a, 't> Java<'a, 't> {
         {
             self.uses.push((node, scope, type_decl));
         }
-        if is_type_use(node) {
-            self.type_uses.push((node, scope, type_decl));
+        if let Some(name) = type_use_at(node) {
+            self.type_uses.push((name, scope, type_decl));
         }
         // What a type declaration writes before its body, such as its annotations, is in the scope
         // around the type, not in the type's own (6.3).
