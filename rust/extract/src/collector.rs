@@ -17,6 +17,10 @@ pub struct CallAt {
     pub target: Option<usize>,
     /// 1 on a name written as a call in a macro's input (`inMacro`).
     pub in_macro: Option<u32>,
+    /// `ExtractedEdge::unless_included`.
+    pub unless_included: Option<u32>,
+    /// Where another module declares the name (`ExtractedEdge::key`).
+    pub key: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default)]
@@ -144,6 +148,8 @@ impl Collector {
             external: at.external,
             target: at.target,
             in_macro: at.in_macro,
+            unless_included: at.unless_included,
+            key: at.key,
             ..Default::default()
         });
     }

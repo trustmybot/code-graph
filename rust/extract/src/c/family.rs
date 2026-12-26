@@ -1363,9 +1363,8 @@ impl<'t> Family<'t, '_> {
                 hint: p.hint,
                 bound: Some("value"),
                 pos: start(p.name),
-                external: None,
                 target,
-                in_macro: None,
+                ..Default::default()
             };
             let called = called_text(p.name, self.src);
             self.out.call(p.scope, &called, start_line(p.name), at);

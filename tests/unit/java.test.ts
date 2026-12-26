@@ -485,7 +485,7 @@ describe("name-based resolution", () => {
       expect(state("garden/Shed.java", SHED, "valueOf(s)")).toBe("external");
       expect(state("garden/Shed.java", SHED, "abs(-1)")).toBe("external");
       // The package declares its own Thread, which hides java.lang's (6.4.1).
-      expect(state("garden/Shed.java", SHED, "Thread()")).toBe("unresolved");
+      expect(state("garden/Shed.java", SHED, "Thread()")).toBe("resolved");
     } finally {
       db.close();
     }
@@ -517,9 +517,9 @@ describe("name-based resolution", () => {
       expect(state(shed, SHED, "super()", 0)).toEqual(unresolved);
       expect(state(shed, SHED, "count()")).toEqual(unresolved);
       expect(state(shed, SHED, "toString()")).toEqual(unresolved);
-      // A static import (7.5.3) and a single-type import (7.5.1) name code in another file or external.
+      // A static import (7.5.3) of a type outside the repo; a single-type import (7.5.1) of one in it is proven.
       expect(state(shed, SHED, "max(1")).toEqual(unresolved);
-      expect(state(shed, SHED, "Rake()")).toEqual(unresolved);
+      expect(state(shed, SHED, "Rake()")).toEqual(["resolved", "garden/tools/Rake.java:Rake"]);
       // A name that is a variable is no type (6.5.2): `Byte` here is a parameter.
       expect(state(shed, SHED, "hashCode()")).toEqual(unresolved);
     } finally {

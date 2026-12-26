@@ -301,11 +301,124 @@ mod tests {
     }
 
     #[test]
-    fn a_call_is_still_linked_to_an_item_under_cfg() {
-        let text = "use a::*;\n#[cfg(windows)]\nfn fee() -> u32 { 1 }\nfn pay() -> u32 { fee() }\n";
+    fn an_item_whose_cfg_the_one_around_the_read_proves_hides_a_glob() {
+        let cases = [
+            ("a", "a", true),
+            ("all(a, b)", "all(b, a)", true),
+            ("a", "all(b, a)", true),
+            ("any(a, feature = \"x\")", "feature = \"x\"", true),
+            ("not(a)", "not(any(a, b))", true),
+            (
+                "all(a, any(b, c))",
+                "all(a, not(all(not(b), not(c))))",
+                true,
+            ),
+            ("a", "b", false),
+            ("a", "not(a)", false),
+            ("a", "any(a, b)", false),
+            ("all(a, b)", "a", false),
+            ("feature = \"x\"", "feature = \"y\"", false),
+        ];
+        for (of_item, of_read, want) in cases {
+            let item = format!("use a::*;\n#[cfg({of_item})]\nconst FEE: u32 = 1;\n");
+            let proven: &[&str] = if want { &["pay -> FEE"] } else { &[] };
+            for reader in [
+                format!("#[cfg({of_read})]\nfn pay() -> u32 {{ FEE }}\n"),
+                format!("fn pay() -> u32 {{ #[cfg({of_read})] {{ return FEE; }} 0 }}\n"),
+                format!("fn pay() -> Till {{ Till {{ #[cfg({of_read})] fee: 1 + FEE }} }}\n"),
+                format!(
+                    "fn pay(n: u32) {{ match n {{ #[cfg({of_read})] 1 => run(FEE), _ => {{}} }} }}\n"
+                ),
+            ] {
+                assert_eq!(
+                    reads(&format!("{item}{reader}")),
+                    proven,
+                    "{of_item}: {reader}"
+                );
+            }
+        }
+        // The file's own attribute, an attribute that writes a `cfg`, and a test function's.
+        for text in [
+            "#![cfg(a)]\nuse a::*;\n#[cfg(a)]\nconst FEE: u32 = 1;\nfn pay() -> u32 { FEE }\n",
+            "use a::*;\n#[cfg_attr(b, cfg(a))]\nconst FEE: u32 = 1;\n#[cfg(a)]\nfn pay() -> u32 { FEE }\n",
+            "use a::*;\n#[cfg(test)]\nconst FEE: u32 = 1;\n#[test]\nfn pay() { run(FEE); }\n",
+        ] {
+            assert_eq!(reads(text), ["pay -> FEE"], "{text}");
+        }
+        // An attribute macro may write the test under another `cfg`; an attribute before an item
+        // says nothing of the one after it.
+        for text in [
+            "use a::*;\n#[tokio::test]\nfn fee() {}\n#[test]\nfn pay() { run(fee); }\n",
+            "use a::*;\n#[cfg(a)]\nconst FEE: u32 = 1;\n#[cfg(a)]\nfn none() {}\nfn pay() -> u32 { FEE }\n",
+        ] {
+            assert_eq!(reads(text), [""; 0], "{text}");
+        }
+    }
+
+    /// What each call written as code is linked to in its file, by name.
+    fn calls(text: &str) -> Vec<String> {
         let extraction = extract_rust("src/till.rs", text).expect("a Rust file");
-        let call = extraction.edges.iter().find(|e| e.dst_name == "fee");
-        assert!(call.is_some_and(|e| e.target.is_some()));
+        let edges = extraction.edges.iter();
+        let targets = edges.filter(|e| e.call == Some(1)).filter_map(|e| e.target);
+        targets
+            .map(|row| extraction.symbols[row].qualified_name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn a_call_is_linked_to_an_item_under_cfg_as_a_read_is() {
+        let fee = "#[cfg(windows)]\nfn fee() -> u32 { 1 }\n";
+        let pay = "fn pay() -> u32 { fee() }\n";
+        assert_eq!(calls(&format!("{fee}{pay}")), ["fee"]);
+        assert_eq!(calls(&format!("use a::*;\n{fee}{pay}")), [""; 0]);
+        assert_eq!(calls(&format!("fees!();\n{fee}{pay}")), [""; 0]);
+        assert_eq!(
+            calls(&format!("use a::*;\n{fee}#[cfg(windows)]\n{pay}")),
+            ["fee"]
+        );
+        let within = "fn fee() -> u32 { 2 }\nfn pay() -> u32 { #[cfg(windows)] fn fee() -> u32 { 1 } fee() }\n";
+        assert_eq!(calls(within), [""; 0]);
+        assert_eq!(
+            calls("#[cfg(windows)]\nfn drop(n: u8) {}\nfn pay() { drop(1); }\n"),
+            [""; 0]
+        );
+        // An enum hides no more.
+        let made = "#[cfg(windows)]\nenum Fee { Of(u8) }\nfn pay() { Fee::Of(1); }\n";
+        assert_eq!(calls(made), ["Fee"]);
+        assert_eq!(calls(&format!("use a::*;\n{made}")), [""; 0]);
+        // What the scopes give for a name in a macro's input is a candidate, and no proof.
+        let printed = format!("use a::*;\n{fee}fn pay() {{ dbg!(fee()); }}\n");
+        assert_eq!(calls(&printed), ["fee"]);
+    }
+
+    #[test]
+    fn a_name_in_a_guard_is_a_use_and_one_the_pattern_binds_hides_the_item() {
+        const FEES: &str = "const FEE: u8 = 1;\nfn is_fee(n: u8) -> bool { n == 1 }\n";
+        for body in [
+            "match o { Some(c) if is_fee(c) => true, _ => is_fee(FEE) }",
+            "match o { Some(c) if c == FEE && is_fee(c) => true, _ => is_fee(2) }",
+            "match o { Some(c) if let Some(d) = c.next(FEE) && is_fee(d) => true, _ => is_fee(2) }",
+            "if let Some(c) = o && is_fee(c) && c != FEE { return true; } is_fee(2)",
+            "while let Some(c) = o && is_fee(c) { run(FEE); } is_fee(2)",
+        ] {
+            let text = format!("{FEES}fn pay(o: Option<u8>) -> bool {{ {body} }}\n");
+            assert_eq!(reads(&text), ["pay -> FEE"], "{body}");
+            assert_eq!(calls(&text), ["is_fee", "is_fee"], "{body}");
+        }
+        let text = format!(
+            "{FEES}fn pay(o: Option<u8>) -> bool {{ matches!(o, Some(c) if is_fee(c) && c == FEE) || is_fee(FEE) }}\n"
+        );
+        assert_eq!(reads(&text), ["pay -> FEE"]);
+        assert_eq!(calls(&text), ["is_fee", "is_fee"]);
+        for body in [
+            "match o { Some(is_fee) if is_fee(1) => is_fee(2), _ => true }",
+            "match o { (is_fee, n) if n == 1 && is_fee(n) => true, _ => true }",
+            "match o { Some(f) if let Some(is_fee) = f && is_fee(1) => true, _ => true }",
+            "match o { Some(n) if n.any(|is_fee| is_fee(1)) => true, _ => true }",
+        ] {
+            let text = format!("{FEES}fn pay(o: Till) -> bool {{ {body} }}\n");
+            assert_eq!(calls(&text), [""; 0], "{body}");
+        }
     }
 
     #[test]

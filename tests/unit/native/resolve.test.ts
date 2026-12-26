@@ -313,10 +313,15 @@ describe("one small repo per language", () => {
     ],
     "Go packages": [
       ["main.go", "helper", "main.go:helper"],
+      ["main.go", "Cents", "money/money.go:Cents"],
       ["money/money.go", "Cents", "money/money.go:Cents"],
     ],
     "Java packages": [["src/com/shop/App.java", "helper", null]],
-    "Rust use and mod": [["src/lib.rs", "cents", null]],
+    "Rust use and mod": [
+      ["src/lib.rs", "cents", "src/money.rs:cents"],
+      ["src/lib.rs", "helper", "src/util.rs:helper"],
+      ["src/lib.rs", "new", null],
+    ],
     "C and C++ includes": [["src/main.c", "cents", null]],
     "bash source": [
       ["bin/run.sh", "common.sh", "lib/common.sh:lib/common.sh"],

@@ -137,13 +137,13 @@ function withArea(area: { name: string; include?: string[]; symbols?: string[] }
 describe("a Rust test inside a production file, with nothing set up", () => {
   test("is a test of what it calls, in tests-for and on the card, and through a production caller", () => {
     expect(testsOf("only_tested")).toEqual([`${MONEY}#rounds`]);
-    expect(testsOf("round")).toEqual([`${MONEY}#rounds`, `${MONEY}#totals`]);
-    expect(card("round").tests).toEqual([`${MONEY}#rounds`, `${MONEY}#totals`]);
-    expect(card("total").tests).toEqual([`${MONEY}#totals`]);
+    expect(testsOf("round")).toEqual([`${MONEY}#rounds`, `${MONEY}#totals`, `${STOCK}#totals_from_here`]);
+    expect(card("round").tests).toEqual([`${MONEY}#rounds`, `${MONEY}#totals`, `${STOCK}#totals_from_here`]);
+    expect(card("total").tests).toEqual([`${MONEY}#totals`, `${STOCK}#totals_from_here`]);
   });
 
   test("a function only tests call is test-only, one nothing calls is unused, and a test and its helper are in no list", () => {
-    // `total` is not: name-based resolution leaves the call of it in stock.rs, production code, unresolved.
+    // `total` is not: production code in stock.rs calls it.
     expect(deadNames("test-only").sort()).toEqual(["frozen", "only_tested"]);
     const unused = deadNames("unused");
     expect(unused).toContain("never");
@@ -175,7 +175,7 @@ describe("a Rust test inside a production file, with nothing set up", () => {
   test("a caller file names the tests inside it, of the calling code and of the symbol itself", () => {
     const id = (name: string) => (db.query("SELECT id FROM symbols WHERE layer = ? AND path = ? AND qualified_name = ?").get(BASE_LAYER, MONEY, name) as { id: number }).id;
     const files = callerFilesOf(db, BASE_LAYER, [id("round"), id("live_rate")], new Set());
-    expect(files.get(id("round"))).toEqual([{ path: MONEY, tests: [`${MONEY}#rounds`, `${MONEY}#totals`] }]);
+    expect(files.get(id("round"))).toEqual([{ path: MONEY, tests: [`${MONEY}#rounds`, `${MONEY}#totals`, `${STOCK}#totals_from_here`] }]);
     expect(files.get(id("live_rate"))).toEqual([{ path: MONEY, tests: [] }]);
   });
 });

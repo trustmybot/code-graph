@@ -748,7 +748,8 @@ impl Resolver {
                 | ExtractedExport::All { .. }
                 | ExtractedExport::Item { .. }
                 | ExtractedExport::Placed { .. }
-                | ExtractedExport::Macro { .. } => {
+                | ExtractedExport::Macro { .. }
+                | ExtractedExport::Included { .. } => {
                     unreachable!("none exports a name by name")
                 }
             };
@@ -902,7 +903,8 @@ impl Resolver {
                     ExtractedExport::All { .. }
                     | ExtractedExport::Item { .. }
                     | ExtractedExport::Placed { .. }
-                    | ExtractedExport::Macro { .. } => {}
+                    | ExtractedExport::Macro { .. }
+                    | ExtractedExport::Included { .. } => {}
                 }
             }
         }
@@ -912,10 +914,6 @@ impl Resolver {
     /// What a use of a type written in `from` names through an import: its `key`, followed from the
     /// module it is imported from, through each whole module a name on the way is.
     fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
-        if from.ends_with(JAVA_FILE) {
-            let mut names = edge.key.iter().flatten();
-            return Ok(names.find_map(|name| self.java_type(from, name)).flatten());
-        }
         let of_value = edge.bound.as_deref() == Some(TYPE_USE_OF_VALUE);
         let spec = edge.hint.as_deref();
         let (Some(mut module), Some(path)) = (
@@ -939,45 +937,6 @@ impl Resolver {
             }
         }
         Ok(None)
-    }
-
-    /// The type of the repo with the canonical name `name`, `a.b.Outer.Inner`, as `from` sees it: None
-    /// when no file is where the package's folders and the outermost type's name put it (JLS 7.2,
-    /// 7.6), and Some(None) when the file there, or which of several it is, proves no one type.
-    fn java_type(&self, from: &str, name: &str) -> Option<Option<u64>> {
-        let parts: Vec<&str> = name.split('.').collect();
-        (0..parts.len()).rev().find_map(|outermost| {
-            let file = format!("{}{JAVA_FILE}", parts[outermost]);
-            let folders = parts[..outermost].join("/");
-            // The file beside this one comes first: two source roots may hold one package.
-            let place = posix::join(&[folders.as_str(), file.as_str()]);
-            let at: Vec<&str> = self
-                .by_base
-                .get(&file)?
-                .iter()
-                .map(|&i| self.candidates[i].path.as_str())
-                .filter(|path| {
-                    path.strip_suffix(place.as_str())
-                        .is_some_and(|root| root.is_empty() || root.ends_with('/'))
-                })
-                .collect();
-            let beside = posix::join(&[posix::dirname(from).as_str(), file.as_str()]);
-            let path = match at[..] {
-                [] => return None,
-                [one] => one,
-                _ => match at.iter().find(|path| **path == beside) {
-                    Some(path) => path,
-                    None => return Some(None),
-                },
-            };
-            let declared = parts[outermost..].join(".");
-            let types: Vec<u64> = self
-                .named(&declared)
-                .filter(|c| c.kind == labels::TYPE && c.path == path && c.reach.is_none())
-                .map(|c| c.id)
-                .collect();
-            Some(sole(&types))
-        })
     }
 
     /// The symbols named `name` at the top level of `path`, one inside a function left out.
@@ -1688,14 +1647,30 @@ impl Resolver {
         Ok(held.and_then(|held| self.declared_symbol(held, true)))
     }
 
-    /// The symbol a Rust value read of the module at the path `module` names. In a macro's input it is no tuple
-    /// struct, whose name is as often written there as a type.
-    fn rust_value(&self, from: &str, module: &str, edge: &ExtractedEdge) -> Option<u64> {
-        self.rust_modules
-            .value_of(from, module, &edge.dst_name)
-            .and_then(|id| self.candidate(id))
-            .filter(|c| edge.in_macro != Some(1) || c.kind != labels::TYPE)
-            .map(|c| c.id)
+    /// Whether what the file `from` writes is all that may give the name of `edge`: not so where
+    /// that rests on no `include!` taking the file in, and one does.
+    pub fn holds_every_name(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        edge.unless_included != Some(1) || !self.rust_modules.is_included(from)
+    }
+
+    /// The symbol a Rust value read, or a call, of the module at the path `module` names, `name`
+    /// there. A read in a macro's input is of no tuple struct, whose name is as often written there as a
+    /// type, and a call is of no constant of an inline module, as within a file.
+    fn rust_value(
+        &self,
+        from: &str,
+        module: &str,
+        name: &str,
+        edge: &ExtractedEdge,
+    ) -> Option<u64> {
+        let id = self.rust_modules.value_of(from, module, name)?;
+        let found = self.candidate(id)?;
+        let is_other = if edge.call == Some(1) {
+            found.kind == labels::FIELD
+        } else {
+            edge.in_macro == Some(1) && found.kind == labels::TYPE
+        };
+        (!is_other).then_some(found.id)
     }
 
     /// The symbol a name a module holds is, when it is one: a function or a class, or with `data`
@@ -1712,6 +1687,7 @@ impl Resolver {
     pub fn constructs(&self, edge: &ExtractedEdge, target: ResolvedTarget) -> bool {
         edge.call == Some(1)
             && edge.key.is_some()
+            && edge.java.is_none()
             && self
                 .by_id
                 .get(&target.dst)
@@ -1750,7 +1726,7 @@ impl Resolver {
     /// What `resolve` gives, told apart from a name that is not known.
     fn definition(&self, from: &str, edge: &ExtractedEdge) -> Answer<ResolvedTarget> {
         let kind = edge.kind.as_str();
-        if NAME_ONLY_EDGES.contains(&kind) {
+        if NAME_ONLY_EDGES.contains(&kind) || !self.holds_every_name(from, edge) {
             return Ok(None);
         }
         if is_go_package_edge(edge) {
@@ -1760,7 +1736,7 @@ impl Resolver {
             return Ok(exact(self.setting_target(from, edge)));
         }
         if edge.java.is_some() {
-            return Ok(exact(self.java_member(from, edge)));
+            return Ok(exact(self.java_target(from, edge)));
         }
         if FIELD_EDGES.contains(&kind) {
             return Ok(exact(self.field_target(from, edge)?));
@@ -1816,7 +1792,13 @@ impl Resolver {
             && kind == VALUE_REFERENCE
             && from.ends_with(RUST_FILE)
         {
-            return Ok(exact(self.rust_value(from, module, edge)));
+            return Ok(exact(self.rust_value(from, module, &edge.dst_name, edge)));
+        }
+        if edge.call == Some(1)
+            && from.ends_with(RUST_FILE)
+            && let Some([module, name]) = edge.key.as_deref()
+        {
+            return Ok(exact(self.rust_value(from, module, name, edge)));
         }
         // A JSX element names its component, which a const may hold (`const Card = memo(...)`): an
         // `instantiates` edge that is no call. A class's `extends` clause makes the same edge.

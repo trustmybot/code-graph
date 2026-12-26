@@ -229,11 +229,11 @@ describe.skipIf(!HAS_GO)("type-based resolution for Go", () => {
     expect(readdirSync(modules).filter((f) => f !== "cache")).toEqual([]);
   });
 
-  test("the same file read by name-based resolution leaves a call in another file unresolved, and resolves one in a file the build leaves out", async () => {
+  test("the same file read by name-based resolution resolves a call of a function another file declares, and one in a file the build leaves out", async () => {
     const { db } = await built("name-based");
     try {
       const rows = calls(db, "b");
-      expect(call(rows, "orchard/orchard.go:Gather", "crate")).toMatchObject({ dst: null, call_state: "unresolved" });
+      expect(call(rows, "orchard/orchard.go:Gather", "crate")).toMatchObject({ dst: "orchard/crates.go:crate", call_state: "resolved" });
       expect(call(rows, "orchard/leftout.go:unused", "near")).toMatchObject({ dst: "orchard/leftout.go:near", call_state: "resolved" });
     } finally {
       db.close();

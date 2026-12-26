@@ -953,7 +953,10 @@ fn apply_layer(
     };
     // The symbol of its own file a language's rules prove an edge goes to: its row among the layer's.
     let own_proof = |src: usize, edge: &ExtractedEdge| {
-        edge.target.map(|t| ResolvedTarget {
+        let target = edge
+            .target
+            .filter(|_| resolver.holds_every_name(symbol_rows[src].0, edge));
+        target.map(|t| ResolvedTarget {
             dst: (src - edge.src + t) as u64,
             how: How::Exact,
         })

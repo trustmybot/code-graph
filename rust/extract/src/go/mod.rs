@@ -204,6 +204,15 @@ fn bound_names(top: Node<'_>, src: &Source16) -> HashSet<String> {
     names
 }
 
+/// The `bound` of a name another file may declare, `indexed` when it is the `f` of `f[x]()`.
+fn bound_of_package(indexed: bool) -> &'static str {
+    if indexed {
+        PACKAGE_ELEMENT
+    } else {
+        PACKAGE_NAME
+    }
+}
+
 /// What a call's callee names, and where it is written.
 enum Callee<'t> {
     Bare {
@@ -572,12 +581,16 @@ impl<'a> Go<'a> {
                         self.callees.insert(selector.id());
                     }
                 }
+                let (at, qualifier) = (start(name), self.text(on));
+                let name = self.text(name);
+                let of_import = matches!(on.kind(), "identifier" | "package_identifier")
+                    && self.is_qualified(call, &qualifier, &name);
                 let at = CallAt {
-                    hint: Some(member_hint(&self.text(on))),
-                    pos: start(name),
+                    hint: Some(member_hint(&qualifier)),
+                    bound: of_import.then(|| bound_of_package(indexed)),
+                    pos: at,
                     ..Default::default()
                 };
-                let name = self.text(name);
                 self.out.call(scope, &name, line, at);
             }
             Callee::Bare {
@@ -600,8 +613,14 @@ impl<'a> Go<'a> {
                     && !self.top_data.contains(&name)
                     && !self.types.contains_key(&name)
                     && BUILTINS.contains(name.as_str());
+                let bound = if bound {
+                    Some("value")
+                } else {
+                    (!self.declares(&name) && self.is_of_package(call, &name))
+                        .then(|| bound_of_package(indexed))
+                };
                 let at = CallAt {
-                    bound: bound.then_some("value"),
+                    bound,
                     pos: start(node),
                     external: universe.then(|| ExternalLookup::builtin(&name)),
                     ..Default::default()
@@ -618,11 +637,26 @@ impl<'a> Go<'a> {
             || self.types.contains_key(name)
     }
 
+    /// Whether a name the file does not declare, written at `node`, may be one another file of the
+    /// package declares: no dot import may give it, and the parser read all of the declaration
+    /// around it, which may else bind the name unseen.
+    fn is_of_package(&self, node: Node<'_>, name: &str) -> bool {
+        !(self.dot_import && exported_name(name) == 1) && !top_around(node).has_error()
+    }
+
+    /// Whether `qualifier.name`, written at `node`, may be an exported name of a package the file
+    /// imports as `qualifier` ("Qualified identifiers").
+    fn is_qualified(&mut self, node: Node<'_>, qualifier: &str, name: &str) -> bool {
+        exported_name(name) == 1
+            && !self.declares(qualifier)
+            && !self.bound_around(node, qualifier)
+            && !top_around(node).has_error()
+    }
+
     /// A name read as a value and not called ("Declarations and scope"): a `references` edge to the
     /// package-level `var`, `const` or function of that name, once per symbol and name. One the file
-    /// does not declare is left to the resolver, which knows the package's other files, unless the
-    /// parser could not read all of the declaration around it, which may then bind the name unseen.
-    /// None when the package-level declaration around the read binds the name itself.
+    /// does not declare is left to the resolver, which knows the package's other files. None when the
+    /// package-level declaration around the read binds the name itself.
     fn value_read(&mut self, node: Node<'_>, scope: usize) {
         let name = self.text(node);
         if name == BLANK
@@ -643,16 +677,13 @@ impl<'a> Go<'a> {
         let operand = node.parent().is_some_and(|p| {
             p.kind() == "selector_expression" && p.child_by_field_name("operand") == Some(node)
         });
-        if operand && self.aliases.contains(&name)
-            || self.dot_import && exported_name(&name) == 1
-            || top_around(node).has_error()
-        {
+        if operand && self.aliases.contains(&name) || !self.is_of_package(node, &name) {
             return;
         }
-        let bound = match (element, operand) {
-            (true, _) => PACKAGE_ELEMENT,
-            (_, true) => PACKAGE_OPERAND,
-            _ => PACKAGE_NAME,
+        let bound = if operand && !element {
+            PACKAGE_OPERAND
+        } else {
+            bound_of_package(element)
         };
         self.read_edge(node, scope, name, None, Some(bound));
     }
@@ -668,20 +699,13 @@ impl<'a> Go<'a> {
             return;
         };
         let (qualifier, name) = (self.text(on), self.text(field));
-        if exported_name(&name) == 0
-            || self.callees.contains(&node.id())
+        if self.callees.contains(&node.id())
             || !reads::is_read(node)
-            || self.declares(&qualifier)
-            || self.bound_around(node, &qualifier)
-            || top_around(node).has_error()
+            || !self.is_qualified(node, &qualifier, &name)
         {
             return;
         }
-        let bound = if self.elements.contains(&node.id()) {
-            PACKAGE_ELEMENT
-        } else {
-            PACKAGE_NAME
-        };
+        let bound = bound_of_package(self.elements.contains(&node.id()));
         self.read_edge(field, scope, name, Some(qualifier), Some(bound));
     }
 
