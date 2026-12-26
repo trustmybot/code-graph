@@ -8,6 +8,7 @@ import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeF
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, buildLayer, openGraphDb } from "../../src/index.ts";
+import { errorText } from "../../src/languages/typescript/failures.ts";
 import { restoreEnv, setEnv } from "../lib/env.ts";
 import { dependencyFolder } from "../lib/pinned-tools.ts";
 import { privateStateDir } from "../lib/private-folder.ts";
@@ -107,4 +108,9 @@ describe.skipIf(process.platform === "win32")("a tool that fails with a long pat
       }
     });
   }
+});
+
+test("an error inside the compiler's process keeps its reason after a long path, and is cut without one", () => {
+  for (const written of [`'/${DEEP}/a.ts'`, `/${"folder/".repeat(60)}a.ts`]) expect(errorText(new Error(`cannot read ${written}: ${REASON}`))).toBe(`Error: cannot read ${written}: ${REASON}`);
+  expect(errorText(new Error("x".repeat(400)))).toHaveLength(160);
 });
