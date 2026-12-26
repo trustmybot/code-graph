@@ -83,7 +83,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/typescript/paths": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
   "rust/extract/src/typescript/repair": [...TYPESCRIPT_EXTRACTOR, "typescript/missed-uses"],
   "rust/extract/src/typescript/type_uses": [...TYPESCRIPT_EXTRACTOR, "type-uses", "dead-interfaces"],
-  "rust/extract/src/typescript/mod": [...TYPESCRIPT_EXTRACTOR, "type-only-imports", "imported-names", "typescript/namespace-reexports", "value-references", "typescript/holder-defaults", "typescript/field-instantiation", "typescript/function-values", "dead-interfaces", "typescript/missed-uses"],
+  "rust/extract/src/typescript/mod": [...TYPESCRIPT_EXTRACTOR, "type-only-imports", "type-uses", "imported-names", "typescript/namespace-reexports", "value-references", "typescript/holder-defaults", "typescript/field-instantiation", "typescript/function-values", "dead-interfaces", "typescript/missed-uses"],
   "rust/extract/src/typescript/data_members": [...TYPESCRIPT_EXTRACTOR, "value-references"],
   "rust/extract/src/typescript/selectors": [...TYPESCRIPT_EXTRACTOR, "selector-links"],
   "rust/extract/src/typescript/scope": [...TYPESCRIPT_EXTRACTOR, "destructured", "global-variable", "value-references", "typescript/holder-defaults", "typescript/same-file-holders", "typescript/function-values"],

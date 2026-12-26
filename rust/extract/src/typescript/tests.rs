@@ -538,6 +538,102 @@ export enum Color { Blue }";
     );
 }
 
+/// Each type of a file as `holder name@line`, no holder for one the file itself holds.
+fn types_of(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let types = out
+        .symbols
+        .iter()
+        .filter(|s| s.kind == crate::contract::labels::TYPE);
+    types
+        .map(|s| {
+            let holder = &out.symbols[s.parent.expect("a holder")];
+            let around = if holder.kind == crate::contract::labels::FILE {
+                String::new()
+            } else {
+                format!("{} ", holder.qualified_name)
+            };
+            format!("{around}{}@{}", s.qualified_name, s.start_line)
+        })
+        .collect()
+}
+
+#[test]
+fn a_type_of_each_function_is_a_symbol_of_its_own() {
+    for declared in [
+        "interface T { a: 1 }",
+        "type T = 1;",
+        "enum T { A }",
+        "class T {}",
+    ] {
+        let src = format!(
+            "function f() {{ {declared} }}\nconst g = () => {{ {declared} }};\nclass C {{ m() {{ {declared} }} }}\n{declared}\n"
+        );
+        assert_eq!(
+            types_of(&src),
+            ["f T@1", "g T@2", "C@3", "C.m T@3", "T@4"],
+            "{declared}"
+        );
+    }
+}
+
+#[test]
+fn types_of_two_blocks_of_a_function_are_two_and_those_one_scope_merges_are_one() {
+    let src = "function f(x: number) {
+  interface T { a: 1 }
+  interface T { b: 2 }
+  if (x) { type T = 1; } else { type T = 2; }
+  { enum E { A } enum E { B = 1 } }
+}";
+    assert_eq!(types_of(src), ["f T@2", "f T@4", "f T@4", "f E@5"]);
+    // The cases of a `switch` are one scope.
+    let src = "function f(x: number) { switch (x) {
+  case 1: interface T { a: 1 } break;
+  default: interface T { b: 2 }
+} }";
+    assert_eq!(types_of(src), ["f T@2"]);
+    // At the file's top a namespace is no symbol, and what merges is one.
+    let src =
+        "interface T { a: 1 }\nexport interface T { b: 2 }\nnamespace T { export const c = 1; }";
+    assert_eq!(types_of(src), ["T@1"]);
+}
+
+#[test]
+fn a_use_names_the_type_of_the_nearest_scope_around_it() {
+    let src = "interface T {}
+function f() {
+  interface T { a: 1 }
+  function inner(r: T) {}
+  if (1) {
+    type T = 1;
+    function deep(r: T) {}
+  }
+}
+function g() {
+  interface T { b: 1 }
+  interface T { c: 1 }
+  function other(r: T) {}
+}
+function h(r: T) {}
+function k() { class T {} function made(r: T) {} function held(r: typeof T) {} }
+function l() { enum T { A } function red(r: T.A, of: typeof T) {} }
+function m(x: number) { switch (x) { case 1: class T {} default: function cased(r: typeof T) {} } }";
+    assert_eq!(
+        type_uses(src),
+        [
+            "inner 4 T@3",
+            "deep 7 T@6",
+            "other 13 T@11",
+            "h 15 T@1",
+            "made 16 T@16",
+            "held 16 T@16",
+            "red 17 T@17",
+            "red 17 T@17",
+            "cased 18 T@18",
+        ]
+    );
+}
+
 #[test]
 fn an_import_marked_type_is_type_only() {
     for (src, expected) in [
@@ -1510,6 +1606,11 @@ fn a_name_the_file_does_not_bind_or_binds_nearer_is_no_use() {
         "type A = (V: number) => typeof V;",
         "const C = class Row { next?: Row };",
         "class C { V = 1; r: typeof this.V }",
+        "function f() { class Row {} { const Row = 1; let r: typeof Row; } }",
+        "function f() { class Row {} type A = (Row: number) => typeof Row; }",
+        "function f() { class Row {} function g() { if (V) { var Row = 1; } let r: typeof Row; } }",
+        "function f() { enum Row { A } for (const Row of []) { let r: typeof Row; } }",
+        "function f() { enum Row { A } const g = function Row() { let r: typeof Row; }; }",
         "function f(r: Row.Member) {}",
         "function f(r: { Row: string }) {}",
     ] {

@@ -536,6 +536,19 @@ fn outermost_statement(decl: Node<'_>) -> Node<'_> {
     s
 }
 
+/// The id of the scope a declaration is written in.
+fn declaring_scope(decl: Node<'_>) -> usize {
+    outermost_statement(decl).parent().map_or(0, scope_id)
+}
+
+/// The id of a scope that holds statements. The cases of a `switch` are one scope.
+fn scope_id(scope: Node<'_>) -> usize {
+    match scope.kind() {
+        "switch_case" | "switch_default" => scope.parent().unwrap_or(scope).id(),
+        _ => scope.id(),
+    }
+}
+
 /// Whether a method is a getter or a setter, by its keyword before its name; '' for neither (`accessorOf`).
 fn accessor_of(m: Node<'_>) -> &'static str {
     children(m)
@@ -1412,7 +1425,7 @@ struct Walk<'t, 's> {
     /// The row of each declaration of a type, by its node.
     type_rows: HashMap<usize, usize>,
     /// The node of the scope each such row's type is declared in.
-    type_scopes: HashMap<usize, Option<usize>>,
+    type_scopes: HashMap<usize, usize>,
     /// The functions and classes met as values so far, joined at the end (`write_function_values`).
     function_values: FunctionValues<'t>,
 }
@@ -1828,10 +1841,10 @@ impl<'t> Walk<'t, '_> {
         self.out.symbol(symbol, key)
     }
 
-    /// What tells a type declared in a function from the one the file's top has under its name, which
-    /// alone the file may export. None at the top.
-    fn type_key(&self, name: &str, container: usize) -> Option<String> {
-        (container != self.module).then(|| format!("type in a function\u{0}{name}"))
+    /// What tells a type declared in a function from any other of its name in the file: the scope that
+    /// declares it. Declarations of one name in one scope are one type. None outside a function.
+    fn type_key(&self, node: Node<'_>, name: &str, container: usize) -> Option<String> {
+        (container != self.module).then(|| format!("type\u{0}{}\u{0}{name}", declaring_scope(node)))
     }
 
     /// What the types the file declares say of their members.
@@ -1951,7 +1964,7 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "interface_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = self.type_key(&n, at.container);
+                let key = self.type_key(node, &n, at.container);
                 let row = self.definition(node, labels::TYPE, n, at.container, key);
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
@@ -1983,7 +1996,7 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = self.type_key(&n, at.container);
+                let key = self.type_key(node, &n, at.container);
                 let row = self.definition(node, labels::TYPE, n, at.container, key);
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
