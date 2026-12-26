@@ -34,14 +34,15 @@ pub const RUNS: &str = "runs";
 pub const READS_FILE: &str = "reads_file";
 /// The kind of an edge from the symbol that writes a type to a type it names. It has a `target` when
 /// the file declares the type; else `hint` is the module it is imported from and `key` the names that
-/// lead to it from there, as an import's. In Java there is no `hint`: see `ExtractedEdge::java`.
+/// lead to it from there, as an import's. In Go `hint` is the package's name and `bound` is
+/// `PACKAGE_NAME`; in Java there is no `hint`: see `ExtractedEdge::java`.
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
 /// The hint the graph stores on a use of a type a heritage clause writes (`ExtractedEdge::heritage`).
 /// No module has it: a specifier holds no `<`.
 pub const HERITAGE: &str = "<heritage>";
-/// The kind of an edge from a method to the trait whose implementation block, `impl Trait for Type`,
+/// The kind of an edge from a method or an associated type to the trait whose implementation block, `impl Trait for Type`,
 /// it stands in, in Rust; it finds the trait as a `TYPE_USE` does. The graph keeps one that proves no
 /// trait too, with no end: a method with no such edge stands in no trait's block. It uses nothing.
 pub const IMPLEMENTS: &str = "implements";
@@ -211,7 +212,7 @@ pub struct ExtractedEdge {
     /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
     #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
     pub in_macro: Option<u32>,
-    /// 1 on a call or a read in Rust whose name the file gives in some builds alone, and no other
+    /// 1 on a call, a read or a use of a type in Rust whose name the file gives in some builds alone, and no other
     /// scope of the file may give in the rest: no proof in a file an `include!` takes in, whose other
     /// names the file does not hold (`unlessIncluded`).
     #[serde(rename = "unlessIncluded", skip_serializing_if = "Option::is_none")]
@@ -243,8 +244,8 @@ pub struct ExtractedEdge {
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,
-    /// On a constant, a method reference, a call or a heritage clause's type that another Java file
-    /// may declare: how the file names the type (`java`). `key` holds the canonical names its first
+    /// On a constant, a method reference, a call or a use of a type that another Java file may
+    /// declare: how the file names the type (`java`). `key` holds the canonical names its first
     /// name may have.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaUse>>,

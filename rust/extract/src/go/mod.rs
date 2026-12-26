@@ -1,8 +1,9 @@
 //! Go, read through tree-sitter-go: its functions, methods, types and file-level names, the
-//! function literals in them, and the calls each makes; each rule names the part of the Go spec
+//! function literals in them, the calls each makes and the types each names; each rule names the part of the Go spec
 //! (https://go.dev/ref/spec) it reads.
 pub mod builtins;
 mod reads;
+mod type_uses;
 
 use std::collections::{HashMap, HashSet};
 
@@ -315,6 +316,14 @@ struct Go<'a> {
     /// The symbols and the names they read, each once, with the qualifier and the `bound` of one
     /// another file declares.
     read: HashSet<(usize, String, Option<String>, Option<&'static str>)>,
+    /// The symbol each package-level type and each method of an interface is, by its declaration's
+    /// node id.
+    declared: HashMap<usize, usize>,
+    /// The one of them the walk is in.
+    declaring: Option<usize>,
+    /// The uses of a type met so far, and the owner, the name and the qualifier of each.
+    type_uses: Vec<ExtractedEdge>,
+    typed: HashSet<(usize, String, Option<String>)>,
 }
 
 impl<'a> Go<'a> {
@@ -332,6 +341,10 @@ impl<'a> Go<'a> {
             aliases: HashSet::new(),
             dot_import: false,
             read: HashSet::new(),
+            declared: HashMap::new(),
+            declaring: None,
+            type_uses: Vec::new(),
+            typed: HashSet::new(),
         }
     }
 
@@ -379,6 +392,9 @@ impl<'a> Go<'a> {
         self.package(root);
         self.declare_types(root);
         self.visit(root, 0, 0, 0);
+        for edge in std::mem::take(&mut self.type_uses) {
+            self.out.push_edge(edge);
+        }
     }
 
     /// The file's package clause with its build constraint, and its imports ("Packages").
@@ -486,6 +502,7 @@ impl<'a> Go<'a> {
         let signature = self.text_signature(anchor, end(spec));
         let type_symbol = self.symbol_of(labels::TYPE, &name, spec, anchor, 0, signature);
         self.types.entry(name.clone()).or_insert(type_symbol);
+        self.declared.insert(spec.id(), type_symbol);
         if let Some(shape) = shape.filter(|s| s.kind() == "struct_type") {
             let fields = named(shape).into_iter().flat_map(|list| {
                 named(list)
@@ -533,7 +550,7 @@ impl<'a> Go<'a> {
                 continue;
             }
             let signature = clip(&one_line(&self.text(m)), SIGNATURE_MAX);
-            self.symbol_of(
+            let method = self.symbol_of(
                 labels::METHOD,
                 &format!("{name}.{own}"),
                 m,
@@ -541,6 +558,7 @@ impl<'a> Go<'a> {
                 type_symbol,
                 signature,
             );
+            self.declared.insert(m.id(), method);
         }
     }
 
@@ -801,9 +819,13 @@ impl<'a> Go<'a> {
             "selector_expression" => self.qualified_read(node, scope),
             _ => {}
         }
+        self.type_use(node, scope);
+        let around = self.declaring;
+        self.declaring = self.declared.get(&node.id()).copied().or(around);
         for c in named(node) {
             self.visit(c, inner, inner_container, inner_owner);
         }
+        self.declaring = around;
     }
 
     /// Each name a package-level `var` or `const` declares is a global variable, or the function of

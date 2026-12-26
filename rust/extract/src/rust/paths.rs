@@ -45,7 +45,7 @@ fn plain(name: &str) -> String {
 
 /// The names of a path, in order; None for one with type arguments, and for one from the names of
 /// other crates, `::serde::Serialize`.
-fn names_of(path: Node<'_>, src: &Source16) -> Option<Vec<String>> {
+pub(super) fn names_of(path: Node<'_>, src: &Source16) -> Option<Vec<String>> {
     match path.kind() {
         "identifier" | "type_identifier" | "self" | "super" | "crate" => {
             Some(vec![plain(&src.text(path))])
@@ -195,25 +195,27 @@ fn module_among<'t>(
 }
 
 impl<'t> RustFile<'_, 't> {
-    /// Where a name read as a value or called at `at`, which no item of its scopes declares, may be
-    /// declared: the module and the name there. A name alone is what a `use` brings in, `RATE`, unless a local
-    /// variable or a generic parameter hides it; a longer path starts at a module, which no local
-    /// variable hides, `rates::RATE`. `past_open` as `lookup` reads it, and with the name whether it
+    /// Where a name read as a value, called or named as a type at `at`, which no item of its scopes
+    /// declares, may be declared: the module and the name there. A name alone is what a `use` brings
+    /// in, `RATE`, unless a generic parameter or, of a value, a local variable hides it; a longer path
+    /// starts at a module, which no local variable hides, `rates::RATE`. `past_open` as `lookup` reads it, and with the name whether it
     /// is proven `unless_included`.
     pub(super) fn used_from(
         &mut self,
         at: Node<'t>,
         past_open: bool,
+        space: Space,
     ) -> Option<((String, String), bool)> {
         let mut unless_included = false;
         let written = names_of(at, self.src)?;
         let mut path = match written.as_slice() {
             [_] => {
                 let name = self.text(at);
-                if self.bound_locally(at, &name) || self.generic_around(at, &name) {
+                let is_local = matches!(space, Space::Values) && self.bound_locally(at, &name);
+                if is_local || self.generic_around(at, &name) {
                     return None;
                 }
-                let found = self.lookup_used(at, &name, Space::Values, past_open)?;
+                let found = self.lookup_used(at, &name, space, past_open)?;
                 let (Binding::Used(declaration), alone) = found else {
                     return None;
                 };
@@ -407,6 +409,8 @@ impl<'t> RustFile<'_, 't> {
                     [value, module]
                         .into_iter()
                         .flatten()
+                        // A module gives other files a value or a module here, and no other type.
+                        .filter(|b| !matches!(b, Binding::Type(_)))
                         .any(|b| b.is_conditional(src)),
                 )
             })

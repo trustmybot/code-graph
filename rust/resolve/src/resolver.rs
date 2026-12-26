@@ -986,6 +986,11 @@ impl Resolver {
                 Some(Origin::Declared { path: file, name }) => {
                     return Ok(if of_value {
                         self.value_at(&file, &name)
+                    } else if from.ends_with(RUST_FILE)
+                        && edge.heritage != Some(1)
+                        && edge.kind == TYPE_USE
+                    {
+                        self.rust_type_at(&file, &name)
                     } else {
                         self.type_at(&file, &name, &path[at + 1..])
                     });
@@ -1154,6 +1159,17 @@ impl Resolver {
             .find(|c| c.kind == labels::TYPE)
             .filter(|c| of_enum(c))
             .map(|c| c.id)
+    }
+
+    /// The one type the Rust file `path` declares as `name`. None when it declares two, or a `use` of
+    /// it brings in the name too, each for some builds.
+    fn rust_type_at(&self, path: &str, name: &str) -> Option<u64> {
+        let mut exports = self.exports.get(path).into_iter().flatten();
+        if exports.any(|e| matches!(e, ExtractedExport::Name { name: n, .. } if n == name)) {
+            return None;
+        }
+        let types = self.at_top(path, name).filter(|c| c.kind == labels::TYPE);
+        sole(&types.map(|c| c.id).collect::<Vec<u64>>())
     }
 
     /// The value `path` declares as `name`: its one function or variable, else its class or enum.

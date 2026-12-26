@@ -1,8 +1,9 @@
 //! Java, read through tree-sitter-java: its classes,
 //! interfaces, enums, records and annotation interfaces, their fields, methods and constructors, the
-//! lambdas in them, and the calls each makes; each rule names the section of the Java Language
+//! lambdas in them, the calls each makes and the types each names; each rule names the section of the Java Language
 //! Specification, Java SE 21, it reads.
 pub mod builtins;
+mod type_uses;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +24,7 @@ use crate::tree16::{
     named, normalized_hash_with, signature_of, start, start_line,
 };
 use builtins::{BUILTINS, JAVA_LANG_TYPES};
+use type_uses::is_type_use;
 
 /// The grammar's node types for a comment.
 const JAVA_COMMENTS: &[&str] = &["line_comment", "block_comment"];
@@ -139,6 +141,7 @@ pub fn extract_java(rel_path: &str, text: &str) -> Result<Extraction, String> {
         fields: HashMap::new(),
         pending: Vec::new(),
         uses: Vec::new(),
+        type_uses: Vec::new(),
     };
     java.visit(root, 0, 0, 0, None);
     java.calls(root);
@@ -578,6 +581,8 @@ struct Java<'a, 't> {
     pending: Vec<(Node<'t>, usize, Option<usize>)>,
     /// The names read as values, the member accesses and the method references, each as a call is.
     uses: Vec<(Node<'t>, usize, Option<usize>)>,
+    /// The uses of a type, each as a call is.
+    type_uses: Vec<(Node<'t>, usize, Option<usize>)>,
 }
 
 /// The lookups of the second pass, over what the first found.
@@ -876,6 +881,9 @@ impl<'a, 't> Java<'a, 't> {
         {
             self.uses.push((node, scope, type_decl));
         }
+        if is_type_use(node) {
+            self.type_uses.push((node, scope, type_decl));
+        }
         // What a type declaration writes before its body, such as its annotations, is in the scope
         // around the type, not in the type's own (6.3).
         let body = type_declaration(node.kind())
@@ -979,9 +987,11 @@ impl<'a, 't> Java<'a, 't> {
                 });
             }
         }
+        // A type a symbol names both ways has the heritage clause's edge.
         let above = lookup.types_above();
+        let named = lookup.type_uses();
         let facts = lookup.facts(root);
-        for edge in edges.into_iter().chain(reads).chain(above) {
+        for edge in edges.into_iter().chain(reads).chain(above).chain(named) {
             self.out.push_edge(edge);
         }
         for (symbol, facts) in facts {

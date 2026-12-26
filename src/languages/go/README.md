@@ -17,6 +17,12 @@ The code graph's rules for `.go` files. They are read through tree-sitter's Go g
   - A name is not linked when the package-level declaration around the read binds it anywhere inside, as a call's name is not: a receiver, a parameter, a result, a type parameter, or a name a `var`, `const`, `type`, `:=`, `range`, type switch or `select` case declares. The name before the dot of `pkg.Name` is hidden so too. So a name bound in one branch of a function hides the file's in the whole function: a doubtful read makes no edge.
   - For example, `var HOOKS = map[string]func(){"a": hookA}` references `hookA` from `HOOKS`, `apply(helper)` in `Price` references `helper` from `Price`, and `func Shadowed(limit int) int { return limit }` references nothing.
   - Not read: a method value, `t.M` or `T.M`; a struct field; and what [the next section](#a-name-another-file-declares) leaves out.
+- A name written as a type gives a `uses_type` edge ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md#edges-on-proof), "A use of a type") to the package-level type of that name the same file declares ([go/type_uses.rs](../../../rust/extract/src/go/type_uses.rs)), else to the one another file declares, as [below](#a-name-another-file-declares).
+  - A use is a type in a parameter, a result, a field, a variable, a type argument, a constraint, a type assertion or a type switch's case, the body of another type, an embedded type, the type of a composite literal, and an argument of `new` or `make`.
+  - The edge starts at the symbol that would own a call there. In a type's declaration it starts at the type, and in an interface's method at the method.
+  - No use: a method's receiver, a declaration's own name, and the type a conversion calls, `T(x)`, which is a call. `(*T)(x)` is a use.
+  - A type parameter of the name hides it, the receiver's included. Inside a function's body, so does any name the package-level declaration binds, by the rule for a value above; in a signature a parameter's name hides nothing, so `func f(row row)` is a use of `row`.
+  - A type declared inside a function is no node: its uses make no edge.
 - Every call is resolved, external, or unresolved:
   - A plain name resolves to the function or the global variable of that name the same file declares at package level. It is not resolved when the package-level declaration around the call binds the name itself, since Go looks a name up there first: a receiver, a parameter, a result, a type parameter, or a name a `var`, `const`, `type`, `:=`, `range`, type switch or `select` case declares.
   - A predeclared function or type, such as `len` or `int`, is external, unless a file of the repo declares the name at package level. [builtins.ts](builtins.ts) holds them. [builtins.gen.ts](builtins.gen.ts) writes it from the universe scope of the Go on PATH, and names that Go's release. A test fails when the two differ, and is skipped, saying why, without that Go.
@@ -33,6 +39,7 @@ A name read as a value that the file does not declare gives a `references` edge 
   - A `package main` file beside the package, such as a generator, does not change the package's name.
 - **A test file.** What a `_test.go` file declares is seen only by the test files of its own folder, the external test package's among them through its import.
 - **An instantiation.** `f[int]()` is a call of the generic function `f` that another file declares. When `f` is a variable there, it calls an element of `f`: the variable is read, and the call is unresolved.
+- **A type.** `func Total(c Cart)` gives `Total` an edge to the `type Cart` of another file of the package, and `pkg.Cart` to that of an imported one.
 - **A conversion**, `T(x)` or `pkg.T(x)` of a type another file declares, is unresolved.
 - **No edge and an unresolved call, since the name may be another's:**
   - A name that more than one file of the package declares, as `a_linux.go` and `a_windows.go` may, a type of that name included. A name only one file declares, under a build constraint, gives no edge when the folder holds a Go file the graph does not read, such as a generated one.

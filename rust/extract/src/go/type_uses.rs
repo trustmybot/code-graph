@@ -1,0 +1,157 @@
+//! The uses of a type a Go file writes: each name where the grammar takes a type ("Types"), with
+//! the type of the file it means or the package that may declare it. A type a conversion calls,
+//! `Row(x)`, has the call's edge, and the base type of a method's receiver says where the method
+//! lives: neither is a use.
+use tree_sitter::Node;
+
+use super::{Go, exported_name, field_children, named, top_around};
+use crate::contract::{ExtractedEdge, PACKAGE_NAME, TYPE_USE};
+use crate::tree16::{ancestors, descendants_of_type, start_line};
+
+/// Whether a type's name is one a declaration writes, a part of a longer name, or what a
+/// conversion calls, `Pair` in `Pair[Row](x)`.
+fn is_other(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return true;
+    };
+    let is_field = |of: Node<'_>, field: &str, child| of.child_by_field_name(field) == Some(child);
+    match parent.kind() {
+        "type_spec" | "type_alias" => is_field(parent, "name", node),
+        "qualified_type" | "ERROR" => true,
+        "generic_type" => parent.parent().is_some_and(|p| {
+            is_field(parent, "type", node)
+                && p.kind() == "type_conversion_expression"
+                && is_field(p, "type", parent)
+        }),
+        "parameter_declaration" => is_parameter_name(parent),
+        _ => false,
+    }
+}
+
+/// Whether a parameter the grammar reads as a type alone is a name: the parameters of one list are
+/// all named or none is ("Function types"), and it reads the first names of a long `a, b, …, k int`
+/// as types.
+fn is_parameter_name(parameter: Node<'_>) -> bool {
+    let has_name = |p: Node<'_>| p.child_by_field_name("name").is_some();
+    !has_name(parameter)
+        && parameter
+            .parent()
+            .is_some_and(|list| named(list).into_iter().any(has_name))
+}
+
+/// Whether an expression's name may be a type's: `Row` in `(*Row)(x)` and in `f[Row]`.
+fn may_be_type(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() == "index_expression" {
+        return parent.child_by_field_name("index") == Some(node);
+    }
+    let is_pointer = parent.kind() == "unary_expression"
+        && parent
+            .child_by_field_name("operator")
+            .is_some_and(|operator| operator.kind() == "*");
+    let around = parent.parent().filter(|_| is_pointer);
+    around
+        .filter(|p| p.kind() == "parenthesized_expression")
+        .and_then(|p| Some((p, p.parent()?)))
+        .is_some_and(|(p, call)| {
+            call.kind() == "call_expression" && call.child_by_field_name("function") == Some(p)
+        })
+}
+
+impl Go<'_> {
+    /// Keeps the use of a type that `node` is, if it is one, from the symbol that writes it: the one
+    /// a call there starts from, or the type or the interface's method whose declaration it is in.
+    pub(super) fn type_use(&mut self, node: Node<'_>, scope: usize) {
+        let (package, name) = match node.kind() {
+            "type_identifier" if !is_other(node) => (None, Some(node)),
+            "qualified_type" => (
+                node.child_by_field_name("package"),
+                node.child_by_field_name("name"),
+            ),
+            "identifier" if may_be_type(node) => (None, Some(node)),
+            "selector_expression" if may_be_type(node) => (
+                node.child_by_field_name("operand")
+                    .filter(|on| on.kind() == "identifier"),
+                node.child_by_field_name("field"),
+            ),
+            _ => return,
+        };
+        let Some(at) = name else { return };
+        if package.is_none() && matches!(node.kind(), "qualified_type" | "selector_expression") {
+            return;
+        }
+        let (name, qualifier) = (self.text(at), package.map(|p| self.text(p)));
+        let first = qualifier.as_ref().unwrap_or(&name);
+        let top = top_around(node);
+        let in_receiver = top.kind() == "method_declaration"
+            && top
+                .child_by_field_name("receiver")
+                .is_some_and(|r| r.byte_range().contains(&node.start_byte()));
+        if in_receiver || top.has_error() || self.is_hidden(node, first) {
+            return;
+        }
+        let owner = if scope == 0 {
+            self.declaring.unwrap_or(0)
+        } else {
+            scope
+        };
+        let target = self
+            .types
+            .get(&name)
+            .copied()
+            .filter(|_| qualifier.is_none());
+        let asked = match &qualifier {
+            Some(package) => exported_name(&name) == 1 && !self.declares(package),
+            None => !self.declares(&name) && self.is_of_package(node, &name),
+        };
+        if (target.is_some() || asked)
+            && self.typed.insert((owner, name.clone(), qualifier.clone()))
+        {
+            self.type_uses.push(ExtractedEdge {
+                src: owner,
+                kind: TYPE_USE.to_string(),
+                dst_name: name,
+                line: start_line(at),
+                hint: qualifier,
+                bound: target.is_none().then(|| PACKAGE_NAME.to_string()),
+                target,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Whether `name`, the first of a type's written at `node`, is a type parameter's, or in a
+    /// function's body one the package-level declaration around it binds: a parameter's scope is
+    /// the body, so it hides no type of the signature ("Declarations and scope").
+    fn is_hidden(&mut self, node: Node<'_>, name: &str) -> bool {
+        let mut in_body = false;
+        for at in ancestors(node) {
+            in_body |= at.kind() == "block";
+            let parameters = at.child_by_field_name("type_parameters");
+            let is_parameter = parameters.is_some_and(|list| {
+                let mut declared = named(list).into_iter();
+                declared.any(|p| {
+                    let mut names = field_children(p, "name").into_iter();
+                    names.any(|n| self.text(n) == name)
+                })
+            });
+            // The receiver's type arguments declare the method's type parameters.
+            let receiver = at
+                .child_by_field_name("receiver")
+                .filter(|_| at.kind() == "method_declaration");
+            let of_receiver = receiver.is_some_and(|receiver| {
+                let mut arguments = descendants_of_type(receiver, &["type_arguments"]).into_iter();
+                arguments.any(|list| {
+                    let mut names = descendants_of_type(list, &["type_identifier"]).into_iter();
+                    names.any(|n| self.text(n) == name)
+                })
+            });
+            if is_parameter || of_receiver {
+                return true;
+            }
+        }
+        in_body && self.bound_around(node, name)
+    }
+}
