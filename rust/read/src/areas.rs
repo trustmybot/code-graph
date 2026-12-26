@@ -578,7 +578,12 @@ impl AreaFilter {
         self.only_files
             .as_ref()
             .is_none_or(|only| only.contains(path))
-            && !self.skip_files.contains(path)
+            && !self.skips_path(path)
+    }
+
+    /// Whether the file is in an area to leave out, whatever area is kept.
+    pub fn skips_path(&self, path: &str) -> bool {
+        self.skip_files.contains(path)
     }
 
     /// `symbolAreaFilter`'s answer: whether a symbol stays by its own areas.

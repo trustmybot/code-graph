@@ -33,6 +33,8 @@ const CREATING_WRITE: &str = "creates";
 const DEFINES_REASON: &str = "defines";
 const ANCHOR: &str = "anchor";
 const SEARCH: &str = "search";
+/// What starts the reason of a test file that covers a widened row.
+const TEST_REASON: &str = "test:";
 /// What being an anchor, or a search hit, adds to a file's weight, besides 1 for each reason.
 const ANCHOR_WEIGHT: usize = 100;
 const SEARCH_WEIGHT: usize = 10;
@@ -168,6 +170,13 @@ impl Reasons {
         self.by_path
             .get(path)
             .is_some_and(|reasons| reasons.iter().any(|r| r == via))
+    }
+
+    /// Whether `path` is a test file that covers a widened row.
+    fn covers(&self, path: &str) -> bool {
+        self.by_path
+            .get(path)
+            .is_some_and(|reasons| reasons.iter().any(|r| r.starts_with(TEST_REASON)))
     }
 }
 
@@ -355,6 +364,17 @@ pub struct ScopeInput<'a> {
     pub filter: Option<&'a AreaFilter>,
 }
 
+/// Whether a file with these reasons stays in a scope kept to `filter`. An anchor is named on purpose
+/// and stays. The area to keep chooses the product files, not the tests, which usually sit in an area
+/// of their own: a test file that covers a widened row stays unless it is in an area to skip.
+fn stays(filter: Option<&AreaFilter>, reasons: &Reasons, path: &str) -> bool {
+    filter.is_none_or(|filter| {
+        reasons.has(path, ANCHOR)
+            || filter.keeps_path(path)
+            || (!filter.skips_path(path) && reasons.covers(path))
+    })
+}
+
 /// `scope(db, layer, { objective, anchors, k, filter })`.
 pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Result<ScopeResult> {
     let filter = input.filter;
@@ -465,7 +485,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             reasons.add(&importer.path, format!("import:{label}"));
         }
         for test in &tests {
-            reasons.add(test, format!("test:{label}"));
+            reasons.add(test, format!("{TEST_REASON}{label}"));
         }
     }
 
@@ -473,7 +493,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
     let mut definers_per_table: HashMap<String, usize> = HashMap::new();
     let mut definer_files: HashSet<String> = HashSet::new();
     for (table, path) in table_definers_of(db, layer, &seeds, input.objective)? {
-        if filter.is_some_and(|filter| !filter.keeps_path(&path)) && !reasons.has(&path, ANCHOR) {
+        if !stays(filter, &reasons, &path) {
             continue;
         }
         let count = definers_per_table.entry(table.clone()).or_insert(0);
@@ -490,13 +510,10 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         reasons.add(&path, format!("{DEFINES_REASON}:{table}"));
     }
 
-    // Anchors are named on purpose and stay; the files they bring in are kept to the asked areas.
     let kept: Vec<&String> = reasons
         .order
         .iter()
-        .filter(|path| {
-            filter.is_none_or(|filter| reasons.has(path, ANCHOR) || filter.keeps_path(path))
-        })
+        .filter(|path| stays(filter, &reasons, path))
         .collect();
     let kept_paths: Vec<&str> = kept.iter().map(|path| path.as_str()).collect();
     let mut areas_by_path = areas::areas_of(db, &all_areas, &kept_paths)?;
@@ -604,5 +621,8 @@ mod tests {
         assert_eq!(reasons.by_path["b.ts"], ["anchor", "caller:x"]);
         assert!(reasons.has("b.ts", "anchor"));
         assert!(!reasons.has("a.ts", "anchor"));
+        reasons.add("a.ts", "test:x".into());
+        assert!(reasons.covers("a.ts"));
+        assert!(!reasons.covers("b.ts"));
     }
 }

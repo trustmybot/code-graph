@@ -1726,6 +1726,8 @@ Where an area shows:
 
 - **Answers.** Every file's answer names the file's areas, and every function's its own, main one first: a function placed by name shows its placements before its file's areas.
 - **Search and scoping** can stay inside one area and the areas nested in it, or leave areas out, such as tests. A filter matches any area a file is in, and for a function any of the function's own areas. The anchors a caller names stay in a scope regardless.
+  - **An area to keep chooses a scope's product files, not its tests.** Tests usually sit in an area of their own, so a test file that covers a widened symbol (a `test:<name>` reason) stays whatever its area, with its reasons and order. A test file that is in scope only as a caller, an importer or a table's definer is kept to the asked area, as product files are.
+  - **An area to skip leaves out everything in it, tests too.** Skipping `tests` leaves a scope's tests out, with or without an area to keep.
 - **The dashboard's Code page** names each file's and folder's main area in a column of the folder's list.
 
 #### Test code and production code

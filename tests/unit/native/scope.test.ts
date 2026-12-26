@@ -57,6 +57,21 @@ const FILES: Record<string, string> = {
   "src/dashboard/record/queries.ts": "export function loadRecords(): number { return 1; }\n",
   "src/queries.ts": "export function srcQueries(): number { return 2; }\n",
   "lib/queries.ts": "export function libQueries(): number { return 3; }\n",
+  // A function used in its own area and outside it, by product code and by tests.
+  "src/ledger/balance.ts": "export function balance(): number { return 1; }\n",
+  "src/ledger/entry.ts": lines('import { balance } from "./balance";', "export function entry(): number { return balance(); }"),
+  "src/report/print.ts": lines('import { balance } from "../ledger/balance";', "export function print(): number { return balance(); }"),
+  "tests/balance.test.ts": lines('import { balance } from "../src/ledger/balance";', "balance();"),
+  "tests/entry.test.ts": lines('import { entry } from "../src/ledger/entry";', "entry();"),
+  // A table only test code creates: in a fixture that tests nothing, and in a test of the function that writes it.
+  "src/ledger/audit.ts": lines("declare const db: { query(s: string): unknown };", "export function audit() {", '  return db.query("INSERT INTO audits (id) VALUES (1)");', "}"),
+  "tests/audits.sql": "CREATE TABLE audits (id INTEGER);\n",
+  "tests/audit.test.ts": lines('import { audit } from "../src/ledger/audit";', "declare const db: { query(s: string): unknown };", "export function setUp() {", '  db.query("CREATE TABLE audits (id INTEGER)");', "  audit();", "}"),
+  // A product file whose own test calls a function of another file.
+  "crate/Cargo.toml": lines("[package]", 'name = "rates"', 'version = "0.1.0"', 'edition = "2021"'),
+  "crate/src/lib.rs": lines("pub mod rate;", "pub mod tax;"),
+  "crate/src/rate.rs": lines("pub fn base_rate() -> u32 {", "    1", "}"),
+  "crate/src/tax.rs": lines("pub fn tax() -> u32 {", "    2", "}", "", "#[cfg(test)]", "mod tests {", "    #[test]", "    fn adds_the_rate() {", "        let rate = crate::rate::base_rate();", "        assert_eq!(rate, 1);", "    }", "}"),
 };
 
 let project: string;
@@ -89,6 +104,8 @@ beforeAll(async () => {
       upsertArea(db, HUMAN, { name: "core", purpose: "Prices.", include: ["src/core/**"], exclude: [] }, commit),
       upsertArea(db, HUMAN, { name: "handlers", purpose: "Handlers.", include: ["src/handlers/**"], exclude: [] }, commit),
       upsertArea(db, HUMAN, { name: "callers", purpose: "Callers.", include: ["src/callers/**"], exclude: [] }, commit),
+      upsertArea(db, HUMAN, { name: "ledger", purpose: "The ledger.", include: ["src/ledger/**"], exclude: [] }, commit),
+      upsertArea(db, HUMAN, { name: "rates", purpose: "Rates.", include: ["crate/src/rate.rs"], exclude: [] }, commit),
     ];
     for (const result of areas) if ("reason" in result) throw new Error(result.reason);
     const concept = upsertConcept(db, PLANNER, { name: "pricing", kind: "rule", body: "Prices are rounded.", anchors: [{ path: "src/core/price.ts", qualifiedName: "price" }] }, { repoDir: project, commit });
@@ -169,8 +186,40 @@ describe("scope from the Rust addon", () => {
     const result = scopeParity({ anchors: ["readEvents", "price"], area: "core" });
     expect(viaOf(result, "src/events.ts")).toEqual(["anchor"]);
     expect(withVia(result, "defines:events")).toEqual([]);
-    expect(viaOf(result, "tests/price.test.ts")).toBeUndefined();
     expect(viaOf(result, "src/core/checkout.ts")).toEqual(["caller:price", "import:price"]);
+    expect(result.draft.tests).toEqual(["tests/price.test.ts"]);
+  });
+
+  test("an area chooses the product files an anchor brings in, and none of its tests (#193)", () => {
+    const whole = scopeParity({ anchors: ["balance"] });
+    expect(whole.draft.files).toEqual(["src/ledger/balance.ts", "src/ledger/entry.ts", "src/report/print.ts"]);
+    expect(whole.draft.tests).toEqual(["tests/balance.test.ts", "tests/entry.test.ts"]);
+    const kept = scopeParity({ anchors: ["balance"], area: "ledger" });
+    expect(kept.draft.files).toEqual(["src/ledger/balance.ts", "src/ledger/entry.ts"]);
+    expect(kept.tests).toEqual(whole.tests);
+  });
+
+  test("a test file in scope for another reason than a test is kept to the area, and a kept test keeps every reason (#193)", () => {
+    const whole = scopeParity({ anchors: ["audit"] });
+    expect(viaOf(whole, "tests/audits.sql")).toEqual(["defines:audits"]);
+    expect(viaOf(whole, "tests/audit.test.ts")).toEqual(expect.arrayContaining(["defines:audits", "test:audit"]));
+    const kept = scopeParity({ anchors: ["audit"], area: "ledger" });
+    expect(kept.tests).toEqual(whole.tests.filter((f) => f.path === "tests/audit.test.ts"));
+  });
+
+  test("skipping the tests' area leaves the tests out, with and without an area to keep (#193)", () => {
+    for (const area of [undefined, "ledger"]) {
+      const result = scopeParity({ anchors: ["balance"], area, skip: ["tests"] });
+      expect(result.tests).toEqual([]);
+      expect(result.draft.files).toContain("src/ledger/entry.ts");
+    }
+  });
+
+  test("a product file outside the area stays out, though a test written in it calls the anchor (#193)", () => {
+    const whole = scopeParity({ anchors: ["base_rate"] });
+    expect(whole.draft.files).toEqual(["crate/src/rate.rs", "crate/src/tax.rs"]);
+    const kept = scopeParity({ anchors: ["base_rate"], area: "rates" });
+    expect(all(kept).map((f) => f.path)).toEqual(["crate/src/rate.rs"]);
   });
 
   test("skipped areas leave out what the anchors bring in, and the search's hits", () => {
