@@ -29,7 +29,7 @@ use crate::contract::{
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
-use crate::marked::{Lost, failed_answer, run_marked};
+use crate::marked::{Lost, clip, failed_answer, run_marked};
 use crate::running;
 use crate::scratch::ScratchPlace;
 use crate::spawn::{
@@ -44,9 +44,12 @@ pub const GOTYPES: &str = include_str!("../../../src/languages/go/gotypes.go");
 pub const SETTINGS_FILES: [&str; 4] = ["go.mod", "go.sum", "go.work", "go.work.sum"];
 
 /// The environment the helper runs in: no module is downloaded, no other Go toolchain is fetched,
-/// no C compiler runs and no workspace takes over.
-pub const HELPER_ENV: [(&str, &str); 4] = [
+/// no C compiler runs and no workspace takes over. The checksum database is not asked about the
+/// checksums a workspace lacks: that is a request over the network, which names the module, and the
+/// go command takes them from the module cache, whose modules it verified when it downloaded them.
+pub const HELPER_ENV: [(&str, &str); 5] = [
     ("GOPROXY", "off"),
+    ("GOSUMDB", "off"),
     ("GOTOOLCHAIN", "local"),
     ("CGO_ENABLED", "0"),
     ("GOWORK", "off"),
@@ -212,6 +215,16 @@ pub fn folders_of<'a>(files: impl IntoIterator<Item = &'a str>) -> Vec<String> {
         }
     }
     out
+}
+
+/// The folders that may hold a settings file of a module or a workspace: each that holds Go code or
+/// a go.mod, and each folder above it. A module that is only required, through a go.work or a
+/// `replace`, may hold no Go file the graph reads, and the go command still reads its go.mod.
+fn settings_folders(input: &ToolInput) -> Vec<String> {
+    let modules = input.configs.iter().map(|(rel, _)| rel.as_str());
+    let modules = modules.filter(|rel| *rel == "go.mod" || rel.ends_with("/go.mod"));
+    let files = input.files.iter().map(|(rel, _)| rel.as_str());
+    folders_of(files.chain(modules))
 }
 
 /// The folder of a relative POSIX path, as `path.posix.dirname`: "." for none.
@@ -448,17 +461,37 @@ struct HelperLine {
 pub struct HelperOutput {
     pub calls: Vec<HelperCall>,
     pub lost: Lost,
+    /// What could not be checked at all, a module, a workspace or a package, each with why.
+    pub not_checked: Vec<String>,
 }
 
-/// Reads the helper's lines. A package or a module the type checker could not check at all makes
-/// every answer no answer, as does a run that answered no file and failed.
+/// How many of the things that could not be checked the layer's note names.
+const NAMED_NOT_CHECKED: usize = 3;
+
+/// The note's part about what could not be checked at all; None when everything could.
+fn not_checked_note(what: &[String]) -> Option<String> {
+    if what.is_empty() {
+        return None;
+    }
+    let mut named: Vec<String> = what
+        .iter()
+        .take(NAMED_NOT_CHECKED)
+        .map(|one| clip(one))
+        .collect();
+    if what.len() > NAMED_NOT_CHECKED {
+        named.push(format!("and {} more", what.len() - NAMED_NOT_CHECKED));
+    }
+    Some(format!("go/types could not check {}", named.join("; ")))
+}
+
+/// Reads the helper's lines. What the type checker could not check at all costs the files the helper
+/// says it does; a run that answered no file and failed gives no answer.
 fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutput, String> {
     let mut out = HelperOutput::default();
-    let mut cannot = Vec::new();
     let mut whole = false;
     for line in lines {
         whole |= line.end.is_some();
-        cannot.extend(line.cannot_check);
+        out.not_checked.extend(line.cannot_check);
         if let Some(package) = line.unread {
             out.lost.unread.insert(package, line.error);
         } else if let Some(at) = line.may {
@@ -475,8 +508,9 @@ fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutp
             }
         }
     }
-    if !cannot.is_empty() {
-        return Err(format!("go/types could not check {}", cannot.join("; ")));
+    if !out.not_checked.is_empty() && out.lost.answered.is_empty() {
+        let all = out.not_checked.join("; ");
+        return Err(format!("go/types could not check {all}"));
     }
     if !whole {
         out.lost.ended = Some(ended.unwrap_or_else(|| "it ended with no last line".to_string()));
@@ -487,8 +521,8 @@ fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutp
     Ok(out)
 }
 
-/// Writes the repo's Go files and the settings files of every folder that holds them under
-/// `scratch`, with the packages the repo at `repo_dir` vendors, runs the helper and reads its answer.
+/// Writes the repo's Go files and the settings files of its modules and workspaces under `scratch`,
+/// with the packages the repo at `repo_dir` vendors, runs the helper and reads its answer.
 fn run_in(
     scratch: &Path,
     repo_dir: &Path,
@@ -512,7 +546,7 @@ fn run_in(
             write(rel, text)?;
         }
     }
-    for dir in folders_of(files.iter().map(|(rel, _)| rel.as_str())) {
+    for dir in settings_folders(input) {
         for name in SETTINGS_FILES {
             let rel = if dir == "." {
                 name.to_string()
@@ -541,9 +575,9 @@ fn run_in(
     output_of(heard.lines, heard.ended)
 }
 
-/// Runs the helper on the repo's files, written to a scratch folder with the module settings files
-/// of every folder that holds Go code and the packages the repo at `repo_dir` vendors, and returns
-/// its answer. A package it could not check at all makes the whole answer no answer.
+/// Runs the helper on the repo's files, written to a scratch folder with the settings files of its
+/// modules and workspaces and the packages the repo at `repo_dir` vendors, and returns
+/// its answer.
 pub fn run_helper(
     repo_dir: &Path,
     input: &ToolInput,
@@ -679,10 +713,10 @@ pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) 
         .collect()
 }
 
-/// The go.sum files of every folder that holds Go code, and of each folder above it.
-fn sums_of(files: &[(String, String)], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+/// The go.sum files of the folders.
+fn sums_of(folders: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out = Vec::new();
-    for dir in folders_of(files.iter().map(|(rel, _)| rel.as_str())) {
+    for dir in folders {
         for name in SUM_FILES {
             let rel = if dir == "." {
                 name.to_string()
@@ -759,10 +793,11 @@ struct OpenedGo {
 
 impl OpenedTool for OpenedGo {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        let folders = settings_folders(input);
         sink.read_from(&cache_folders(
-            sums_of(&input.files, input.read).iter().map(String::as_str),
+            sums_of(&folders, input.read).iter().map(String::as_str),
         ));
-        sink.read_from(&vendored::places(&input.files, input.read));
+        sink.read_from(&vendored::places(folders, input.read));
         let out = run_helper(
             &self.repo_dir,
             input,
@@ -774,7 +809,11 @@ impl OpenedTool for OpenedGo {
             let error = c.error.as_deref()?;
             Some(((c.file.as_str(), c.pos, c.name.as_str()), error))
         });
-        if let Some(note) = out.lost.note(input, &failed.collect()) {
+        let notes = [
+            out.lost.note(input, &failed.collect()),
+            not_checked_note(&out.not_checked),
+        ];
+        for note in notes.into_iter().flatten() {
             sink.note(&note);
         }
         Ok(Answered::Answers(answer_calls(
@@ -1105,6 +1144,7 @@ mod tests {
                 ),
             ],
             lost: Lost::default(),
+            not_checked: vec![],
         };
         let json: Vec<String> = answer_calls(&nodes, &calls, &out)
             .iter()
@@ -1154,7 +1194,7 @@ mod tests {
     }
 
     #[test]
-    fn a_run_with_no_answer_or_an_unchecked_package_is_an_error() {
+    fn a_run_with_no_answer_is_an_error() {
         assert_eq!(
             read(&[], Some("no memory")).unwrap_err(),
             "the Go helper failed: no memory"
@@ -1165,10 +1205,45 @@ mod tests {
             "the Go helper failed: boom"
         );
         assert_eq!(
-            read(&[M, r#"{"cannotCheck":"p: too new"}"#], Some("cut")).unwrap_err(),
+            read(&[r#"{"cannotCheck":"p: too new"}"#], Some("cut")).unwrap_err(),
             "go/types could not check p: too new"
         );
         assert!(read(&[end], None).unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn go_what_could_not_be_checked_costs_its_files_and_is_named() {
+        let cannot = r#"{"cannotCheck":"the module at b: too new\nmore"}"#;
+        let lost = r#"{"file":"b/n.go","lost":"could not check the module at b: too new"}"#;
+        let out = read(&[M, cannot, lost, r#"{"end":{"go":"go1.27"}}"#], None).unwrap();
+        assert_eq!(out.calls.len(), 1);
+        assert!(out.lost.holds("b/n.go") && !out.lost.holds("m.go"));
+        assert_eq!(
+            not_checked_note(&out.not_checked).unwrap(),
+            "go/types could not check the module at b: too new"
+        );
+        let four = ["a", "b", "c", "d"].map(str::to_string);
+        assert_eq!(
+            not_checked_note(&four).unwrap(),
+            "go/types could not check a; b; c; and 1 more"
+        );
+        assert_eq!(not_checked_note(&[]), None);
+    }
+
+    #[test]
+    fn go_settings_are_read_beside_each_go_mod_too() {
+        let input = ToolInput {
+            files: vec![("a/x.go".to_string(), String::new())],
+            configs: ["b/c/go.mod", "d/package.json"]
+                .map(|path| (path.to_string(), String::new()))
+                .to_vec(),
+            read: &|_| None,
+            nodes: vec![],
+            calls: vec![],
+            fields: None,
+            accesses: None,
+        };
+        assert_eq!(settings_folders(&input), [".", "a", "b/c", "b"]);
     }
 
     #[test]

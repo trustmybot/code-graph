@@ -5,8 +5,9 @@
 // downloads nothing: the caller sets GOPROXY=off, so a module not already on disk is not found,
 // and what depends on it is unresolved.
 //
-// Which files are loaded: each module's packages and their tests, as `go list ./...` lays them out
-// in the module's folder (or in the repo's go.work, when it has one). Then, per folder, the .go files
+// Which files are loaded: each module's packages and their tests, as the go command lays them out when
+// it runs in the module's folder: in the workspace of the nearest go.work of the repo at or above it,
+// when that one uses the module, else on its own (layOuts). Then, per folder, the .go files
 // no module loaded that the default build configuration keeps, read through go/build's MatchFile
 // with the build context the go command reports: they are listed by name, `go list <files>`, which
 // the go command loads as one package, command-line-arguments ("go help packages"), with their tests.
@@ -58,8 +59,9 @@
 // "what"}: the method m of each repo type that implements the interface (implementers). It is
 // absent when there is none, and for any other call.
 //
-// cannotCheck names a package the type checker could not check at all, or a module `go list`
-// could not lay out at all, with why. Then no answer is one: the caller uses none of them.
+// cannotCheck names a package the type checker could not check at all, or a module or a workspace
+// `go list` could not lay out at all, with why. The files of such a module are lost, as are those
+// `go list` laid out with such a package; those of such a workspace are checked module by module.
 package main
 
 import (
@@ -78,6 +80,7 @@ import (
 	"reflect"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -106,7 +109,7 @@ type listed struct {
 		Main      bool
 		GoVersion string
 	}
-	Error *struct{ Err string }
+	Error *struct{ Pos, Err string }
 }
 
 type declared struct {
@@ -192,11 +195,22 @@ type run struct {
 	done       map[string]*checked
 	incomplete map[*types.Package]bool
 	seen       map[string]bool
-	// How many times the type checker could not check something at all.
+	// How many times something could not be checked at all.
 	cannot int
+	// The last of them, and why.
+	why string
+	// Whether one was a package of the standard library, which every module's packages rest on.
+	noStd bool
+	// The repo's folders whose go.mod holds the packages being answered, by path.
+	own map[string]bool
+	// The folder of the last `go list`, which its error places are relative to.
+	listed string
+	// The go.work file each module of a workspace was laid out with, by the module's folder.
+	works map[string]string
 	// Whether the files being checked are a folder's files that no module holds.
 	noModule bool
-	// The standard library's packages checked for the folders no module holds, shared by all of them.
+	// The standard library's packages that are checked: the same for every module, as one `go` reads
+	// them all under one build configuration.
 	std map[string]*checked
 	// The repo's named types of the packages one `go list` laid out, the candidates of dispatch
 	// (implementers), and, per interface, those that implement it.
@@ -218,7 +232,7 @@ func main() {
 		os.Exit(1)
 	}
 	out := &output{Go: runtime.Version(), Modules: []string{}, FirstErrors: []string{}, Loaded: []string{}}
-	r := &run{gocmd: os.Args[1], mark: os.Args[3], root: root, fset: token.NewFileSet(), out: out, incomplete: map[*types.Package]bool{}, seen: map[string]bool{}}
+	r := &run{gocmd: os.Args[1], mark: os.Args[3], root: root, fset: token.NewFileSet(), out: out, incomplete: map[*types.Package]bool{}, seen: map[string]bool{}, std: map[string]*checked{}, works: map[string]string{}}
 	if r.overlay = os.Getenv("CODE_GRAPH_GO_OVERLAY"); r.overlay != "" {
 		var said struct{ Replace map[string]string }
 		text, err := os.ReadFile(r.overlay)
@@ -231,10 +245,12 @@ func main() {
 		}
 		r.standIns = said.Replace
 	}
-	for _, dir := range moduleDirs(root) {
-		rel, _ := filepath.Rel(root, dir)
-		out.Modules = append(out.Modules, filepath.ToSlash(rel))
-		r.module(dir)
+	files := moduleFiles(root)
+	for _, l := range r.layOuts(files) {
+		for _, dir := range l.modules {
+			out.Modules = append(out.Modules, r.at(dir))
+		}
+		r.modules(l, files)
 	}
 	r.outside()
 	sort.Strings(out.Loaded)
@@ -268,21 +284,108 @@ func guarded(step func()) (failure string) {
 	return ""
 }
 
-// The repo's modules: the root, when a go.work there makes one workspace of them; else each folder
-// holding a go.mod ("Workspaces", "Modules" in the go command's documentation).
-func moduleDirs(root string) []string {
-	if _, err := os.Stat(filepath.Join(root, "go.work")); err == nil {
-		return []string{root}
-	}
-	var dirs []string
+// The .go files of each of the repo's modules that has one, by the module's folder: a file is in the
+// module of the nearest go.mod at or above it ("Modules, packages, and versions", Go Modules Reference).
+func moduleFiles(root string) map[string][]string {
+	files := map[string][]string{}
 	filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
-		if err == nil && !d.IsDir() && d.Name() == "go.mod" {
-			dirs = append(dirs, filepath.Dir(p))
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".go") {
+			if dir := nearest(root, filepath.Dir(p), "go.mod"); dir != "" {
+				files[dir] = append(files[dir], p)
+			}
 		}
 		return nil
 	})
+	return files
+}
+
+// The nearest folder at or above dir, up to the repo's root, that holds a file of the name; "" for none.
+func nearest(root, dir, name string) string {
+	for {
+		if info, err := os.Stat(filepath.Join(dir, name)); err == nil && !info.IsDir() {
+			return dir
+		}
+		if dir == root || dir == filepath.Dir(dir) {
+			return ""
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+// Modules one `go list` lays out: those of the workspace of the go.work file work, or one on its own.
+type layOut struct {
+	work    string
+	modules []string
+}
+
+// How the go command lays each module out when it runs in the module's folder ("Workspaces", Go
+// Modules Reference): it takes the nearest go.work at or above the folder. When that one uses the
+// module, the workspace lays it out, with the other modules it does. When it does not, the go command
+// lists the module only outside the workspace, so the module is laid out on its own, as is one below
+// no go.work. A go.work above the repo is never read.
+func (r *run) layOuts(files map[string][]string) []layOut {
+	dirs := make([]string, 0, len(files))
+	for dir := range files {
+		dirs = append(dirs, dir)
+	}
 	sort.Strings(dirs)
-	return dirs
+	var outs []layOut
+	uses := map[string]map[string]bool{}
+	at := map[string]int{}
+	for _, dir := range dirs {
+		space := nearest(r.root, dir, "go.work")
+		if space != "" && uses[space] == nil {
+			uses[space] = r.usedBy(space)
+		}
+		if !uses[space][dir] {
+			outs = append(outs, layOut{"off", []string{dir}})
+			continue
+		}
+		i, ok := at[space]
+		if !ok {
+			i = len(outs)
+			at[space] = i
+			outs = append(outs, layOut{work: filepath.Join(space, "go.work")})
+		}
+		outs[i].modules = append(outs[i].modules, dir)
+	}
+	return outs
+}
+
+// The folders the go.work file in dir uses, as the go command reads it.
+func (r *run) usedBy(dir string) map[string]bool {
+	used := map[string]bool{}
+	text, said, err := r.goCommand(dir, "off", "work", "edit", "-json", filepath.Join(dir, "go.work"))
+	var file struct{ Use []struct{ DiskPath string } }
+	if err == nil {
+		err = json.Unmarshal(text, &file)
+	}
+	if err != nil {
+		if said == "" {
+			said = err.Error()
+		}
+		r.noWorkspace(dir, said)
+		return used
+	}
+	for _, use := range file.Use {
+		path := filepath.FromSlash(use.DiskPath)
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(dir, path)
+		}
+		used[filepath.Clean(path)] = true
+	}
+	return used
+}
+
+// A path of the repo as the output names it.
+func (r *run) at(path string) string {
+	rel, _ := filepath.Rel(r.root, path)
+	return filepath.ToSlash(rel)
+}
+
+// Records a workspace the go command cannot load.
+func (r *run) noWorkspace(dir, why string) {
+	r.cannotCheck("the workspace at "+r.at(dir)+", so each of its modules is checked on its own", why)
 }
 
 func (r *run) error(msg string) {
@@ -299,6 +402,7 @@ func (r *run) cannotCheck(what, why string) {
 		r.write(line{CannotCheck: fmt.Sprintf("%s: %s", what, why)})
 	}
 	r.cannot++
+	r.why = fmt.Sprintf("%s: %s", what, why)
 }
 
 // The code go/types gives an error; 0 when it gives none.
@@ -310,16 +414,28 @@ func errorCode(e types.Error) int64 {
 	return f.Int()
 }
 
-// What `go list` prints in dir with the workspace file work, or "off", and what it says on stderr.
+// What the go command prints in dir with the workspace file work, or "off", and what it says on stderr.
+func (r *run) goCommand(dir, work string, args ...string) ([]byte, string, error) {
+	cmd := exec.Command(r.gocmd, args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GOWORK="+work)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	text, err := cmd.Output()
+	// A line that says what it would fetch is no error, and nothing is fetched.
+	var said []string
+	for _, line := range strings.Split(strings.TrimSpace(stderr.String()), "\n") {
+		if !strings.HasPrefix(line, "go: downloading ") {
+			said = append(said, line)
+		}
+	}
+	return text, strings.Join(said, "\n"), err
+}
+
+// What `go list` prints, with the stand-ins the run has.
 func (r *run) goList(dir, work string, args ...string) ([]byte, string, error) {
 	list := func(flags ...string) ([]byte, string, error) {
-		cmd := exec.Command(r.gocmd, append(append([]string{"list"}, flags...), args...)...)
-		cmd.Dir = dir
-		cmd.Env = append(os.Environ(), "GOWORK="+work)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		text, err := cmd.Output()
-		return text, strings.TrimSpace(stderr.String()), err
+		return r.goCommand(dir, work, append(append([]string{"list"}, flags...), args...)...)
 	}
 	if r.overlay == "" {
 		return list()
@@ -335,25 +451,61 @@ func (r *run) goList(dir, work string, args ...string) ([]byte, string, error) {
 	return text, said, err
 }
 
-// Checks one module, or the workspace, as `go list` lays it out, and answers the calls of its files.
-func (r *run) module(dir string) {
-	// The workspace is the repo's own go.work, or none: never one found above the repo.
-	work := filepath.Join(dir, "go.work")
-	if _, err := os.Stat(work); err != nil {
-		work = "off"
+// Checks the modules one `go list` lays out, and answers the calls of their files.
+func (r *run) modules(l layOut, files map[string][]string) {
+	dir := l.modules[0]
+	if l.work != "off" {
+		dir = filepath.Dir(l.work)
 	}
-	text, said, err := r.goList(dir, work, "-e", "-json", "-deps", "-test", "./...")
-	if err != nil && len(text) == 0 {
-		// `go list` laid out nothing, as for a module that needs a newer Go: no package of it is checked.
-		rel, _ := filepath.Rel(r.root, dir)
-		r.cannotCheck("the module at "+filepath.ToSlash(rel), said)
+	args := []string{"-e", "-json", "-deps", "-test"}
+	r.own = map[string]bool{}
+	for _, module := range l.modules {
+		// "./..." does not reach into another module ("go help packages").
+		pattern := "./..."
+		if rel, _ := filepath.Rel(dir, module); rel != "." {
+			pattern = "./" + filepath.ToSlash(rel) + "/..."
+		}
+		args = append(args, pattern)
+		r.own[r.at(module)] = true
+	}
+	text, said, err := r.goList(dir, l.work, args...)
+	if err == nil || len(text) > 0 {
+		for _, module := range l.modules {
+			r.works[module] = l.work
+		}
+		r.answerListed(dir, text)
 		return
 	}
-	r.answerListed(dir, text)
+	if l.work != "off" {
+		// One module the go command cannot read stops it for the whole workspace.
+		r.noWorkspace(dir, said)
+		for _, module := range l.modules {
+			r.modules(layOut{"off", []string{module}}, files)
+		}
+		return
+	}
+	// `go list` laid out nothing, as for a module that needs a newer Go: no package of it is checked.
+	what := "the module at " + r.at(dir)
+	r.cannotCheck(what, said)
+	for _, file := range files[dir] {
+		r.lose(r.at(file), notChecked(what, said))
+	}
+}
+
+// Why a file has no answers when what holds it could not be checked at all.
+func notChecked(what, why string) string { return fmt.Sprintf("could not check %s: %s", what, why) }
+
+// Records a file that gets no answers, with why.
+func (r *run) lose(rel, why string) {
+	if !r.seen[rel] {
+		r.seen[rel] = true
+		r.write(line{File: rel, Lost: why})
+	}
 }
 
 // Checks the packages one `go list -json -deps` in dir laid out, and answers the calls of the repo's own.
 func (r *run) answerListed(dir string, text []byte) {
+	r.listed = dir
 	r.byID = map[string]*listed{}
 	r.done = map[string]*checked{}
 	var order []*listed
@@ -369,6 +521,7 @@ func (r *run) answerListed(dir string, text []byte) {
 		r.byID[p.ImportPath] = p
 		order = append(order, p)
 	}
+	cannot := r.cannot
 	// Every package is checked before any call is answered, so a call's dispatch candidates are the
 	// repo's types of all of them (implementers).
 	for _, p := range order {
@@ -391,6 +544,11 @@ func (r *run) answerListed(dir string, text []byte) {
 			if !ok || r.seen[rel] {
 				continue
 			}
+			if r.cannot > cannot || r.noStd {
+				// The type checker's answers beside a package it could not check may be wrong ones.
+				r.lose(rel, notChecked("a package it is checked with", r.why))
+				continue
+			}
 			r.seen[rel] = true
 			r.out.Loaded = append(r.out.Loaded, rel)
 			r.answerFile(rel, abs, f, c)
@@ -411,7 +569,8 @@ func (r *run) ownPackage(p *listed) bool {
 		if _, in := r.rel(p.Dir); p.Dir == "" || !in {
 			return false
 		}
-	} else if p.Module == nil || !p.Module.Main {
+	} else if p.Module == nil || !p.Module.Main || !r.own[r.at(p.Module.Dir)] {
+		// A package another module holds is answered where that module is laid out.
 		return false
 	}
 	return !(p.Name == "main" && p.ForTest == "" && strings.HasSuffix(p.ImportPath, ".test"))
@@ -429,8 +588,8 @@ func (r *run) outside() {
 	})
 	sort.Strings(dirs)
 	var ctxt *build.Context
-	r.noModule, r.std = true, map[string]*checked{}
-	defer func() { r.noModule, r.std = false, nil }()
+	r.noModule = true
+	defer func() { r.noModule = false }()
 	for _, dir := range dirs {
 		names := r.unseenGoFiles(dir)
 		if len(names) == 0 {
@@ -452,8 +611,13 @@ func (r *run) outside() {
 		if len(kept) == 0 {
 			continue
 		}
+		// The files of a module that its packages leave out, as those in testdata, import what it does.
 		// Files no module holds are in no workspace either.
-		text, said, err := r.goList(dir, "off", append([]string{"-e", "-json", "-deps", "-test"}, kept...)...)
+		work := "off"
+		if in, ok := r.works[nearest(r.root, dir, "go.mod")]; ok {
+			work = in
+		}
+		text, said, err := r.goList(dir, work, append([]string{"-e", "-json", "-deps", "-test"}, kept...)...)
 		if err != nil && len(text) == 0 {
 			// Its calls are unresolved; the rest of the repo keeps its answers.
 			rel, _ := filepath.Rel(r.root, dir)
@@ -515,6 +679,28 @@ func (r *run) rel(abs string) (string, bool) {
 	return filepath.ToSlash(rel), true
 }
 
+// Whether an error `go list` places at pos, as "file:line:column", is at a //go:embed directive: no file
+// matches its pattern, since the repo's copy holds only its Go code. The directive gives a variable
+// its value and never its type (package embed), so every declaration of the package still stands.
+func (r *run) atEmbed(pos string) bool {
+	parts := strings.Split(pos, ":")
+	n := len(parts)
+	if n < 3 {
+		return false
+	}
+	at, err := strconv.Atoi(parts[n-2])
+	file := strings.Join(parts[:n-2], ":")
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(r.listed, file)
+	}
+	if other, ok := r.standIns[file]; ok {
+		file = other
+	}
+	text, readErr := os.ReadFile(file)
+	lines := strings.Split(string(text), "\n")
+	return err == nil && readErr == nil && at >= 1 && at <= len(lines) && strings.HasPrefix(strings.TrimSpace(lines[at-1]), "//go:embed")
+}
+
 // Checks a package and what it imports, from source. A dependency's function bodies are not read:
 // only its declarations can be named from the repo.
 func (r *run) check(id string) *checked {
@@ -522,8 +708,7 @@ func (r *run) check(id string) *checked {
 		return c
 	}
 	p := r.byID[id]
-	// The standard library is the same for every folder no module holds: it is checked once.
-	if p != nil && p.Standard && r.std != nil {
+	if p != nil && p.Standard {
 		if c, ok := r.std[id]; ok {
 			r.done[id] = c
 			return c
@@ -531,14 +716,14 @@ func (r *run) check(id string) *checked {
 	}
 	c := &checked{}
 	r.done[id] = c
-	if p != nil && p.Standard && r.std != nil {
+	if p != nil && p.Standard {
 		r.std[id] = c
 	}
 	if p == nil {
 		c.broken, c.incomplete = true, true
 		return c
 	}
-	if p.Error != nil {
+	if p.Error != nil && !r.atEmbed(p.Error.Pos) {
 		c.broken, c.incomplete = true, true
 		r.error(fmt.Sprintf("%s: %s", p.ImportPath, p.Error.Err))
 	}
@@ -642,6 +827,7 @@ func (r *run) check(id string) *checked {
 		r.write(line{Unread: path, Error: failure})
 		return c
 	}
+	cannot := r.cannot
 	// A package the type checker could not check at all: it gave no package; it returned an error it
 	// never reported, as Check reports each error it finds while it checks to Config.Error and
 	// returns the first ("Config.Check", "Config.Error"), so that one stopped it before it checked;
@@ -661,6 +847,7 @@ func (r *run) check(id string) *checked {
 			}
 		}
 	}
+	r.noStd = r.noStd || p.Standard && r.cannot > cannot
 	if c.incomplete && c.pkg != nil {
 		r.incomplete[c.pkg] = true
 	}

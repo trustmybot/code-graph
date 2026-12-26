@@ -1420,7 +1420,7 @@ The cases of [Where a language's tool comes from](#where-a-languages-tool-comes-
   - **A failed build** means name-based resolution for Go, with a note that gives the whole error. It is not tried again until the user's `go` or code-graph's source changes, or the user asks for a rebuild.
   - **The snapshot records** the user's `go` and the helper: its source and the `go` that built it, also when the build failed. `code-graph tools` lists the helper with Go.
   - **Edge case 7.** The user sets Go to build for another operating system. The helper is still built for this machine.
-  - **Edge case 8.** The helper cannot check a package at all, such as a repo or one of its dependencies that needs a newer Go than the user's. That is an error and name-based resolution is used; it is never taken as "no call is known". The helper tells these cases by Go's own signals, never by the text of a message. An ordinary type error in a file is not this case: its calls are unresolved, and counted.
+  - **Edge case 8.** The helper cannot check a package at all, such as a module of the repo or one of its dependencies that needs a newer Go than the user's. The calls of that module are unresolved, a tool error, the repo's other modules keep their type-based answers, and the layer's note names the module ([Go's README](../src/languages/go/README.md#several-modules)). With no module left, it is an error and name-based resolution is used. The helper tells these cases by Go's own signals, never by the text of a message. An ordinary type error in a file is not this case: its calls are unresolved, and counted.
 
 ### The launcher and language modules
 

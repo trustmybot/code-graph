@@ -206,7 +206,7 @@ pub(crate) fn counted(n: usize, one: &str) -> String {
 }
 
 /// An error's first line, clipped.
-fn clip(error: &str) -> String {
+pub(crate) fn clip(error: &str) -> String {
     let line = error.lines().next().unwrap_or_default();
     line.chars().take(NOTE_ERROR_CHARS).collect()
 }
