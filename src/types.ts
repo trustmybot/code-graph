@@ -461,6 +461,8 @@ export declare function indexedLine(ref: string, stats: BuildStats): string;
 export declare function mapLines(answer: MapResult): string[];
 export declare function findLines(answer: {
   hits: Hit[];
+  /** The query's common words, when the hits match no other word of it and none holds two of its words. */
+  onlyCommonWords?: string[];
 } & NotReadNote): string[];
 export declare function cardLines(card: SymbolCard): string[];
 export declare function symbolLines(answer: {
@@ -790,10 +792,12 @@ export type TestsForAnswer = {
   tests: (CoveringTest & {
     symbol: string;
   })[];
-  /** The tests that reach a symbol only through a possible, unproven use; present when there are any. */
+  /** The tests that reach a symbol only through a possible, unproven use, up to `limit`; present when there are any. */
   possibleTests?: (CoveringTest & {
     symbol: string;
   })[];
+  /** How many more of them there are; present when the limit left some out. */
+  possibleTestMore?: number;
   misses: NameMiss[];
   /** Present when a symbol has no test. */
   notFollowed?: NotFollowed;
@@ -838,9 +842,10 @@ export declare function impact(db: Database, layer: string, name: string, option
  * The tests to run for a change to the named symbols: those covering each directly or through its
  * callers (the walk of `impact`, must edges only), once each at its least depth, with the symbol
  * asked about and the symbol the test reaches; when a symbol has none, the test files whose load of
- * a module could not be followed.
+ * a module could not be followed. The tests only a possible use leads to come apart, the first `limit`
+ * of them (50 when absent).
  */
-export declare function testsFor(db: Database, layer: string, names: readonly string[], path?: string): TestsForAnswer;
+export declare function testsFor(db: Database, layer: string, names: readonly string[], path?: string, limit?: number): TestsForAnswer;
 /**
  * The call paths over must edges from one symbol to another, shortest first, at most `maxDepth` calls
  * long, each as its symbols with the line of each call; at most PATHS_MAX of them. With none, a note
@@ -1500,8 +1505,10 @@ export declare function projectMap(db: Database, layer: string, options: {
  * Where X lives: exact matches first (symbols by name, settings keys and selectors after code of the
  * same name, then files, then directories whose path equals the query or ends with it at a folder
  * boundary, then files whose path does so without its extension, case ignored, each by path), then a full-text match
- * over symbols, files and directory summaries merged by reciprocal rank fusion: of every word, then,
- * when few match, of any word. A word also matches its other endings ("closing" finds "close"). In each
+ * over symbols, files and directory summaries merged by reciprocal rank fusion. One word, which may be
+ * half-typed: the names that start with it, then those that hold it, the shorter first, then docs, then
+ * matches on the path alone. Several words: matches of every word, then, when few match, of any word,
+ * those with a rare word first. A word also matches its other endings ("closing" finds "close"). In each
  * step product code comes before test code; settings keys and selectors that only their words match come
  * after the code of their step.
  */

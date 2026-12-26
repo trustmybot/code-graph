@@ -292,13 +292,25 @@ pub fn find(
     k: Option<f64>,
     areas: Option<&AreaOptions>,
 ) -> Result<Vec<Hit>, LookupError> {
+    Ok(search(graph, layer, query, k, areas)?.0)
+}
+
+/// `find`, with the query's common words when the hits match no other word of it, else none.
+pub fn search(
+    graph: &Graph,
+    layer: &str,
+    query: &str,
+    k: Option<f64>,
+    areas: Option<&AreaOptions>,
+) -> Result<(Vec<Hit>, Vec<String>), LookupError> {
     let k = whole_k(k, 10.0)?;
     let found = graph.read(|db| {
         let filter = area_filter(db, graph.file(), layer, areas)?;
         find::find(db, layer, query, k, filter.as_ref())
             .map_err(|error| LookupError::read(graph.file(), error))
     })?;
-    Ok(found
+    let hits = found
+        .hits
         .into_iter()
         .map(|hit| match hit {
             find::Found::Symbol { hit, areas, lane } => Hit::Symbol(SymbolHit {
@@ -331,7 +343,8 @@ pub fn find(
                 summary,
             }),
         })
-        .collect())
+        .collect();
+    Ok((hits, found.only_common_words))
 }
 
 /// Up to five symbols of `layer` whose names are nearest `query`, as `nearestNames(db, layer, query,
@@ -459,16 +472,17 @@ pub fn impact(
 }
 
 /// The tests to run for a change to the symbols `names` in `layer`, each in the file `path` when
-/// given, as `testsFor(db, layer, names, path)` answers them, the names that resolve to no single symbol as misses.
+/// given, as `testsFor(db, layer, names, path, limit)` answers them, the names that resolve to no single symbol as misses.
 pub fn tests_for(
     graph: &Graph,
     layer: &str,
     names: &[String],
     path: Option<&str>,
+    limit: Option<f64>,
 ) -> Result<TestsForAnswer, LookupError> {
     graph.read(|db| {
         one_file_each(db, graph, layer, names.iter().map(String::as_str), path)?;
-        impact::tests_for(db, layer, names, path)
+        impact::tests_for(db, layer, names, path, limit)
             .map_err(|error| LookupError::read(graph.file(), error))
     })
 }

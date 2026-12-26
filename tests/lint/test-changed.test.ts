@@ -79,6 +79,22 @@ describe("the table", () => {
     }
   });
 
+  test("a change of the tool list picks each test whose saved answers hold it", () => {
+    const file = "rust/cli/src/tools.json";
+    const tools = (JSON.parse(readFileSync(path.join(ROOT, file), "utf8")) as { name: string }[]).map((tool) => tool.name);
+    // Its texts are saved as a digest, so a file that names every tool is taken to hold the list.
+    const saved = readdirSync(path.join(ROOT, "tests", "fixtures"), { recursive: true, encoding: "utf8" })
+      .filter((name) => name.endsWith(".json"))
+      .map((name) => `tests/fixtures/${name.split(path.sep).join("/")}`)
+      .filter((name) => {
+        const text = readFileSync(path.join(ROOT, name), "utf8");
+        return tools.every((tool) => text.includes(tool));
+      });
+    const holders = [...select(saved, ROOT).tests.keys()];
+    expect(holders).toEqual(expect.arrayContaining(["native/graph-session", "native/mcp-parity"].map(unit)));
+    expect([...select([file], ROOT).tests.keys()]).toEqual(expect.arrayContaining(holders));
+  });
+
   test("a crate whose cargo tests need a language tool gets it, with no bun test picked", () => {
     const needs = (crate: string) => Object.entries(needsOf({ crates: new Set([crate]), tests: new Map(), untested: [] }, ROOT)).filter(([, wanted]) => wanted).map(([need]) => need);
     expect(needs("code-graph-build")).toEqual(["python"]);

@@ -26,7 +26,7 @@
     "name": "code_graph_find",
     "title": "Find code",
     "group": "planning",
-    "description": "Find where something lives: a symbol by name, a file or folder by its name or the end of its path (case ignored), or words in names, docs and summaries, each word also by its other endings (closing finds close). Exact matches come first, a settings key's full path and a file's name without extension included, then matches of every word, then of any word; in each, product code comes before test code. Use it when you know a name or a topic, instead of searching files. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "Find where something lives: a symbol by name, a file or folder by its name or the end of its path (case ignored), or words in names, docs and summaries, each word also by its other endings (closing finds close). Exact matches come first, a settings key's full path and a file's name without extension included. A half-typed name lists the names that start with it, then those that hold it, matches on the path alone last. Several words list matches of every word, then of any word, rare words before common ones; product code comes before test code. onlyCommonWords names the query's common words when each hit matches just one word of several, a common one: search again with a name or a rarer word. Use it when you know a name or a topic, instead of searching files. Returns JSON: ranked hits with kind, path and line, or, with no hit, the nearest names and what the graph did not read. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -394,7 +394,7 @@
     "name": "code_graph_tests_for",
     "title": "List the tests for a change",
     "group": "planning",
-    "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it when you have made a change, to pick the tests to run instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names; possibleTests lists apart the tests that only a possible (unproven) use leads to, left out when there are none; through marks a test that runs a script in its own process or reads the file as text, which is no call; when a symbol has no test, notFollowed names the test files that load a module by a path the graph could not follow, which may test it. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List the tests to run for a change: the tests that cover the named symbols directly or through their callers at any depth, over proven calls, each once, with the symbol it reaches and how many calls away. Use it when you have made a change, to pick the tests to run instead of running them all. Returns JSON: the symbols found, the tests nearest first, and the names that matched no single symbol, with candidates or nearest names; possibleTests lists apart the tests that only a possible (unproven) use leads to, up to limit, with possibleTestMore for how many more there are, each left out when there are none; through marks a test that runs a script in its own process or reads the file as text, which is no call; when a symbol has no test, notFollowed names the test files that load a module by a path the graph could not follow, which may test it. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -409,6 +409,12 @@
         "path": {
           "type": "string",
           "description": "The file of every symbol named, when several share a name."
+        },
+        "limit": {
+          "type": "integer",
+          "description": "The most possibleTests to list, 50 when left out; tests has no limit of its own.",
+          "minimum": 1,
+          "maximum": 500
         }
       },
       "required": [

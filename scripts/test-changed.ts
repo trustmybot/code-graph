@@ -14,11 +14,13 @@ import path from "node:path";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
 const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool"];
-const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
+const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
 const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
 /** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
+/** The tests whose saved answers hold the list of tools: a tool or a text of one changed in tools.json changes them. */
+const SAVED_TOOL_LIST = ["native/mcp-parity", "native/graph-session", "package-switch"];
 const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "python-bindings", "python-possible-bindings", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
@@ -47,7 +49,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/main": ["cli/cli", "native/cli-parity", "cli/diff-interrupt"],
   "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity", "cli/diff-interrupt"],
   "rust/cli/src/old_names": ["old-names"],
-  "rust/cli/src/tools.json": ["mcp/server", "native/mcp-parity"],
+  "rust/cli/src/tools.json": ["mcp/server", ...SAVED_TOOL_LIST],
 
   "rust/core": ["package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
   "rust/core/src/handle": ["native/graph-database", "graph-read-only"],
@@ -98,7 +100,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/linguist": ["linguist/detect-index", "native/file-choice"],
 
   "rust/read": ["native/lookup-symbol", "native/find", "native/text-lookups"],
-  "rust/read/src/answer_cap": ["native/answer-cap"],
+  "rust/read/src/answer_cap": ["native/answer-cap", "long-answers"],
   "rust/read/src/area_edges": ["area-edges", "native/area-edges", "type-only-imports"],
   "rust/read/src/area_list": ["native/knowledge"],
   "rust/read/src/areas": ["area-symbols", "native/rest-knowledge", "rust-test-marks", "test-code-from-areas"],
@@ -110,7 +112,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
   "rust/read/src/find": ["find-ranking", "native/find", "setting-order", "signature-search", "impact", "stylesheets"],
   "rust/read/src/graph": ["graph-read-only", "native/layer-reads"],
-  "rust/read/src/impact": ["impact", "native/impact", "type-uses", "python-possible-bindings"],
+  "rust/read/src/impact": ["impact", "native/impact", "long-answers", "type-uses", "python-possible-bindings"],
   "rust/read/src/language_counts": ["native/language-counts", "language-counts"],
   "rust/read/src/layer": ["native/layer-reads", "type-uses", ...SAVED_VERSION],
   "rust/read/src/map": ["native/project-map"],

@@ -1,5 +1,6 @@
 // capAnswer from the Rust addon (docs/RUST_MIGRATION.md, "Step 1: the read side"): for every answer
-// it gives exactly what capAnswer in the deleted src/mcp/answer-cap.ts gave, frozen in
+// it gives exactly what capAnswer in the deleted src/mcp/answer-cap.ts gave, but for a row that alone passes
+// the cap, whose own lists are cut, and an object no row of which fits, answered by its note; frozen in
 // tests/fixtures/expected/unit/native/answer-cap.json (tests/lib/frozen.ts), under the cap, just over it and far
 // over it, for JSON answers cut at an item or a string and for text answers cut at a line or a
 // character. Lengths count UTF-16 code units, so text outside the Basic Multilingual Plane is cut
@@ -107,13 +108,25 @@ describe("capAnswer from the Rust addon on JSON answers", () => {
     expect(alone[ANSWER_CUT_FIELD]).toStartWith('Answer cut to fit 600 characters: cut "items[0].body" after ');
   });
 
-  test("a page whose first item passes the cap however it is cut is answered empty, and one too long for that note falls back", () => {
+  test("a page whose first item is a list too long for the cap keeps it with its own rows cut, and a cap too small for any row gives the note alone", () => {
     const numbers = Array.from({ length: 400 }, (_, i) => i);
-    const skipped = JSON.parse(capParity("two lists of numbers at offset 3", JSON.stringify({ items: [numbers, numbers] }), ["offset"], 450, { offset: 3 })) as Record<string, unknown>;
+    const text = JSON.stringify({ items: [numbers, numbers] });
+    const cut = JSON.parse(capParity("two lists of numbers at offset 3", text, ["offset"], 450, { offset: 3 })) as { items: number[][]; nextOffset: number; answer_cut: string };
+    expect(cut.items).toHaveLength(1);
+    expect(cut.items[0]!.length).toBeGreaterThan(10);
+    expect(cut.nextOffset).toBe(4);
+    expect(cut.answer_cut).toContain('left out the last 1 of 2 items of "items" and the last ');
+    const tooSmall = JSON.parse(capParity("two lists of numbers at offset 3", text, ["offset"], 120, { offset: 3 })) as Record<string, unknown>;
+    expect(Object.keys(tooSmall)).toEqual([ANSWER_CUT_FIELD]);
+    expect(tooSmall[ANSWER_CUT_FIELD]).toStartWith("Answer cut to fit 120 characters: ");
+  });
+
+  test("a page whose first item passes the cap however it is cut is answered empty", () => {
+    const fields = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`field ${i}`, i]));
+    const skipped = JSON.parse(capParity("two items of many numbers at offset 3", JSON.stringify({ items: [fields, fields] }), ["offset"], 450, { offset: 3 })) as Record<string, unknown>;
     expect(skipped[ANSWER_CUT_FIELD]).toContain("the item at offset 3 alone passes the cap");
     expect(skipped.items).toEqual([]);
-    const tooSmall = capParity("two lists of numbers at offset 3", JSON.stringify({ items: [numbers, numbers] }), ["offset"], 120, { offset: 3 });
-    expect(tooSmall).toMatch(/Answer cut to fit 120 characters: left out the last \d+ of \d+ lines/);
+    expect(skipped.nextOffset).toBe(4);
   });
 
   test("an answer over the default cap names it with grouped digits", () => {

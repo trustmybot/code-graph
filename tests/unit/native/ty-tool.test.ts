@@ -142,8 +142,8 @@ function runs(text: string): string[] {
   return child.stdout.trim().split("\n");
 }
 
-/** Builds the repo in a process of its own, `env` over the test's, with ty's folder on the PATH; returns the graph's file and the build's stats. */
-function build(dir: string, commit: string, env: Record<string, string>, searchPath: string): { graph: string; stats: BuildStats } {
+/** Builds the repo in a process of its own, `env` over the test's, a variable undefined there left out, with ty's folder on the PATH; returns the graph's file and the build's stats. */
+function build(dir: string, commit: string, env: Record<string, string | undefined>, searchPath: string): { graph: string; stats: BuildStats } {
   const graph = path.join(dir, "..", `${path.basename(dir)}-${Object.keys(env).join("-") || "default"}.db`);
   const run: BuildRun = { repoDir: dir, commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: { searchPath, stateDir } satisfies CopyPlaces, native: graph, typescriptScript: TYPESCRIPT_SCRIPT };
   const child = spawnSync(process.execPath, [RUNNER, JSON.stringify(run)], {
@@ -509,6 +509,100 @@ describe("the environment chosen for the repo is the one ty reads", () => {
     const { note } = indexed("env-mute", mute);
     expect(note.split("Python environment")).toHaveLength(2);
     expect(note).toContain(`no Python environment found: the Python on the PATH (${path.join(mute, "python3")}) did not say where its packages are (it exited 3)`);
+  });
+});
+
+describe("a tool reads no installed package but those of the environment chosen, whatever the shell has set", () => {
+  /** `run` resolves only where a tool reads the installed `keeps`; `go` is New's or Old's by the Python version ty takes. */
+  const CODE = {
+    ".gitignore": "env*/\n",
+    "app.py": lines("from keeps import keep", "", "", "class App:", "    def run(self):", "        return 1", "", "", "def main():", "    keep(App()).run()"),
+    "version.py": lines("import sys", "", "", "class New:", "    def go(self):", "        return 1", "", "", "class Old:", "    def go(self):", "        return 2", "", "", "def pick():", "    if sys.version_info >= (3, 10):", "        return New()", "    return Old()", "", "", "def by_version():", "    pick().go()"),
+  };
+  const RUN = "main -> run:5";
+
+  /** A virtual environment of an old Python that holds `keeps`, whose interpreter answers with the package folders its shell gives it too; returns its package folder. */
+  function environment(dir: string): string {
+    const site = path.join(dir, "lib", "python3.8", "site-packages");
+    mkdirSync(path.join(site, "keeps"), { recursive: true });
+    mkdirSync(path.join(dir, "bin"));
+    writeFileSync(path.join(dir, "pyvenv.cfg"), "home = /usr/bin\nversion = 3.8.0\n");
+    writeFileSync(path.join(site, "keeps", "__init__.py"), lines("from typing import TypeVar", "", "T = TypeVar('T')", "", "", "def keep(x: T) -> T:", "    return x"));
+    writeFileSync(path.join(dir, "bin", "python3"), `#!/bin/sh\necho "{\\"path\\": [\\"$PYTHONPATH\\"], \\"prefix\\": \\"${dir}\\"}"\n`);
+    chmodSync(path.join(dir, "bin", "python3"), 0o755);
+    return site;
+  }
+
+  /** Each way a shell names packages, by what it sets; none of them for "nothing". */
+  function shells(name: string): Record<string, { env?: Record<string, string>; first?: string }> {
+    const dir = path.join(scratch, `${name}-shell`);
+    const site = environment(dir);
+    const settings = path.join(scratch, `${name}-settings`);
+    for (const folder of [path.join(settings, "ty"), path.join(settings, ".config", "ty")]) {
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(path.join(folder, "ty.toml"), `[environment]\nextra-paths = [${JSON.stringify(site)}]\n`);
+    }
+    return {
+      nothing: {},
+      VIRTUAL_ENV: { env: { VIRTUAL_ENV: dir } },
+      CONDA_PREFIX: { env: { CONDA_PREFIX: dir } },
+      PATH: { first: path.join(dir, "bin") },
+      PYTHONPATH: { env: { PYTHONPATH: site } },
+      XDG_CONFIG_HOME: { env: { XDG_CONFIG_HOME: settings } },
+      HOME: { env: { HOME: settings } },
+    };
+  }
+
+  /** The repo's calls and the layer's note as each shell has them, with the environments `tops` at the top of the repo. */
+  function inEachShell(name: string, tool: "ty" | "pyrefly", tops: string[], files: Record<string, string> = {}): { shell: string; calls: string[]; note: string }[] {
+    const dir = path.join(scratch, name);
+    const commit = gitRepo(dir, { ...CODE, ...files });
+    for (const top of tops) environment(path.join(dir, top));
+    const program = path.dirname(tool === "ty" ? ty : pyrefly());
+    return Object.entries(shells(name)).map(([shell, { env = {}, first }]) => {
+      const searchPath = [...(first ? [first] : []), program, "/usr/bin", "/bin"].join(path.delimiter);
+      const { graph } = build(dir, commit, { VIRTUAL_ENV: undefined, CONDA_PREFIX: undefined, PYTHONPATH: undefined, XDG_CONFIG_HOME: undefined, ...env, CODE_GRAPH_PYTHON_TOOL: tool }, searchPath);
+      return { shell, calls: typedCalls(graph), note: noteOf(graph) };
+    });
+  }
+
+  test.each(["ty", "pyrefly"] as const)("with two environments at the top of the repo, %s reads the packages of none, and its answers are the same in each shell", (tool) => {
+    const built = inEachShell(`two-${tool}`, tool, ["env1", "env2"]);
+    for (const { shell, calls, note } of built) {
+      expect({ shell, reads: calls.includes(RUN), calls }).toEqual({ shell, reads: false, calls: built[0]!.calls });
+      expect(note).toContain("calls into installed packages are left unresolved");
+    }
+    // The standard library is read, and ty takes its own default for the Python version, not an environment's.
+    if (tool === "ty") expect(built[0]!.calls.filter((call) => call.startsWith("by_version -> go:"))).toEqual(["by_version -> go:5"]);
+  });
+
+  test("with an environment chosen that lacks a package, ty does not take it from the shell", () => {
+    const built = inEachShell("one-ty", "ty", ["env1"]);
+    for (const { shell, calls } of built) expect({ shell, reads: calls.includes(RUN) }).toEqual({ shell, reads: true });
+    const dir = path.join(scratch, "one-ty");
+    rmSync(path.join(dir, "env1", "lib", "python3.8", "site-packages", "keeps"), { recursive: true });
+    const site = path.join(scratch, "one-ty-shell", "lib", "python3.8", "site-packages");
+    const commit = spawnSync("git", ["rev-parse", "HEAD"], { cwd: dir, encoding: "utf8" }).stdout.trim();
+    const { graph } = build(dir, commit, { PYTHONPATH: site, CODE_GRAPH_PYTHON_TOOL: "ty" }, [path.dirname(ty), "/usr/bin", "/bin"].join(path.delimiter));
+    expect(typedCalls(graph)).not.toContain(RUN);
+  });
+
+  test("the folders the Python on the PATH takes from PYTHONPATH are read, as that Python is the one chosen", () => {
+    const dir = path.join(scratch, "path-ty");
+    const commit = gitRepo(dir, CODE);
+    const chosen = path.join(scratch, "path-chosen");
+    const site = environment(path.join(scratch, "path-shell"));
+    rmSync(path.join(environment(chosen), "keeps"), { recursive: true });
+    const { graph } = build(dir, commit, { PYTHONPATH: site, CODE_GRAPH_PYTHON_TOOL: "ty" }, [path.join(chosen, "bin"), path.dirname(ty), "/usr/bin", "/bin"].join(path.delimiter));
+    expect(typedCalls(graph)).toContain(RUN);
+  });
+
+  test("an environment ty.toml names is not read when none is chosen, and the note says so", () => {
+    const named = path.join(scratch, "named");
+    environment(named);
+    const [built] = inEachShell("named-ty", "ty", ["env1", "env2"], { "ty.toml": `[environment]\npython = ${JSON.stringify(named)}\n` });
+    expect(built!.calls).not.toContain(RUN);
+    expect(built!.note).toContain(`the Python environment ty.toml names (${named}) is not read, as none is chosen for the repo`);
   });
 });
 

@@ -2005,19 +2005,56 @@ impl PythonTypes for TyTypes {
 /// script's `project-manager` settings may ask for, and which may install what they name.
 const SERVER_ENV: [(&str, &str); 1] = [("TY_UV", "off")];
 
-/// ty's settings: no diagnostics, return types inferred, and the folder of the environment chosen
-/// for the repo. ty takes the folder above an interpreter's `bin` for its environment, which the one
-/// above a link to it, or above a starter of another Python, is not; so it is given no interpreter.
-fn settings_of(given: Option<&Path>) -> Value {
-    let mut chosen = json!({});
-    if let Some(dir) = given {
-        chosen["python"] = json!(dir.to_string_lossy());
+/// The folder of packages of an environment that holds none, in the layout of a system's Python whose
+/// folders name no version: one with a version would have ty take that version for the repo's code.
+const NO_PACKAGES: &str = if cfg!(windows) {
+    "Lib/site-packages"
+} else {
+    "lib/python3/dist-packages"
+};
+
+/// Makes the folder of an environment that holds no package, which ty reads in place of what the
+/// shell would have it read.
+fn make_empty_environment(scratch: &Path) -> Result<PathBuf, String> {
+    let dir = scratch.join("no-packages");
+    std::fs::create_dir_all(dir.join(NO_PACKAGES))
+        .map_err(|e| format!("{} could not be made: {e}", dir.display()))?;
+    Ok(dir)
+}
+
+/// The variables by which the shell would have ty read more packages than the environment it is
+/// given, each naming the folder `empty` instead. `XDG_CONFIG_HOME`, else the home folder, and on
+/// Windows `APPDATA`, holds the user's own `ty.toml`, whose `extra-paths` ty adds to the repo's. ty
+/// reads `PYTHONPATH` itself: it stays when the Python on the PATH is `given`, which reports those
+/// folders among the ones it imports from.
+fn shell_env(
+    on_windows: bool,
+    (environment, given): (&Environment, Option<&Path>),
+    empty: &Path,
+) -> Vec<(&'static str, String)> {
+    let mut names = vec![if on_windows {
+        "APPDATA"
+    } else {
+        "XDG_CONFIG_HOME"
+    }];
+    if given.is_none() || !matches!(environment, Environment::Interpreter(_)) {
+        names.push("PYTHONPATH");
     }
+    let empty = empty.to_string_lossy();
+    names.into_iter().map(|n| (n, empty.to_string())).collect()
+}
+
+/// ty's settings: no diagnostics, return types inferred, and the folder of the environment to read,
+/// the one chosen for the repo or an empty one: given none, ty looks for one by `VIRTUAL_ENV`,
+/// `CONDA_PREFIX` and the PATH. ty takes the folder above an interpreter's `bin` for its environment,
+/// which the one above a link to it, or above a starter of another Python, is not; so it is given no
+/// interpreter.
+fn settings_of(python: &Path) -> Value {
     json!({
         "diagnosticMode": "off",
         "configuration": {
             "analysis": {"return-type-inference": RETURN_TYPE_INFERENCE},
-            "environment": chosen,
+            "environment": {"python": python.to_string_lossy()},
         },
     })
 }
@@ -2118,8 +2155,16 @@ fn not_taken_note(
 }
 
 /// Whether the environment a settings file names, a folder or an interpreter relative to the repo's
-/// root, is the one chosen, whose folder is `given`.
-fn is_chosen(named: &str, environment: &Environment, given: &Path, repo_dir: &Path) -> bool {
+/// root, is the one chosen, whose folder is `given`; never when there is none.
+fn is_chosen(
+    named: &str,
+    environment: &Environment,
+    given: Option<&Path>,
+    repo_dir: &Path,
+) -> bool {
+    let Some(given) = given else {
+        return false;
+    };
     let named = repo_dir.join(named);
     if matches!(environment, Environment::Interpreter(program) if Path::new(program) == named) {
         return true;
@@ -2172,7 +2217,9 @@ fn run_in(
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
     let root = folder.to_string_lossy().into_owned();
     let uri = file_uri(&root);
-    let settings = settings_of(given);
+    let empty = make_empty_environment(scratch)?;
+    let settings = settings_of(given.unwrap_or(&empty));
+    let shell = shell_env(cfg!(windows), (environment, given), &empty);
     // ty names a settings file it cannot take in its log alone.
     let log = scratch.join("ty.log");
     let start = {
@@ -2182,8 +2229,10 @@ fn run_in(
         options["logFile"] = json!(log.to_string_lossy());
         let first = rels.first().cloned();
         move || {
+            let shell = shell.iter().map(|(name, value)| (*name, value.as_str()));
+            let env: Vec<(&str, &str)> = SERVER_ENV.into_iter().chain(shell).collect();
             let mut lsp =
-                LanguageServer::start(TY, &program, &["server".to_string()], &folder, &SERVER_ENV)?;
+                LanguageServer::start(TY, &program, &["server".to_string()], &folder, &env)?;
             lsp.answer_configuration(settings.clone());
             match start_session(&mut lsp, &uri, &root, options.clone(), first.as_ref()) {
                 Ok(()) => Ok(lsp),
@@ -2207,12 +2256,15 @@ fn run_in(
             given,
         ));
     } else if let Some((name, text)) = &of_ty
-        && let Some(given) = given
         && let Some(named) = ty_environment(name, text)
         && !is_chosen(&named, environment, given, repo_dir)
     {
+        let why = match given {
+            Some(_) => "ty is given the one chosen for the repo",
+            None => "none is chosen for the repo",
+        };
         sink.note(&format!(
-            "the Python environment {name} names ({named}) is not read, as ty is given the one chosen for the repo"
+            "the Python environment {name} names ({named}) is not read, as {why}"
         ));
     }
     let server = Server::new(lsp, Box::new(start), format!("{root}/"), &rels, texts);
@@ -2746,15 +2798,36 @@ class Own:
 
     #[test]
     fn ty_runs_with_return_types_inferred_and_the_chosen_environments_folder() {
-        let settings = settings_of(Some(Path::new("/env")));
+        let settings = settings_of(Path::new("/env"));
         assert_eq!(
             settings["configuration"]["analysis"]["return-type-inference"],
             "always"
         );
         assert_eq!(settings["configuration"]["environment"]["python"], "/env");
-        let none = settings_of(None);
-        assert_eq!(none["configuration"]["environment"], json!({}));
         assert_eq!(settings["diagnosticMode"], "off");
+    }
+
+    #[test]
+    fn the_shells_folders_of_packages_reach_ty_only_with_the_python_on_the_path() {
+        // The folder of the user's own settings is another variable's on Windows.
+        for (on_windows, settings) in [(false, "XDG_CONFIG_HOME"), (true, "APPDATA")] {
+            let names = |environment: &Environment, given: Option<&str>| -> Vec<&str> {
+                let given = given.map(Path::new);
+                let env = shell_env(on_windows, (environment, given), Path::new("/none"));
+                assert!(env.iter().all(|(_, folder)| folder == "/none"));
+                env.into_iter().map(|(name, _)| name).collect()
+            };
+            let both = [settings, "PYTHONPATH"];
+            assert_eq!(names(&Environment::None(String::new()), None), both);
+            assert_eq!(
+                names(&Environment::Folder("/env".into()), Some("/env")),
+                both
+            );
+            let on_path = Environment::Interpreter("/bin/python3".to_string());
+            assert_eq!(names(&on_path, Some("/")), [settings]);
+            // One that did not say where its packages are is no environment.
+            assert_eq!(names(&on_path, None), both);
+        }
     }
 
     /// The answers' types of a repo with no `ty server` behind them: every question to ty is
@@ -3367,7 +3440,7 @@ class Other:
                 Environment::Folder(dir) => dir.clone(),
                 _ => repo.join("base"),
             };
-            is_chosen(named, environment, &given, &repo)
+            is_chosen(named, environment, Some(&given), &repo)
         };
         for named in [".venv", "./.venv/", ".venv/bin/python"] {
             assert!(chosen(named, &folder), "{named}");

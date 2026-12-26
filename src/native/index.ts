@@ -135,7 +135,7 @@ type NativeAddon = {
   projectMap(db: GraphArg, layer: string, options: MapOptions): MapResult;
   scope(db: GraphArg, layer: string, options: ScopeOptions): ScopeResult;
   impact(db: GraphArg, layer: string, name: string, options?: ImpactOptions): ImpactAnswer;
-  testsFor(db: GraphArg, layer: string, names: string[], path?: string): TestsForAnswer;
+  testsFor(db: GraphArg, layer: string, names: string[], path?: string, limit?: number): TestsForAnswer;
   callPaths(db: GraphArg, layer: string, from: string, to: string, maxDepth?: number, path?: string): PathAnswer;
   unresolvedCalls(db: GraphArg, layer: string, options?: UnresolvedOptions): UnresolvedCalls;
   deadCode(db: GraphArg, layer: string, options?: DeadCodeNativeOptions): DeadCodeAnswer;
@@ -341,8 +341,8 @@ export function impactNative(db: GraphArg, layer: string, name: string, options:
  * The tests to run for a change to the symbols `names` in `layer` of the graph `db`, opened
  * read-only: the Rust twin of `testsFor`, the names that resolve to no single symbol as misses.
  */
-export function testsForNative(db: GraphArg, layer: string, names: readonly string[], path?: string): TestsForAnswer {
-  return loadAddon().testsFor(db, layer, [...names], path);
+export function testsForNative(db: GraphArg, layer: string, names: readonly string[], path?: string, limit?: number): TestsForAnswer {
+  return loadAddon().testsFor(db, layer, [...names], path, limit);
 }
 
 /**

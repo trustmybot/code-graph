@@ -31,7 +31,8 @@ pub(crate) const FILE_READ_EDGE: &str = "reads_file";
 const WALK_EDGES: [&str; 4] = [IMPACT_EDGES[0], IMPACT_EDGES[1], IMPACT_EDGES[2], RUN_EDGE];
 /// The kinds of a symbol that can hold a function as a value: a table or map of functions.
 const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
-/// The callers one impact page lists when no limit is given: `IMPACT_LIMIT`.
+/// The callers one impact page lists, and the possible tests `tests_for` does, when no limit is
+/// given: `IMPACT_LIMIT`.
 const IMPACT_LIMIT: f64 = 50.0;
 /// The longest path, in calls, a path search looks for when no max depth is given: `PATH_MAX_DEPTH`.
 const PATH_MAX_DEPTH: f64 = 8.0;
@@ -142,7 +143,7 @@ pub struct CoveringTest {
 }
 
 /// A covering test with the symbol asked about: `CoveringTest & { symbol }`.
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct SymbolTest {
     pub test: String,
@@ -280,6 +281,9 @@ pub struct TestsForAnswer {
     /// The tests that reach a symbol only through a may edge, when there are any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub possible_tests: Vec<SymbolTest>,
+    /// How many of them the limit left out, when it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub possible_test_more: Option<f64>,
     pub misses: Vec<NameMiss>,
     /// When a symbol has no test and test files load a module the graph could not follow: those files.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1303,13 +1307,15 @@ fn add_symbol_tests(tests: &mut Ordered<String, SymbolTest>, found: &TestMap, no
 
 /// `testsFor(db, layer, names)`: the tests covering each named symbol directly or through its
 /// callers, once each at its least depth, with the symbol asked about; the names that resolved to
-/// no single symbol as misses; apart, the tests only a possible use leads to; each in the file `path` when given; and, when a symbol has no test, the test files whose loads could not
-/// be followed.
+/// no single symbol as misses; apart, the tests only a possible use leads to, the first `limit` of
+/// them (`IMPACT_LIMIT` when absent); each in the file `path` when given; and, when a symbol has no
+/// test, the test files whose loads could not be followed.
 pub fn tests_for(
     db: &Connection,
     layer: &str,
     names: &[String],
     path: Option<&str>,
+    limit: Option<f64>,
 ) -> rusqlite::Result<TestsForAnswer> {
     let mut symbols = Vec::new();
     let mut misses = Vec::new();
@@ -1349,10 +1355,13 @@ pub fn tests_for(
     } else {
         None
     };
+    let possible = by_depth(possible);
+    let (shown, more) = page(&possible, 0.0, limit.unwrap_or(IMPACT_LIMIT));
     Ok(TestsForAnswer {
         symbols,
         tests: by_depth(tests),
-        possible_tests: by_depth(possible),
+        possible_tests: shown.to_vec(),
+        possible_test_more: (more > 0.0).then_some(more),
         misses,
         not_followed,
     })

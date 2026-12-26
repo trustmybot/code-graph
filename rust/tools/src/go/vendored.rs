@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use super::{folders_of, sha256_hex};
+use super::{settings_folders, sha256_hex};
 use crate::contract::ToolInput;
 use crate::scratch::plain;
 
@@ -32,27 +32,23 @@ fn below(dir: &str, name: &str) -> String {
     }
 }
 
-/// The folders whose `vendor` folder the go command may read: the root when a go.work makes one
-/// workspace of the repo, else each with a go.mod that requires a module.
-fn vendoring_folders(
-    files: &[(String, String)],
-    read: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    if read("go.work").is_some() {
-        return vec![".".to_string()];
-    }
-    folders_of(files.iter().map(|(rel, _)| rel.as_str()))
+/// The folders, of those that may hold settings files, whose `vendor` folder the go command may read:
+/// each with a go.work, and each with a go.mod that requires a module. A module of a workspace reads
+/// its own only when the workspace cannot be loaded, which only the go command tells.
+fn vendoring_folders(folders: Vec<String>, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    let requires = |text: String| text.contains("require");
+    folders
         .into_iter()
-        .filter(|dir| read(&below(dir, "go.mod")).is_some_and(|text| text.contains("require")))
+        .filter(|dir| {
+            read(&below(dir, "go.work")).is_some()
+                || read(&below(dir, "go.mod")).is_some_and(requires)
+        })
         .collect()
 }
 
 /// The places of the folders that may vendor packages, for the layer's record.
-pub(super) fn places(
-    files: &[(String, String)],
-    read: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    vendoring_folders(files, read)
+pub(super) fn places(folders: Vec<String>, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    vendoring_folders(folders, read)
         .into_iter()
         .map(|dir| format!("{PLACE}{dir}"))
         .collect()
@@ -107,7 +103,7 @@ pub(super) fn lay_out(
         .map(|node| node.path.as_str())
         .chain(input.calls.iter().map(|call| call.path.as_str()))
         .collect();
-    for dir in vendoring_folders(&input.files, input.read) {
+    for dir in vendoring_folders(settings_folders(input), input.read) {
         let vendor = below(&dir, VENDOR);
         let folder = Folder::of(repo_dir, &dir);
         let committed: Vec<&(String, String)> = input
@@ -417,11 +413,11 @@ mod tests {
     }
 
     #[test]
-    fn go_places_are_the_modules_that_require_one_or_the_workspace() {
-        let files = pairs(&[("a/x.go", ""), ("b/c/y.go", "")]);
+    fn go_places_are_the_modules_that_require_one_and_the_workspaces() {
+        let folders = [".", "a", "b/c", "b"].map(str::to_string);
         let of = |held: &[(&str, &str)]| {
             let held = pairs(held);
-            places(&files, &|path| {
+            places(folders.to_vec(), &|path| {
                 Some(held.iter().find(|(file, _)| file == path)?.1.clone())
             })
         };
@@ -429,7 +425,7 @@ mod tests {
         assert_eq!(of(&modules), ["vendored:b"]);
         assert_eq!(
             of(&[&modules[..], &[("go.work", "")]].concat()),
-            ["vendored:."]
+            ["vendored:.", "vendored:b"]
         );
     }
 

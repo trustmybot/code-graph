@@ -345,7 +345,15 @@ pub fn find_lines(answer: &Value) -> Vec<String> {
         lines.extend(not_read_lines(answer));
         return lines;
     }
-    hits.iter().map(hit_line).collect()
+    let mut lines: Vec<String> = hits.iter().map(hit_line).collect();
+    let common = list(answer, "onlyCommonWords");
+    if !common.is_empty() {
+        lines.push(format!(
+            "Each of these hits matches just one word of the query, and one that much of the repo holds ({}): search again with a name or a rarer word.",
+            join(common, ", ")
+        ));
+    }
+    lines
 }
 
 /// A row's lines, `12, 15, 20 (+30 more)`, or `?` when none is known.
@@ -1573,8 +1581,19 @@ pub fn tests_for_lines(answer: &Value) -> Vec<String> {
     lines.extend(tests.iter().map(line));
     let possible = list(answer, "possibleTests");
     if !possible.is_empty() {
-        lines.push(format!("Possible tests ({}):", possible.len()));
+        let more = number(answer, "possibleTestMore");
+        let more = if more > 0.0 { more } else { 0.0 };
+        lines.push(format!(
+            "Possible tests ({}):",
+            number_text(possible.len() as f64 + more)
+        ));
         lines.extend(possible.iter().map(line));
+        if more > 0.0 {
+            lines.push(format!(
+                "  …and {} more; pass a higher --limit.",
+                number_text(more)
+            ));
+        }
     }
     lines.extend(not_followed_lines(answer, "a symbol with no test above"));
     lines

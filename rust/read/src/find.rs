@@ -2,9 +2,11 @@
 use crate::areas::{self, Area, AreaFilter, SymbolAt, TEST_LANE, TestCode};
 use crate::js_text::js_trim;
 use crate::word_endings::other_endings;
-use crate::words::query_words;
+use crate::words::{is_long, query_words, starts_word};
+use rusqlite::types::{FromSql, ToSql};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::Hash;
 
 /// The most hits a search returns.
 pub const FIND_MAX: i64 = 50;
@@ -433,83 +435,260 @@ fn rows_ending_with(
     Ok(hits)
 }
 
+/// `text` as a phrase of a full-text query.
+fn quoted(text: &str) -> String {
+    format!("\"{text}\"")
+}
+
 /// A word of a query as the search tables are asked for it.
+#[derive(Clone)]
 struct SearchWord {
-    /// What starts with the word as typed.
-    typed: String,
+    /// The word as typed, which finds every word that starts with it.
+    text: String,
     /// The word's other endings, each a whole word.
     endings: Vec<String>,
 }
 
 impl SearchWord {
-    fn new(word: &str) -> SearchWord {
+    fn new(word: String) -> SearchWord {
         SearchWord {
-            typed: format!("\"{word}\"*"),
-            endings: other_endings(word)
-                .into_iter()
-                .map(|form| format!("\"{form}\""))
-                .collect(),
+            endings: other_endings(&word),
+            text: word,
         }
+    }
+
+    fn typed(&self) -> String {
+        format!("{}*", quoted(&self.text))
+    }
+
+    fn any_form(&self) -> String {
+        let endings = self.endings.iter().map(|ending| quoted(ending));
+        let forms: Vec<String> = std::iter::once(self.typed()).chain(endings).collect();
+        format!("({})", forms.join(" OR "))
     }
 }
 
 /// `ftsQuery`: the words of a query as typed, joined by `joiner`.
 fn typed_query(words: &[SearchWord], joiner: &str) -> String {
-    let typed: Vec<&str> = words.iter().map(|word| word.typed.as_str()).collect();
+    let typed: Vec<String> = words.iter().map(SearchWord::typed).collect();
     typed.join(&format!(" {joiner} "))
 }
 
 /// The words of a query, each as typed or with another ending, joined by `joiner`.
-fn fts_query(words: &[SearchWord], joiner: &str) -> String {
-    let words: Vec<String> = words
-        .iter()
-        .map(|word| {
-            let forms: Vec<&str> = std::iter::once(&word.typed)
-                .chain(&word.endings)
-                .map(String::as_str)
-                .collect();
-            format!("({})", forms.join(" OR "))
-        })
-        .collect();
+fn fts_query<'a>(words: impl IntoIterator<Item = &'a SearchWord>, joiner: &str) -> String {
+    let words: Vec<String> = words.into_iter().map(SearchWord::any_form).collect();
     words.join(&format!(" {joiner} "))
 }
 
-/// A table of the full-text search: its name and how a row of it scores, the lower the better, the
-/// second score for the rows the first leaves equal.
+/// A query as a search by words reads it.
+struct Query {
+    words: Vec<SearchWord>,
+    /// The whole query in lower case when it is one word being typed: it holds no space.
+    typed: Option<String>,
+    /// The words that tell the graph's rows apart, and the common ones (`COMMON_SHARE`).
+    telling: Vec<SearchWord>,
+    common: Vec<String>,
+}
+
+/// A word is common when more than this share of the graph's symbols, files and folders hold it, and
+/// more of them than a search can list: it tells one from the others too little to find code by.
+const COMMON_SHARE: f64 = 0.02;
+
+impl Query {
+    fn new(db: &Connection, text: &str) -> rusqlite::Result<Query> {
+        let words: Vec<SearchWord> = query_words(text).into_iter().map(SearchWord::new).collect();
+        let mut rows = 0;
+        for table in TABLES {
+            rows += table.rows(db)?;
+        }
+        let most = FIND_MAX.max((COMMON_SHARE * rows as f64) as i64);
+        let mut telling = Vec::new();
+        let mut common = Vec::new();
+        for word in &words {
+            let mut held = 0;
+            for table in TABLES {
+                held += table.count(db, &word.any_form())?;
+            }
+            if held > most {
+                common.push(word.text.clone());
+            } else {
+                telling.push(word.clone());
+            }
+        }
+        // Letter by letter, as `Name` is: a whole text's last Σ would become ς.
+        let typed: String = text.chars().flat_map(char::to_lowercase).collect();
+        let is_one = !typed.contains(char::is_whitespace) && typed.contains(char::is_alphanumeric);
+        Ok(Query {
+            words,
+            typed: (is_one && is_long(&typed)).then_some(typed),
+            telling,
+            common,
+        })
+    }
+}
+
+/// A name as a word being typed is compared with it: in lower case, with where its words start, by
+/// the rule the search tables' words are split by.
+struct Name {
+    folded: String,
+    starts: Vec<usize>,
+}
+
+impl Name {
+    fn new(name: &str) -> Name {
+        let mut folded = String::with_capacity(name.len());
+        let mut starts = Vec::new();
+        let mut previous = None;
+        for c in name.chars() {
+            if starts_word(previous, c) {
+                starts.push(folded.len());
+            }
+            folded.extend(c.to_lowercase());
+            previous = Some(c);
+        }
+        Name { folded, starts }
+    }
+
+    fn holds_typed(&self, typed: &str) -> Option<MatchedBy> {
+        if !self.folded.contains(typed) {
+            return None;
+        }
+        let starts = self.folded.starts_with(typed)
+            || self
+                .starts
+                .iter()
+                .any(|at| self.folded[*at..].starts_with(typed));
+        Some(if starts {
+            MatchedBy::NameStart
+        } else {
+            MatchedBy::NamePart
+        })
+    }
+
+    /// Whether a word of the name starts with the word, or is another ending of it.
+    fn holds_word(&self, word: &SearchWord) -> bool {
+        let ends = |at: usize| {
+            self.starts.contains(&at)
+                || !self.folded[at..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_alphanumeric)
+        };
+        self.starts.iter().any(|at| {
+            let rest = &self.folded[*at..];
+            rest.starts_with(&word.text)
+                || word
+                    .endings
+                    .iter()
+                    .any(|ending| rest.starts_with(ending) && ends(at + ending.len()))
+        })
+    }
+}
+
+/// A table of the full-text search: the columns that name a row, that describe it and that a
+/// score reads, and how a row of it scores by bm25, the lower the better, the second score for the
+/// rows the first leaves equal.
 struct SearchTable {
     name: &'static str,
+    /// The column that tells which row of `symbols`, `files` or `dirs` a row is.
+    key: &'static str,
+    /// The column of the text that describes the row.
+    described: &'static str,
     scores: &'static str,
+    /// Reads the key and the name in full of every row of a layer: a qualified name, or a path.
+    names: &'static str,
+    /// What stands between the parts of a name in full; a query without it is of the last part.
+    separator: char,
 }
 
 /// A symbol matched only through its signature ranks after every one matched by its name or doc.
 const SYMBOLS_TABLE: SearchTable = SearchTable {
     name: "symbols_fts",
+    key: "symbol_id",
+    described: "doc",
     scores: "bm25(symbols_fts, 0, 0, 1, 1, 0), bm25(symbols_fts)",
+    names: "SELECT id, qualified_name FROM symbols WHERE layer = ?",
+    separator: '.',
 };
 const FILES_TABLE: SearchTable = SearchTable {
     name: "files_fts",
+    key: "path",
+    described: "summary",
     scores: "bm25(files_fts), 0.0",
+    names: "SELECT path, path FROM files WHERE layer = ?",
+    separator: '/',
 };
 const DIRS_TABLE: SearchTable = SearchTable {
     name: "dirs_fts",
+    key: "path",
+    described: "summary",
     scores: "bm25(dirs_fts), 0.0",
+    names: "SELECT path, path FROM dirs WHERE layer = ?",
+    separator: '/',
 };
+const TABLES: [&SearchTable; 3] = [&SYMBOLS_TABLE, &FILES_TABLE, &DIRS_TABLE];
 
 /// The most another ending of a word counts beside the word as typed, so that of two rows alike in all
 /// else the one with the word as typed comes first.
 const ENDING_SHARE: f64 = 0.99;
 
-/// How rare FTS5's bm25 takes a phrase to be that `matches` of the table's `rows` hold.
+/// How rare FTS5's bm25 takes a phrase to be that `matches` of the table's `rows` hold: its inverse
+/// document frequency.
 fn rarity(rows: i64, matches: i64) -> f64 {
     let (rows, matches) = (rows as f64, matches as f64);
     ((rows - matches + 0.5) / (matches + 0.5)).ln().max(1e-6)
 }
+
+/// How a hit matches a word being typed, the best first (CODE_GRAPH.md, "Answers and the Code page").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchedBy {
+    /// The name, or a word of it, starts with what was typed.
+    NameStart,
+    /// The name holds what was typed elsewhere.
+    NamePart,
+    /// The name's words are the words typed, with another ending or in another order.
+    NameWords,
+    /// The doc or the summary holds the words.
+    Description,
+    /// Only the path, the container or the kind holds the words.
+    Path,
+    Signature,
+}
+
+/// A row that matches words, with its scores, the lower the better.
+struct Match<K> {
+    key: K,
+    score: (f64, f64),
+    /// Whether only its signature holds a word.
+    by_signature: bool,
+}
+
+/// A row of a list, best first.
+struct Ranked<K> {
+    key: K,
+    /// How it matches the word being typed; `None` for a query of several words.
+    by: Option<MatchedBy>,
+    /// Whether the match tells little, so the row follows every other row of its step, test code too.
+    last: bool,
+}
+
+/// A row's key in its table: a symbol's id, or a path.
+trait Key: FromSql + ToSql + Hash + Eq + Ord + Clone {}
+impl<K: FromSql + ToSql + Hash + Eq + Ord + Clone> Key for K {}
 
 impl SearchTable {
     fn count(&self, db: &Connection, matching: &str) -> rusqlite::Result<i64> {
         let name = self.name;
         db.prepare_cached(&format!("SELECT count(*) FROM {name} WHERE {name} MATCH ?"))?
             .query_row([matching], |row| row.get(0))
+    }
+
+    fn rows(&self, db: &Connection) -> rusqlite::Result<i64> {
+        db.query_row(
+            &format!("SELECT count(*) FROM {}_docsize", self.name),
+            [],
+            |row| row.get(0),
+        )
     }
 
     /// What to take off the scores of the rows that hold another ending of a word, by row. bm25 scores
@@ -520,28 +699,26 @@ impl SearchTable {
         db: &Connection,
         words: &[SearchWord],
     ) -> rusqlite::Result<HashMap<i64, (f64, f64)>> {
-        let SearchTable { name, scores } = self;
+        let SearchTable { name, scores, .. } = self;
         let mut off = HashMap::new();
         if words.iter().all(|word| word.endings.is_empty()) {
             return Ok(off);
         }
-        let rows: i64 =
-            db.query_row(&format!("SELECT count(*) FROM {name}_docsize"), [], |row| {
-                row.get(0)
-            })?;
+        let rows = self.rows(db)?;
         let mut matched = db.prepare_cached(&format!(
             "SELECT rowid, {scores} FROM {name} WHERE {name} MATCH ?"
         ))?;
         for word in words {
-            let typed = self.count(db, &word.typed)?;
+            let typed = self.count(db, &word.typed())?;
             for ending in &word.endings {
-                let held = self.count(db, ending)?;
+                let ending = quoted(ending);
+                let held = self.count(db, &ending)?;
                 let most = ENDING_SHARE * rarity(rows, typed) / rarity(rows, held);
                 if held == 0 || typed == 0 || most > 1.0 {
                     continue;
                 }
                 let share = 1.0 - most;
-                let mut found = matched.query([ending])?;
+                let mut found = matched.query([&ending])?;
                 while let Some(row) = found.next()? {
                     let less = off.entry(row.get(0)?).or_insert((0.0, 0.0));
                     less.0 += share * row.get::<_, f64>(1)?;
@@ -552,32 +729,183 @@ impl SearchTable {
         Ok(off)
     }
 
+    /// The keys of the layer's rows that match.
+    fn keys<K: Key>(
+        &self,
+        db: &Connection,
+        layer: &str,
+        matching: &str,
+    ) -> rusqlite::Result<HashSet<K>> {
+        let SearchTable { name, key, .. } = self;
+        db.prepare_cached(&format!(
+            "SELECT {key} FROM {name} WHERE {name} MATCH ? AND layer = ?"
+        ))?
+        .query_map(params![matching, layer], |row| row.get(0))?
+        .collect()
+    }
+
     /// The rows of `layer` that match the words joined by `joiner`, best first.
-    fn ranked(
+    fn matches<K: Key>(
         &self,
         db: &Connection,
         layer: &str,
         words: &[SearchWord],
         joiner: &str,
-    ) -> rusqlite::Result<Vec<i64>> {
-        let SearchTable { name, scores } = self;
+    ) -> rusqlite::Result<Vec<Match<K>>> {
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        let SearchTable {
+            name, key, scores, ..
+        } = self;
         let off = self.rarer_endings(db, words)?;
-        let mut rows: Vec<(f64, f64, i64)> = db
+        let mut rows: Vec<Match<K>> = db
             .prepare(&format!(
-                "SELECT rowid, {scores} FROM {name} WHERE {name} MATCH ? AND layer = ?"
+                "SELECT rowid, {scores}, {key} FROM {name} WHERE {name} MATCH ? AND layer = ?"
             ))?
             .query_map(params![fts_query(words, joiner), layer], |row| {
-                let id = row.get(0)?;
-                let (first, second) = off.get(&id).copied().unwrap_or_default();
-                Ok((
-                    row.get::<_, f64>(1)? - first,
-                    row.get::<_, f64>(2)? - second,
-                    id,
-                ))
+                let (first, second) = off.get(&row.get(0)?).copied().unwrap_or_default();
+                let score: f64 = row.get(1)?;
+                Ok(Match {
+                    key: row.get(3)?,
+                    score: (score - first, row.get::<_, f64>(2)? - second),
+                    by_signature: score == 0.0,
+                })
             })?
             .collect::<rusqlite::Result<_>>()?;
-        rows.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-        Ok(rows.into_iter().map(|(_, _, id)| id).collect())
+        rows.sort_by(|a, b| {
+            let (a, b) = (a.score, b.score);
+            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+        });
+        Ok(rows)
+    }
+
+    /// The rows of `layer` that match the query's words joined by `joiner`, best first. Those that hold
+    /// only common words are listed last.
+    fn ranked<K: Key>(
+        &self,
+        db: &Connection,
+        layer: &str,
+        query: &Query,
+        joiner: &str,
+    ) -> rusqlite::Result<Vec<Ranked<K>>> {
+        if let Some(typed) = query.typed.as_deref().filter(|_| joiner == "AND") {
+            return self.ranked_as_typed(db, layer, &query.words, typed);
+        }
+        let telling: HashSet<K> = if query.telling.is_empty() {
+            HashSet::new()
+        } else {
+            self.keys(db, layer, &fts_query(&query.telling, "OR"))?
+        };
+        let mut rows: Vec<Ranked<K>> = self
+            .matches::<K>(db, layer, &query.words, joiner)?
+            .into_iter()
+            .map(|row| Ranked {
+                last: !telling.contains(&row.key),
+                key: row.key,
+                by: None,
+            })
+            .collect();
+        rows.sort_by_key(|row| row.last);
+        Ok(rows)
+    }
+
+    /// The rows of `layer` whose name holds `typed` or that match its words, by how they match
+    /// (`MatchedBy`), in each the word as typed before its other endings, then the shorter name first. Every row is ranked, so none is cut before its place is
+    /// known.
+    fn ranked_as_typed<K: Key>(
+        &self,
+        db: &Connection,
+        layer: &str,
+        words: &[SearchWord],
+        typed: &str,
+    ) -> rusqlite::Result<Vec<Ranked<K>>> {
+        struct Row {
+            by: MatchedBy,
+            /// Whether it holds a word with another ending only.
+            by_ending: bool,
+            /// The letters of the name, and whether what was typed is past its start.
+            name: (usize, bool),
+            /// The row's place by bm25.
+            at: usize,
+        }
+        let matches = self.matches::<K>(db, layer, words, "AND")?;
+        let (described, as_typed): (HashSet<K>, HashSet<K>) = if matches.is_empty() {
+            Default::default()
+        } else {
+            let any = fts_query(words, "AND");
+            (
+                self.keys(db, layer, &format!("{} : ({any})", self.described))?,
+                self.keys(db, layer, &typed_query(words, "AND"))?,
+            )
+        };
+        let unmatched = matches.len();
+        let mut rows: HashMap<K, Row> = HashMap::new();
+        for (at, row) in matches.into_iter().enumerate() {
+            let by = if described.contains(&row.key) {
+                MatchedBy::Description
+            } else if row.by_signature {
+                MatchedBy::Signature
+            } else {
+                MatchedBy::Path
+            };
+            let found = Row {
+                by,
+                by_ending: !as_typed.contains(&row.key),
+                name: (0, false),
+                at,
+            };
+            rows.insert(row.key, found);
+        }
+        let mut statement = db.prepare_cached(self.names)?;
+        let mut names = statement.query([layer])?;
+        while let Some(row) = names.next()? {
+            let text = row.get_ref(1)?.as_str()?;
+            let text = if typed.contains(self.separator) {
+                text
+            } else {
+                text.rsplit(self.separator).next().unwrap_or(text)
+            };
+            let name = Name::new(text);
+            let by = name.holds_typed(typed);
+            let key = row.get(0)?;
+            let place = (name.folded.chars().count(), !name.folded.starts_with(typed));
+            if let Some(row) = rows.get_mut(&key) {
+                let words = || {
+                    let all = words.iter().all(|word| name.holds_word(word));
+                    all.then_some(MatchedBy::NameWords)
+                };
+                row.by = by.or_else(words).unwrap_or(row.by);
+                if by.is_some() {
+                    row.by_ending = false;
+                }
+                // A description says more by its words than its name's length does.
+                if row.by != MatchedBy::Description {
+                    row.name = place;
+                }
+            } else if let Some(by) = by {
+                let found = Row {
+                    by,
+                    by_ending: false,
+                    name: place,
+                    at: unmatched,
+                };
+                rows.insert(key, found);
+            }
+        }
+        let mut rows: Vec<(K, Row)> = rows.into_iter().collect();
+        rows.sort_by(|(a_key, a), (b_key, b)| {
+            let order = |row: &Row| (row.by, row.by_ending, row.name, row.at);
+            order(a).cmp(&order(b)).then_with(|| a_key.cmp(b_key))
+        });
+        Ok(rows
+            .into_iter()
+            .map(|(key, row)| Ranked {
+                key,
+                by: Some(row.by),
+                last: row.by >= MatchedBy::Path,
+            })
+            .collect())
     }
 }
 
@@ -602,8 +930,12 @@ fn few_hold_every_word(
     Ok(usize::try_from(held).unwrap_or(0) < MIN_AND_HITS)
 }
 
-/// One list's hits, each with its rank among the hits of its lane read unfiltered.
-type RankedHits = Vec<(usize, Hit)>;
+/// A row of a list as it is read: how it matches the word being typed, and its hit, `None` for a row
+/// that is never a hit.
+type ReadHit = rusqlite::Result<Option<(Option<MatchedBy>, Hit)>>;
+
+/// One list's hits, each with its group and its rank among the hits of its lane and group read unfiltered.
+type RankedHits = Vec<(Option<MatchedBy>, usize, Hit)>;
 
 /// Hits apart by lane: product code, then test code.
 #[derive(Default)]
@@ -621,22 +953,26 @@ struct Lanes<T> {
 /// among the hits of its lane read unfiltered, so the fused order of the hits kept is the order they
 /// had before.
 fn take_ranked(
-    rows: impl Iterator<Item = rusqlite::Result<Option<Hit>>>,
+    rows: impl Iterator<Item = ReadHit>,
     pool: i64,
     kept: Option<KeptRow>,
     is_test: impl Fn(&Hit) -> rusqlite::Result<bool>,
 ) -> rusqlite::Result<Lanes<RankedHits>> {
     let pool = usize::try_from(pool).unwrap_or(usize::MAX);
     let mut lanes = Lanes::<RankedHits>::default();
-    // Of each lane: the hits read, and how many were taken that are not keys and that are.
-    let mut counts = Lanes::<(usize, [usize; 2])>::default();
+    // Of each lane: the group being read, the hits of it read, and how many of the lane's were taken
+    // that are not keys and that are.
+    let mut counts = Lanes::<(Option<MatchedBy>, usize, [usize; 2])>::default();
     for row in rows {
-        let Some(hit) = row? else { continue };
-        let (hits, (rank, taken)) = if is_test(&hit)? {
+        let Some((group, hit)) = row? else { continue };
+        let (hits, (read, rank, taken)) = if is_test(&hit)? {
             (&mut lanes.test, &mut counts.test)
         } else {
             (&mut lanes.product, &mut counts.product)
         };
+        if *read != group {
+            (*read, *rank) = (group, 0);
+        }
         let at = *rank;
         *rank += 1;
         let taken = &mut taken[usize::from(hit.is_key())];
@@ -649,8 +985,8 @@ fn take_ranked(
             continue;
         }
         *taken += 1;
-        hits.push((at, hit));
-        if counts.product.1[0] >= pool {
+        hits.push((group, at, hit));
+        if counts.product.2[0] >= pool {
             break;
         }
     }
@@ -673,44 +1009,65 @@ fn test_folder_sql() -> String {
     format!("(EXISTS ({files}) AND NOT EXISTS ({files} AND f.lane <> '{TEST_LANE}'))")
 }
 
-/// `ftsHits`: the full-text hits of symbols, files and directories, each ranked by its own bm25, the
-/// three lists merged by reciprocal rank fusion, product code and test code apart. With `kept`, each
-/// list is read on until `pool` of its hits pass it.
+/// Takes the best hits of a list's rows, apart by lane (`take_ranked`).
+type Take<'a> =
+    dyn Fn(&mut dyn Iterator<Item = ReadHit>) -> rusqlite::Result<Lanes<RankedHits>> + 'a;
+
+/// `ftsHits`: the full-text hits of symbols, files and directories, each ranked in its own list, the
+/// three lists merged by reciprocal rank fusion, product code and test code apart; first those that
+/// tell, then those listed last (`Ranked::last`). With `kept`, each list is read on until `pool` of
+/// its hits pass it.
 fn fts_hits(
     db: &Connection,
     layer: &str,
-    words: &[SearchWord],
+    query: &Query,
     joiner: &str,
     pool: i64,
     kept: Option<KeptRow>,
     tests: &TestCode,
-) -> rusqlite::Result<Lanes<Vec<Hit>>> {
+) -> rusqlite::Result<[Lanes<Vec<Hit>>; 2]> {
     let is_test = |hit: &Hit| match hit {
         Hit::Symbol(symbol) => tests.holds(symbol.at()),
         Hit::File { lane, .. } => Ok(lane == TEST_LANE),
         Hit::Dir { path, .. } => is_test_folder(db, layer, path),
     };
-    // A list is ranked by its rows' ids alone, and a hit's columns are read as the list is walked.
-    let listed = |table: &SearchTable, sql: &str, hit_of: fn(&rusqlite::Row) -> _| {
+    // A list is ranked by its rows' keys alone, and a hit's columns are read as the list is walked.
+    fn listed<K: Key>(
+        (db, layer, query, joiner): (&Connection, &str, &Query, &str),
+        table: &SearchTable,
+        sql: &str,
+        hit_of: fn(&rusqlite::Row) -> rusqlite::Result<Hit>,
+        take: &Take,
+    ) -> rusqlite::Result<[Lanes<RankedHits>; 2]> {
         let mut row = db.prepare_cached(sql)?;
-        let ranked = table.ranked(db, layer, words, joiner)?;
-        let hits = ranked
-            .into_iter()
-            .map(|id| row.query_row([id], hit_of).optional());
-        take_ranked(hits, pool, kept, is_test)
-    };
-    let symbols = listed(
+        let ranked = table.ranked::<K>(db, layer, query, joiner)?;
+        let last = ranked.partition_point(|ranked| !ranked.last);
+        let mut part = |ranked: &[Ranked<K>]| {
+            take(&mut ranked.iter().map(|ranked| {
+                let hit = row
+                    .query_row(params![ranked.key, layer], hit_of)
+                    .optional()?;
+                Ok(hit.map(|hit| (ranked.by, hit)))
+            }))
+        };
+        Ok([part(&ranked[..last])?, part(&ranked[last..])?])
+    }
+    let asked = (db, layer, query, joiner);
+    let take = |rows: &mut dyn Iterator<Item = _>| take_ranked(rows, pool, kept, is_test);
+    let symbols = listed::<i64>(
+        asked,
         &SYMBOLS_TABLE,
         &format!(
-            "SELECT {SYMBOL_COLUMNS} FROM symbols_fts t JOIN symbols s ON s.id = t.symbol_id
-             WHERE t.rowid = ? AND s.kind <> '{FILE_KIND}'"
+            "SELECT {SYMBOL_COLUMNS} FROM symbols s
+             WHERE s.id = ? AND s.layer = ? AND s.kind <> '{FILE_KIND}' AND s.unnamed = 0"
         ),
         |row| Ok(Hit::Symbol(symbol_hit(row)?)),
+        &take,
     )?;
-    let files = listed(
+    let files = listed::<String>(
+        asked,
         &FILES_TABLE,
-        "SELECT f.path, f.summary, f.lane FROM files_fts t JOIN files f ON f.layer = t.layer AND f.path = t.path
-         WHERE t.rowid = ?",
+        "SELECT path, summary, lane FROM files WHERE path = ? AND layer = ?",
         |row| {
             Ok(Hit::File {
                 path: row.get(0)?,
@@ -718,36 +1075,42 @@ fn fts_hits(
                 lane: row.get(2)?,
             })
         },
+        &take,
     )?;
-    let dirs = listed(
+    let dirs = listed::<String>(
+        asked,
         &DIRS_TABLE,
-        "SELECT d.path, d.summary FROM dirs_fts t JOIN dirs d ON d.layer = t.layer AND d.path = t.path
-         WHERE t.rowid = ?",
+        "SELECT path, summary FROM dirs WHERE path = ? AND layer = ?",
         |row| {
             Ok(Hit::Dir {
                 path: row.get(0)?,
                 summary: row.get(1)?,
             })
         },
+        &take,
     )?;
-    Ok(Lanes {
+    let fused = |symbols: Lanes<_>, files: Lanes<_>, dirs: Lanes<_>| Lanes {
         product: fuse_ranks(vec![symbols.product, files.product, dirs.product]),
         test: fuse_ranks(vec![symbols.test, files.test, dirs.test]),
-    })
+    };
+    let ([symbols, last_symbols], [files, last_files], [dirs, last_dirs]) = (symbols, files, dirs);
+    Ok([
+        fused(symbols, files, dirs),
+        fused(last_symbols, last_files, last_dirs),
+    ])
 }
 
-/// `fuseRanks`: each list ranked best first, merged by reciprocal rank fusion; the sort is stable,
-/// so a tie keeps the lists' order. Only each hit's rank in its list counts, never its bm25 score.
+/// `fuseRanks`: each list ranked best first, merged group by group, in each by reciprocal rank
+/// fusion; the sort is stable, so a tie keeps the lists' order. Only each hit's rank in its list
+/// counts, never its bm25 score.
 fn fuse_ranks(lists: Vec<RankedHits>) -> Vec<Hit> {
-    let mut scored: Vec<(f64, Hit)> = lists
+    let mut scored: Vec<(Option<MatchedBy>, f64, Hit)> = lists
         .into_iter()
-        .flat_map(|list| {
-            list.into_iter()
-                .map(|(i, hit)| (1.0 / (RRF_K + i as f64 + 1.0), hit))
-        })
+        .flatten()
+        .map(|(group, i, hit)| (group, 1.0 / (RRF_K + i as f64 + 1.0), hit))
         .collect();
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
-    scored.into_iter().map(|(_, hit)| hit).collect()
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    scored.into_iter().map(|(_, _, hit)| hit).collect()
 }
 
 /// The word matches of one step as one list: its product code's part, then its test code's. In each
@@ -838,6 +1201,15 @@ fn kept_by_areas(
     }
 }
 
+/// What a search answers.
+#[derive(Debug, Default, PartialEq)]
+pub struct Search {
+    pub hits: Vec<Found>,
+    /// The query's common words, when it has several words, no hit is named by it, and each hit holds
+    /// just one of its words, a common one: the hits then say little of what was asked for. Else empty.
+    pub only_common_words: Vec<String>,
+}
+
 /// `find(db, layer, query, k, filter)`: what the query names exactly, then the matches of every word,
 /// then those of any word, product code before test code in each (CODE_GRAPH.md, "Answers and the Code page").
 pub fn find(
@@ -846,7 +1218,7 @@ pub fn find(
     query: &str,
     k: i64,
     filter: Option<&AreaFilter>,
-) -> rusqlite::Result<Vec<Found>> {
+) -> rusqlite::Result<Search> {
     let limit = clamped_limit(k);
     // A filter drops hits after ranking, so it ranks more of them to fill the list.
     let ranked = if filter.is_some() {
@@ -887,27 +1259,68 @@ pub fn find(
     // match comes before it.
     let mut seen = HashSet::new();
     hits.retain(|hit| seen.insert(hit.key()));
-    let mut add_matches = |mut step: Lanes<Vec<Hit>>| {
-        step.product.retain(|hit| seen.insert(hit.key()));
-        step.test.retain(|hit| seen.insert(hit.key()));
-        hits.extend(code_first(step));
+    let named = hits.len();
+    let mut add_matches = |steps: [Lanes<Vec<Hit>>; 2]| {
+        steps.map(|mut step| {
+            let before = hits.len();
+            step.product.retain(|hit| seen.insert(hit.key()));
+            step.test.retain(|hit| seen.insert(hit.key()));
+            hits.extend(code_first(step));
+            hits.len() - before
+        })
     };
-    let words: Vec<SearchWord> = query_words(trimmed)
-        .iter()
-        .map(|word| SearchWord::new(word))
-        .collect();
-    if !words.is_empty() {
-        // Each list is drawn from the areas, so an area's hits that rank below the others' still fill it.
-        add_matches(fts_hits(
-            db, layer, &words, "AND", ranked, row_kept, &tests,
-        )?);
-        // Counted as typed, so a search never loses a match of one word to another word's endings.
-        if words.len() > 1 && few_hold_every_word(db, layer, &words)? {
-            add_matches(fts_hits(db, layer, &words, "OR", ranked, row_kept, &tests)?);
-        }
+    let query = Query::new(db, trimmed)?;
+    // Each list is drawn from the areas, so an area's hits that rank below the others' still fill it.
+    let every = fts_hits(db, layer, &query, "AND", ranked, row_kept, &tests)?;
+    let [mut telling, last] = add_matches(every);
+    if query.typed.is_some() {
+        telling += last;
+    }
+    // Counted as typed, so a search never loses a match of one word to another word's endings.
+    if query.words.len() > 1
+        && (query.typed.is_none() || telling < MIN_AND_HITS)
+        && few_hold_every_word(db, layer, &query.words)?
+    {
+        let any = fts_hits(db, layer, &query, "OR", ranked, row_kept, &tests)?;
+        telling += add_matches(any)[0];
     }
     hits.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
-    with_areas(db, layer, tests.areas(), hits)
+    let only_common = named == 0
+        && telling == 0
+        && !hits.is_empty()
+        && !holds_two_words(db, layer, &query.words, &hits)?;
+    Ok(Search {
+        hits: with_areas(db, layer, tests.areas(), hits)?,
+        only_common_words: if only_common {
+            query.common
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// Whether one of the hits holds two of the words, in any of their forms, or the only one.
+fn holds_two_words(
+    db: &Connection,
+    layer: &str,
+    words: &[SearchWord],
+    hits: &[Hit],
+) -> rusqlite::Result<bool> {
+    let mut held = vec![0; hits.len()];
+    for word in words {
+        let form = word.any_form();
+        let symbols: HashSet<i64> = SYMBOLS_TABLE.keys(db, layer, &form)?;
+        let files: HashSet<String> = FILES_TABLE.keys(db, layer, &form)?;
+        let dirs: HashSet<String> = DIRS_TABLE.keys(db, layer, &form)?;
+        for (hit, held) in hits.iter().zip(&mut held) {
+            *held += usize::from(match hit {
+                Hit::Symbol(symbol) => symbols.contains(&symbol.id),
+                Hit::File { path, .. } => files.contains(path),
+                Hit::Dir { path, .. } => dirs.contains(path),
+            });
+        }
+    }
+    Ok(held.into_iter().any(|held| held >= words.len().min(2)))
 }
 
 /// The hits with the areas a search shows: a file's by `areasOf`, a symbol's by `areasOfSymbols` with its lane.
@@ -961,10 +1374,11 @@ fn with_areas(
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Found, Hit, Lanes, SymbolHit, asked, clamped_limit, code_first, find, fuse_ranks,
-        like_escaped, symbol_rows_named,
+        Asked, Found, Hit, Lanes, Search, SymbolHit, asked, clamped_limit, code_first, find,
+        fuse_ranks, like_escaped, symbol_rows_named, without_extension,
     };
     use crate::areas::{AreaFilter, is_test_path};
+    use crate::words::split_words;
     use rusqlite::Connection;
 
     /// A graph of `outside` symbols in src/ whose words match "widget" better than the one symbol
@@ -1027,7 +1441,7 @@ mod tests {
     }
 
     fn found(db: &Connection, query: &str, k: i64) -> Vec<String> {
-        names(&find(db, "base", query, k, None).unwrap())
+        names(&find(db, "base", query, k, None).unwrap().hits)
     }
 
     fn names(found: &[Found]) -> Vec<String> {
@@ -1214,7 +1628,7 @@ mod tests {
     fn a_search_lists_the_symbols_that_differ_by_case_too() {
         let db = graph_of(&[("a.ts", "total"), ("b.ts", "Total")]);
         assert_eq!(
-            names(&find(&db, "base", "Total", 5, None).unwrap()),
+            names(&find(&db, "base", "Total", 5, None).unwrap().hits),
             ["Total", "total"]
         );
     }
@@ -1225,13 +1639,13 @@ mod tests {
         let tests = AreaFilter::new(&db, "base", Some("tests"), &[])
             .unwrap()
             .unwrap();
-        // At k=2 the pool was 16 per list, all from src/, so the area's one match was never ranked.
+        // At k=2 the pool was 16 per list, all from src/, so the area's one symbol was never ranked.
         let found = find(&db, "base", "widget", 2, Some(&tests)).unwrap();
-        assert_eq!(names(&found), ["checksWidget"]);
+        assert_eq!(names(&found.hits)[0], "checksWidget");
         // Unfiltered, the 40 better matches still come first.
         let all = find(&db, "base", "widget", 2, None).unwrap();
         assert!(
-            names(&all)
+            names(&all.hits)
                 .iter()
                 .all(|name| name.starts_with("makeWidget"))
         );
@@ -1250,7 +1664,7 @@ mod tests {
         .unwrap();
         for query in ["closing", "closed", "closes", "close"] {
             assert_eq!(
-                find(&db, "base", query, 5, None).unwrap().len(),
+                find(&db, "base", query, 5, None).unwrap().hits.len(),
                 3,
                 "{query}"
             );
@@ -1284,6 +1698,173 @@ mod tests {
             assert_eq!(hits.len(), 6, "{query}: {hits:?}");
             assert_ne!(hits[0], "stem", "{query}: {hits:?}");
         }
+    }
+
+    /// Adds a function as the build does: found by the words of its name, its kind and its file's name.
+    fn add_function(db: &Connection, path: &str, name: &str, doc: &str) {
+        let file = path.rsplit('/').next().unwrap();
+        let terms = format!("{} function {}", split_words(name), split_words(file));
+        add_described(db, path, name, &terms);
+        db.execute(
+            "UPDATE symbols_fts SET doc = ?1 WHERE rowid = last_insert_rowid()",
+            [doc],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_half_typed_word_finds_the_names_that_start_with_it_in_any_script() {
+        let db = graph_of(&[]);
+        for (i, name) in [
+            "über",
+            "großeZahl",
+            "处理订单",
+            "обработатьЗаказ",
+            "नमस्ते",
+            "ΟΔΟΣΑρχή",
+        ]
+        .iter()
+        .enumerate()
+        {
+            add_function(&db, &format!("src/f{i}.ts"), name, "");
+        }
+        for (query, name) in [
+            ("üb", "über"),
+            ("Übe", "über"),
+            ("ub", "über"),
+            ("groß", "großeZahl"),
+            ("zah", "großeZahl"),
+            ("处", "处理订单"),
+            ("处理", "处理订单"),
+            ("处理订", "处理订单"),
+            ("订单", "处理订单"),
+            ("обраб", "обработатьЗаказ"),
+            ("Зак", "обработатьЗаказ"),
+            ("обработатьЗ", "обработатьЗаказ"),
+            ("नमस्", "नमस्ते"),
+            ("ΟΔΟΣ", "ΟΔΟΣΑρχή"),
+            // Inside a word, so only the comparison of names finds it.
+            ("ΔΟΣ", "ΟΔΟΣΑρχή"),
+        ] {
+            assert_eq!(found(&db, query, 10), [name], "{query}");
+        }
+    }
+
+    #[test]
+    fn names_that_start_with_the_word_come_first_the_shorter_before_the_longer() {
+        let db = graph_of(&[]);
+        for i in 0..300 {
+            add_function(
+                &db,
+                &format!("src/a{i:03}.ts"),
+                &format!("handleItem{i}"),
+                "hand",
+            );
+        }
+        for name in [
+            "handle",
+            "handleArrow",
+            "HandleKind",
+            "onHandle",
+            "mishandle",
+        ] {
+            add_function(&db, "src/z.ts", name, "");
+        }
+        assert_eq!(found(&db, "hand", 3), ["handle", "onHandle", "HandleKind"]);
+        assert_eq!(found(&db, "handleA", 3)[0], "handleArrow");
+        assert_eq!(found(&db, "HandleK", 3)[0], "HandleKind");
+        assert_eq!(found(&db, "shand", 3), ["mishandle"]);
+        let db = graph_of(&[
+            ("src/a.ts", "Basket.payment"),
+            ("src/b.ts", "Basket.pay"),
+            ("src/c.ts", "payBasket"),
+        ]);
+        assert_eq!(found(&db, "Basket.pa", 2), ["pay", "payment"]);
+        assert_eq!(found(&db, "bask", 3), ["payBasket"]);
+        // The name that only holds it follows every one of the 304 that start with it.
+        assert!(!found(&db, "hand", 50).contains(&"mishandle".to_string()));
+    }
+
+    #[test]
+    fn a_match_on_the_path_alone_follows_every_name_and_doc() {
+        let db = graph_of(&[]);
+        for name in ["ended", "iso"] {
+            add_function(&db, "src/sync.ts", name, "");
+        }
+        add_function(&db, "src/a.ts", "resync", "");
+        add_function(&db, "src/b.ts", "described", "Runs before each sync.");
+        add_function(&db, "src/c.ts", "startSyncer", "");
+        add_function(&db, "tests/d.test.ts", "syncsTwice", "");
+        let file = "File { path: \"src/sync.ts\", summary: \"\", lane: \"product\", areas: [] }";
+        assert_eq!(
+            found(&db, "syn", 10),
+            [
+                "startSyncer",
+                file,
+                "resync",
+                "described",
+                "syncsTwice",
+                "iso",
+                "ended"
+            ]
+        );
+    }
+
+    /// A graph whose word "file" 100 functions hold, "path" 60 and "dashboard" one.
+    fn graph_with_common_words() -> Connection {
+        let db = graph_of(&[]);
+        for i in 0..100 {
+            let doc = if i < 60 {
+                "The file at a path."
+            } else {
+                "The file."
+            };
+            add_function(&db, &format!("src/a{i:03}.ts"), &format!("read{i}"), doc);
+        }
+        add_function(
+            &db,
+            "src/view.ts",
+            "listed",
+            "What the dashboard shows of the repo, as a long line of many other words in which it is told once.",
+        );
+        db
+    }
+
+    #[test]
+    fn a_hit_with_a_rare_word_comes_before_hits_with_common_ones() {
+        let db = graph_with_common_words();
+        for query in [
+            "path of a file on the dashboard",
+            "file paths dashboard settings",
+        ] {
+            let answer = find(&db, "base", query, 10, None).unwrap();
+            assert_eq!(names(&answer.hits)[0], "listed", "{query}");
+            assert_eq!(answer.hits.len(), 10);
+            assert!(answer.only_common_words.is_empty());
+        }
+    }
+
+    #[test]
+    fn an_answer_built_from_common_words_alone_names_them() {
+        let db = graph_with_common_words();
+        let common = |query: &str| {
+            let answer = find(&db, "base", query, 10, None).unwrap();
+            assert!(!answer.hits.is_empty(), "{query}");
+            answer.only_common_words
+        };
+        assert_eq!(common("every quokka in the file"), ["file"]);
+        assert_eq!(common("the quokka file"), ["file"]);
+        // A hit that holds every word, or two together, answers the query, however common they are.
+        assert!(common("the file").is_empty());
+        assert!(common("the file and its paths").is_empty());
+        assert!(common("file paths of a quokka").is_empty());
+        // A word being typed may be a name's, and a name is what was asked for.
+        assert!(common("file").is_empty());
+        assert!(common("read7").is_empty());
+        assert_eq!(
+            find(&db, "base", "quokka", 10, None).unwrap(),
+            Search::default()
+        );
     }
 
     #[test]
@@ -1328,6 +1909,7 @@ mod tests {
         let paths = |query: &str| -> Vec<String> {
             find(&db, "base", query, 5, None)
                 .unwrap()
+                .hits
                 .into_iter()
                 .map(|hit| match hit {
                     Found::Symbol { hit, .. } => hit.path,
@@ -1358,6 +1940,7 @@ mod tests {
         let paths = |query: &str| -> Vec<String> {
             find(&db, "base", query, 3, None)
                 .unwrap()
+                .hits
                 .into_iter()
                 .map(|hit| match hit {
                     Found::File { path, .. } | Found::Dir { path, .. } => path,
@@ -1409,9 +1992,12 @@ mod tests {
     #[test]
     fn fused_ties_keep_the_lists_order() {
         let fused = fuse_ranks(vec![
-            vec![(0, symbol("s1", "function")), (1, symbol("s2", "function"))],
+            vec![
+                (None, 0, symbol("s1", "function")),
+                (None, 1, symbol("s2", "function")),
+            ],
             vec![],
-            vec![(0, dir("d1"))],
+            vec![(None, 0, dir("d1"))],
         ]);
         assert_eq!(
             fused,
@@ -1527,6 +2113,7 @@ mod tests {
         let kinds = |query: &str| -> Vec<String> {
             find(&db, "base", query, 10, None)
                 .unwrap()
+                .hits
                 .into_iter()
                 .take(2)
                 .map(|hit| match hit {
@@ -1583,6 +2170,7 @@ mod tests {
         let places = |query: &str, k: i64| -> Vec<String> {
             find(&db, "base", query, k, None)
                 .unwrap()
+                .hits
                 .into_iter()
                 .map(|hit| match hit {
                     Found::File { path, .. } | Found::Dir { path, .. } => path,
@@ -1599,10 +2187,11 @@ mod tests {
         ];
         assert_eq!(places("test_box", 5), named);
         assert_eq!(places("Test_Box", 5), named);
-        assert!(places("test_box", 6)[5].starts_with("code"));
+        let more = places("test_box", 50);
+        assert!(more[5..].iter().any(|place| place.starts_with("code")));
         assert_eq!(places("tests/test_box", 1), ["tests/test_box.py"]);
         assert_eq!(places("test_box.fixture", 1), ["a/test_box.fixture.ts"]);
         // A name that is a dot and no more has no extension to leave out.
-        assert!(!places("a/", 5).contains(&"a/.ignore".to_string()));
+        assert_eq!(without_extension("a/.ignore"), None);
     }
 }

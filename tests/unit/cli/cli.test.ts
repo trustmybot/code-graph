@@ -204,6 +204,22 @@ describe("the reads", () => {
     expect(run.out).toContain("No matches.");
   });
 
+  test("find whose hits match only common words names them, in text and in JSON", async () => {
+    const common = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-common-words-")));
+    try {
+      // More functions hold the word than a search can list.
+      gitRepo(common, { "readers.ts": Array.from({ length: 60 }, (_, i) => `/** Reads the file. */\nexport function read${i}(): void {}\n`).join("") });
+      expect((await cg(["index", "--strategy", "name-based"], common)).code).toBe(0);
+      const query = ["find", "the quokka file"];
+      expect(JSON.parse((await cg([...query, "--json"], common)).out).onlyCommonWords).toEqual(["file"]);
+      expect(JSON.parse((await cg(["find", "reads the file", "--json"], common)).out)).not.toHaveProperty("onlyCommonWords");
+      expect((await cg(query, common)).out).toContain("matches just one word of the query, and one that much of the repo holds (file)");
+      expect(JSON.parse((await cg(["find", "read7", "--json"], common)).out)).not.toHaveProperty("onlyCommonWords");
+    } finally {
+      rmSync(common, { recursive: true, force: true });
+    }
+  });
+
   test("symbol shows a function's callers and callees, and a file's card", async () => {
     const run = await cg(["symbol", "total"]);
     expect(run.code).toBe(0);

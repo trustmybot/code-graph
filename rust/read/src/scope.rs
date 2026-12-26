@@ -426,7 +426,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
     }
 
     if !js_trim(input.objective).is_empty() {
-        let hits = find::find(db, layer, input.objective, input.k, filter)?;
+        let hits = find::find(db, layer, input.objective, input.k, filter)?.hits;
         let mut widened = 0;
         for hit in hits {
             match hit {
