@@ -18,10 +18,12 @@ const PAGING_FIELDS: [&str; 3] = ["offset", "limit", "k"];
 const NEXT_OFFSET_FIELD: &str = "nextOffset";
 const MORE_FIELD: &str = "more";
 /// The count field of each page list that has one of its own beside `more`: an impact's.
-const LIST_MORE_FIELDS: [(&str, &str); 3] = [
+const LIST_MORE_FIELDS: [(&str, &str); 5] = [
     ("possibleCallers", "possibleMore"),
     ("tests", "testMore"),
     ("possibleTests", "possibleTestMore"),
+    ("unreachable", "unreachableMore"),
+    ("unreachableTests", "unreachableTestMore"),
 ];
 
 #[derive(Clone, Debug)]

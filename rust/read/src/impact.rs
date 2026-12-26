@@ -7,10 +7,12 @@ use crate::card::{
     CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TYPE_USE_EDGE, TestCode, TestJudge, contained_in,
     json_ids, module_of, placeholders, text,
 };
+use crate::dead_code::DeadCodeError;
 use crate::find::{self, FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
 use crate::js_text::{locale_compare, utf16_compare};
 use crate::near;
+use crate::unreachable::{Unreachable, UnreachableSymbol, UnreachableTest, unreachable};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::cmp::Ordering;
@@ -45,7 +47,7 @@ const NOT_FOLLOWED_MAX: usize = 20;
 const UNKNOWN_PATH: &str = "<unknown path>";
 
 /// The edge kinds by which test code reaches a symbol it covers: `TEST_EDGES`.
-fn test_edges() -> Vec<&'static str> {
+pub(crate) fn test_edges() -> Vec<&'static str> {
     CALL_EDGES
         .iter()
         .copied()
@@ -156,7 +158,8 @@ pub struct SymbolTest {
     pub through: Option<String>,
 }
 
-/// What `impact` answers for a symbol it found; the possible keys only when asked for possible callers.
+/// What `impact` answers for a symbol it found; the possible keys only when asked for possible
+/// callers, the unreachable ones only when asked what the symbol's removal leaves without a user.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImpactFound {
@@ -182,6 +185,45 @@ pub struct ImpactFound {
     pub possible_test_total: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub possible_test_more: Option<f64>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub unreachable: Option<UnreachablePage>,
+}
+
+/// A page of what the symbol's removal leaves unreachable, by the answer's `offset` and `limit`.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreachablePage {
+    pub unreachable: Vec<UnreachableSymbol>,
+    pub unreachable_total: i64,
+    pub unreachable_more: f64,
+    /// The lines of them all, on this page or not.
+    pub unreachable_line_count: i64,
+    /// How many symbols a possible use alone keeps off the list.
+    pub unreachable_left_out: i64,
+    pub unreachable_tests: Vec<UnreachableTest>,
+    pub unreachable_test_total: i64,
+    pub unreachable_test_more: f64,
+    /// How many tests a possible use alone keeps off the list.
+    pub unreachable_tests_left_out: i64,
+}
+
+impl UnreachablePage {
+    fn of(found: &Unreachable, offset: f64, limit: f64) -> UnreachablePage {
+        let count = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
+        let (symbols, more) = page(&found.symbols, offset, limit);
+        let (tests, test_more) = page(&found.tests, offset, limit);
+        UnreachablePage {
+            unreachable: symbols.to_vec(),
+            unreachable_total: count(found.symbols.len()),
+            unreachable_more: more,
+            unreachable_line_count: found.line_count,
+            unreachable_left_out: count(found.possible),
+            unreachable_tests: tests.to_vec(),
+            unreachable_test_total: count(found.tests.len()),
+            unreachable_test_more: test_more,
+            unreachable_tests_left_out: count(found.possible_tests),
+        }
+    }
 }
 
 /// What `impact` answers for a name that resolved to no single symbol.
@@ -201,6 +243,8 @@ pub struct ImpactOptions {
     pub path: Option<String>,
     pub max_depth: Option<f64>,
     pub include_possible: Option<bool>,
+    /// Whether to answer what the symbol's removal leaves unreachable too.
+    pub unreachable: Option<bool>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -1117,13 +1161,13 @@ pub(crate) fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
 /// `impact(db, layer, name, options)`: the callers of a symbol (of each symbol of a file, of a class
 /// and each symbol it contains) at every depth over must edges, with the code that names it in a type,
 /// a page of them, and the same page of the tests that cover the symbol or a caller; with `include_possible`, the callers reached only through may edges apart,
-/// labelled, with their own tests.
+/// labelled, with their own tests; with `unreachable`, what the symbol's removal leaves without a user.
 pub fn impact(
     db: &Connection,
     layer: &str,
     name: &str,
     options: &ImpactOptions,
-) -> rusqlite::Result<ImpactAnswer> {
+) -> Result<ImpactAnswer, DeadCodeError> {
     let row = match resolve_name(db, layer, name, options.path.as_deref())? {
         Resolved::Row(row) => row,
         Resolved::Miss(miss) => return Ok(Either::B(ImpactMiss { symbol: Null, miss })),
@@ -1163,7 +1207,12 @@ pub fn impact(
         possible_tests: None,
         possible_test_total: None,
         possible_test_more: None,
+        unreachable: None,
     };
+    if options.unreachable.unwrap_or(false) {
+        let found = unreachable(db, layer, &row)?;
+        answer.unreachable = Some(UnreachablePage::of(&found, offset, limit));
+    }
     let Some(may) = found.may else {
         return Ok(Either::A(answer));
     };

@@ -426,6 +426,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 path: text_of(input, "path"),
                 max_depth: number_of(input, "depth"),
                 include_possible: input.get("include_possible").and_then(Value::as_bool),
+                unreachable: input.get("unreachable").and_then(Value::as_bool),
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };

@@ -32,6 +32,7 @@ mod scope;
 mod stats;
 pub mod symbol_reads;
 pub mod text;
+mod unreachable;
 pub mod unresolved;
 mod word_endings;
 mod words;
@@ -453,7 +454,7 @@ pub fn impact(
     graph.read(|db| {
         one_file_each(db, graph, layer, [name], options.path.as_deref())?;
         impact::impact(db, layer, name, options)
-            .map_err(|error| LookupError::read(graph.file(), error))
+            .map_err(|error| error.into_lookup_error(graph.file()))
     })
 }
 

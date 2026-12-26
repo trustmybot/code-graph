@@ -1496,7 +1496,65 @@ pub fn impact_lines(answer: &Value) -> Vec<String> {
         lines.extend(may_tests.iter().map(test_line));
         lines.extend(more_tests("possibleTestMore", may_tests.len()));
     }
+    if answer.get("unreachable").is_some() {
+        lines.extend(unreachable_lines(answer, &more_tests));
+    }
     lines
+}
+
+/// What the symbol's removal leaves without a use; `more` gives the line on what follows a page.
+fn unreachable_lines(answer: &Value, more: &dyn Fn(&str, usize) -> Option<String>) -> Vec<String> {
+    let section = |rows: Vec<String>, more_field: &str| {
+        let shown = rows.len();
+        let none = (shown == 0 && more(more_field, 0).is_none()).then(|| "  none".to_string());
+        rows.into_iter().chain(none).chain(more(more_field, shown))
+    };
+    let symbol = |row: &Value| {
+        let last = row.get("lastUser").unwrap_or(&Value::Null);
+        let tested = match row.get("reachability").and_then(Value::as_str) {
+            Some("test-only") => ", tests still use it",
+            _ => "",
+        };
+        format!(
+            "  {}  {} lines, last used by {}  {}{tested}",
+            node_text(row),
+            text(row, "lineCount"),
+            text(last, "qualifiedName"),
+            text(last, "path")
+        )
+    };
+    let test = |row: &Value| {
+        let reaches = row.get("reaches").unwrap_or(&Value::Null);
+        format!("  {}  reaches {}", text(row, "test"), node_name(reaches))
+    };
+    let left_out = |field: &str, what: &str| {
+        (number(answer, field) > 0.0).then(|| {
+            format!(
+                "  Left out, since only a possible use keeps them: {} {what}.",
+                text(answer, field)
+            )
+        })
+    };
+    let mut lines = vec![format!(
+        "Without a use once it is removed ({}, {} lines):",
+        text(answer, "unreachableTotal"),
+        text(answer, "unreachableLineCount")
+    )];
+    let rows = list(answer, "unreachable").iter().map(symbol).collect();
+    lines.extend(section(rows, "unreachableMore"));
+    lines.extend(left_out("unreachableLeftOut", "symbols"));
+    lines.push(format!(
+        "Tests that reach nothing else ({}):",
+        text(answer, "unreachableTestTotal")
+    ));
+    let tests = list(answer, "unreachableTests").iter().map(test).collect();
+    lines.extend(section(tests, "unreachableTestMore"));
+    lines.extend(left_out("unreachableTestsLeftOut", "tests"));
+    lines
+}
+
+fn node_name(node: &Value) -> String {
+    format!("{}  {}", text(node, "qualifiedName"), text(node, "path"))
 }
 
 pub fn tests_for_lines(answer: &Value) -> Vec<String> {

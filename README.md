@@ -131,6 +131,7 @@ code-graph find "resolve imports"      # where a symbol, file or topic lives; "c
 code-graph scope --objective "install a tool" --anchor installTool   # a change's likely files and tests
 code-graph stats                       # the commit it was built from, languages, calls by state, notes
 code-graph impact buildLayer --include-possible   # callers at every depth, possible (unproven) ones apart, then the covering tests
+code-graph impact buildLayer --unreachable        # and what nothing would use once it is removed, with the tests that reach nothing else
 code-graph tests-for lookupSymbol scope   # the tests to run for a change to these symbols
 code-graph concept list --names-only   # the concepts: business rules and workflows; by --path or --area, and what none covers by --gaps
 

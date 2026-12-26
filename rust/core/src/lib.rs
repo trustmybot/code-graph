@@ -230,6 +230,7 @@ pub struct ImpactOptions {
     pub path: Option<String>,
     pub max_depth: Option<f64>,
     pub include_possible: Option<bool>,
+    pub unreachable: Option<bool>,
     pub limit: Option<f64>,
     pub offset: Option<f64>,
 }
@@ -240,6 +241,7 @@ impl From<ImpactOptions> for read::ImpactOptions {
             path: options.path,
             max_depth: options.max_depth,
             include_possible: options.include_possible,
+            unreachable: options.unreachable,
             limit: options.limit,
             offset: options.offset,
         }

@@ -344,7 +344,7 @@
     "name": "code_graph_impact",
     "title": "List a change's impact",
     "group": "planning",
-    "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. A caller or a test with through runs a script in its own process, or reads the file as text: no call. With include_possible, callers reached only through possible (unproven) calls are listed apart as possibleCallers, labelled, and never counted in callers. Use it when you size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers and of tests, nearest first, each with its total and how many more follow (more, testMore, possibleTestMore); or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
+    "description": "List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth over proven calls and constructions, each with its depth, the symbol it calls and the line, a cycle walked once; then the tests that cover the symbol or any caller. A caller or a test with through runs a script in its own process, or reads the file as text: no call. With include_possible, callers reached only through possible (unproven) calls are listed apart as possibleCallers, labelled, and never counted in callers. With unreachable, it also lists what nothing would use once the symbol is removed. Use it when you size a change before editing, instead of following callers one symbol card at a time. Returns JSON: the symbol, a page of callers and of tests, nearest first, each with its total and how many more follow (more, testMore, possibleTestMore, unreachableMore); or, for a name several symbols share, the candidates. To plan a change, code_graph_scope drafts its files and tests in one call.",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -366,6 +366,10 @@
         "include_possible": {
           "type": "boolean",
           "description": "Follow possible (unproven) calls too, listing the callers and tests they reach apart; false when left out."
+        },
+        "unreachable": {
+          "type": "boolean",
+          "description": "Also list the functions, methods and classes that removing the symbol leaves without a use, to the end and through cycles, each with its lineCount and lastUser, and the tests that reach nothing else (unreachableTests). unreachableLeftOut counts those only a possible use keeps off the list. Judged as code_graph_dead judges; false when left out."
         },
         "limit": {
           "type": "integer",

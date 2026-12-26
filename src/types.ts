@@ -713,6 +713,20 @@ export type NameMiss = {
   candidates?: ImpactNode[];
   nearest?: NearName[];
 };
+/** A symbol that nothing in production code uses once the symbol asked about is removed. */
+export type UnreachableSymbol = ImpactNode & {
+  /** The lines it takes with what it contains. */
+  lineCount: number;
+  /** `test-only` when test code still uses it. */
+  reachability: "unused" | "test-only";
+  /** The removed symbol that used it last. */
+  lastUser: { qualifiedName: string; path: string };
+};
+/** A test that reaches production code only in what goes, and one symbol of that it reaches. */
+export type UnreachableTest = {
+  test: string;
+  reaches: { qualifiedName: string; path: string };
+};
 export type ImpactAnswer = {
   symbol: ImpactNode;
   /** The deepest level walked; null when unbounded. */
@@ -744,6 +758,20 @@ export type ImpactAnswer = {
   possibleTestMore?: number;
   /** @deprecated The old name of `possibleTestMore`. */
   mayTestMore?: number;
+  /** With the option `unreachable`: the symbols that removing the symbol leaves without a use, nearest first, paged by the same `offset` and `limit`. */
+  unreachable?: UnreachableSymbol[];
+  unreachableTotal?: number;
+  unreachableMore?: number;
+  /** The lines of them all, on this page or not, a line two of them share counted once. */
+  unreachableLineCount?: number;
+  /** How many more a possible use alone keeps off the list: a possible or an unresolved call, an import with no proven use, a re-export or a base class outside the repo. */
+  unreachableLeftOut?: number;
+  /** The tests that reach the symbol or one of these, and no other production code. */
+  unreachableTests?: UnreachableTest[];
+  unreachableTestTotal?: number;
+  unreachableTestMore?: number;
+  /** How many more a possible use of other production code keeps off the list. */
+  unreachableTestsLeftOut?: number;
 } | {
   symbol: null;
   miss: NameMiss;
@@ -790,6 +818,7 @@ export type PathAnswer = {
  * depth over must edges, each with its depth, and the code that names it in a type at depth 1, a
  * page of them by `offset` and `limit`, and the tests that cover the symbol or a caller.
  * With `includePossible`, the callers reached only through possible, unproven calls come apart, labelled, with their own tests.
+ * With `unreachable`, what removing the symbol leaves without a use comes too, judged by the uses `deadCode` reads, with the tests that reach nothing else.
  */
 export declare function impact(db: Database, layer: string, name: string, options?: {
   path?: string;
@@ -797,6 +826,7 @@ export declare function impact(db: Database, layer: string, name: string, option
   includePossible?: boolean;
   /** @deprecated The old name of `includePossible`. */
   may?: boolean;
+  unreachable?: boolean;
   limit?: number;
   offset?: number;
 }): ImpactAnswer;
