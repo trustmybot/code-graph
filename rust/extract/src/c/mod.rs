@@ -4,6 +4,7 @@
 pub mod family;
 pub mod macro_functions;
 pub mod parse;
+pub mod type_uses;
 
 use tree_sitter::{Language, Node};
 

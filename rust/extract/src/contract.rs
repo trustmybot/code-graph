@@ -35,7 +35,9 @@ pub const READS_FILE: &str = "reads_file";
 /// The kind of an edge from the symbol that writes a type to a type it names. It has a `target` when
 /// the file declares the type; else `hint` is the module it is imported from and `key` the names that
 /// lead to it from there, as an import's. In Go `hint` is the package's name and `bound` is
-/// `PACKAGE_NAME`; in Java there is no `hint`: see `ExtractedEdge::java`.
+/// `PACKAGE_NAME`. In Python the edge is bound as `import` when a `from` import gives the first of
+/// `key`, and that one is an attribute of the module when not. In Java and in C there is no `hint`:
+/// see `ExtractedEdge::java` and `ExtractedEdge::c`.
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
@@ -280,6 +282,10 @@ pub struct ExtractedEdge {
     /// name may have.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaUse>>,
+    /// On a use of a type in C or C++ that a scope of the file or a header may declare: its name, and
+    /// where it is written (`c`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c: Option<Box<CUse>>,
     /// 1 on an `imports` or a `re_exports` edge whose statement says it takes a type alone and loads
     /// no code (`typeOnly`): `import type` in TypeScript, an import under `if TYPE_CHECKING:` in
     /// Python. It is read from the syntax, never from how the name is used.
@@ -459,6 +465,86 @@ pub enum ExtractedExport {
     },
     /// A Rust file takes in the file at `path`, from its own folder, by an `include!` in any place.
     Included { path: String },
+    /// What a C or C++ file, and each file that includes it, may name a type by.
+    Header(Box<HeaderFacts>),
+}
+
+/// The types a C or C++ file declares outside its functions, and what a lookup of one passes. Each
+/// `when` holds the conditions of the `#if` groups around what it is of, less an include guard's:
+/// what is written holds only where they do (C11 6.10.1; C++ [cpp.cond]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderFacts {
+    /// Whether the file is C++, whose names stand in scopes.
+    pub cpp: bool,
+    pub includes: Vec<CInclude>,
+    pub names: Vec<CDeclared>,
+    /// Each namespace whose names are seen in a scope, by the scope: what `using namespace` names, and
+    /// an `inline namespace`.
+    pub nominated: Vec<(String, CName)>,
+    /// The macros the file defines as something that may be a type.
+    pub macros: Vec<String>,
+}
+
+/// An `#include` of a path as the file writes it, in `<` and `>` when `system`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CInclude {
+    pub path: String,
+    pub system: bool,
+    pub when: Vec<String>,
+}
+
+/// A name a C or C++ file declares in `scope`, the namespaces and classes around it joined by `::`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CDeclared {
+    pub scope: String,
+    pub name: String,
+    pub is: CNameIs,
+    pub when: Vec<String>,
+}
+
+/// What a name of a `CDeclared` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CNameIs {
+    /// A type with a body: its row in the file, and its candidate's id once handed to the resolver.
+    /// `tag` when the name is written after `struct`, `union`, `enum` or `class`, and not given by a
+    /// `typedef` (C11 6.2.3). `internal` in an unnamed namespace, whose names no other file means.
+    /// `bases` are a class's, None for one no lookup follows.
+    Type {
+        row: usize,
+        tag: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        internal: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bases: Vec<Option<CName>>,
+    },
+    /// A type declared with no body, `struct foo;`.
+    Forward,
+    /// Another name of one type, `typedef struct foo foo_t;`.
+    Same(CName),
+    /// A name of a type made from others, `typedef struct foo *foo_p;`, or of a template.
+    Derived,
+    Namespace,
+}
+
+/// A type's name as C or C++ code writes it, `a::B`: `global` when it starts with `::`, `tag` when it
+/// follows `struct` or another such word.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CName {
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tag: bool,
+}
+
+/// Where a C or C++ file writes a type's name: `scope` and `when` as on a `CDeclared`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CUse {
+    pub name: CName,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<String>,
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).

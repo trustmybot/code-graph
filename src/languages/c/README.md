@@ -21,6 +21,18 @@ The code graph's rules for C files. They are read through tree-sitter's C gramma
   - A call written in the arguments of a macro the file defines is unresolved: the macro decides what its input becomes (6.10.3).
   - Every other call is unresolved: a function another file defines, a call through a field or a pointer, a macro, a function a macro writes the head of. Type-based resolution, clangd with the project's compile database, gives these ([Type-based resolution: clangd](#type-based-resolution-clangd)).
 
+## Uses of a type
+
+A type's name in a type position gives a `uses_type` edge ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md#edges-on-proof), "A use of a type is a `uses_type` edge"), the same by name and by type: clangd is not asked. The extractor writes what a file declares and includes and where it uses a name ([type_uses.rs](../../../rust/extract/src/c/type_uses.rs)), and the resolver looks the one up in the other ([c_types.rs](../../../rust/resolve/src/resolver/c_types.rs)).
+
+- The edge goes from the function, the structure or the variable that writes the name; for a prototype, a typedef and a declaration of several variables, from the file.
+- A name a block of the function declares before the use is that one (6.2.1): an edge to a structure with a body there, none to anything else.
+- Any other name is looked up among the file's own declarations and those of the headers it includes, at any depth. `struct foo` finds a tag and `foo` a typedef name (6.2.3). A typedef that is another name of one type is followed to it (6.7.8 p3); a typedef of a structure with no tag is that structure's node.
+- `#include "x.h"` names the file at that path from the includer's folder, else the one file of the repo whose path ends so, as an include folder has it. A path several files end with proves nothing, and a name one of them declares differently has no edge. `<string.h>` and the other headers of the C and POSIX standard libraries are the system's.
+- `struct foo;` or `typedef struct foo foo_t;` with no body in reach names the one `struct foo` the repo defines (6.2.7 p1). With two, no edge.
+- What stands under a condition, `#if` or `#ifdef`, a declaration or an `#include`, is proof only for a use under the same condition, compared as text. An include guard is none, and `__cplusplus` is known from the language. For example, `struct wide` under `#ifdef FARM_WIDE` has an edge from code under `#ifdef FARM_WIDE` alone.
+- A name the file or a header it includes defines as a macro, and one in the arguments of a macro of the file, make no edge.
+
 ## Type-based resolution: clangd
 
 C and C++ share one tool, the user's own `clangd` ([clangd.rs](../../../rust/tools/src/clangd.rs)). It reads the repo as the project's compile database says, and a file's language is what the database's command for it says, not its ending.

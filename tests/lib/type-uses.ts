@@ -27,8 +27,8 @@ export interface TypeUses {
   edges: (file: string, kind: string) => string[];
 }
 
-/** Runs `tests` over the repo `files` make, once for each strategy. */
-export function describeTypeUses(language: string, files: Record<string, string>, tool: Tool, tests: (uses: TypeUses) => void): void {
+/** Runs `tests` over the repo `files` make, once for each strategy; `prepare` writes what its tool needs and git does not hold. */
+export function describeTypeUses(language: string, files: Record<string, string>, tool: Tool, tests: (uses: TypeUses) => void, prepare?: (repo: string) => void): void {
   const typed = tool.runs || tool.required;
   if (!typed) console.warn(`skipped: the type-based tests of the uses of a type in ${language}: no ${tool.name}`);
   describe.each(typed ? ["name-based", "type-based"] : ["name-based"])(`a use of a type in ${language}, %s`, (strategy) => {
@@ -50,6 +50,7 @@ export function describeTypeUses(language: string, files: Record<string, string>
       if (strategy === "type-based" && !tool.runs) return;
       repo = realpathSync(mkdtempSync(path.join(tmpdir(), `code-graph-type-uses-${language.toLowerCase()}-`)));
       commit = gitRepo(repo, { ".gitignore": RECORD_IGNORE, ...files });
+      prepare?.(repo);
       db = openGraphDb(repo, null);
       await buildLayer(db, repo, commit, strategy, { force: true, strategy: strategy as "name-based" });
     }, 600_000);

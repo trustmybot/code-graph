@@ -20,7 +20,9 @@ use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 use crate::rust_modules::{ModuleTree, RUST_FILE};
 
+mod c_types;
 mod java;
+mod python_types;
 
 /// The edges that read or write a field of a class (`FIELD_EDGES`).
 pub const FIELD_EDGES: [&str; 2] = ["reads_field", "writes_field"];
@@ -74,6 +76,8 @@ fn is_module_base(edge: &ExtractedEdge) -> bool {
 
 /// How the name of a Java file ends.
 const JAVA_FILE: &str = ".java";
+/// How the name of a Python file whose imports are followed ends.
+const PYTHON_FILE: &str = ".py";
 
 /// Whether a symbol of `file` has one edge to a field it reads, at its first read, and not one for
 /// each line that reads it.
@@ -453,6 +457,7 @@ pub struct Resolver {
     /// The first name not proven that a lookup came to, for `possible`.
     open: RefCell<Option<NameAt>>,
     java_packages: java::JavaPackages,
+    c_types: c_types::CTypes,
     rust_modules: ModuleTree,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
     pub unresolved_imports: usize,
@@ -471,6 +476,7 @@ impl Resolver {
         let go = GoPackages::new(&candidates, pending, config.go_modules(), tree_files);
         let mut resolver = Self {
             java_packages: java::JavaPackages::new(&candidates, tree_files),
+            c_types: c_types::CTypes::new(&exports, tree_files),
             candidates,
             by_name: HashMap::new(),
             by_id: HashMap::new(),
@@ -806,7 +812,8 @@ impl Resolver {
                 | ExtractedExport::Placed { .. }
                 | ExtractedExport::Loads { .. }
                 | ExtractedExport::Macro { .. }
-                | ExtractedExport::Included { .. } => {
+                | ExtractedExport::Included { .. }
+                | ExtractedExport::Header(_) => {
                     unreachable!("none exports a name by name")
                 }
             };
@@ -961,7 +968,8 @@ impl Resolver {
                     | ExtractedExport::Placed { .. }
                     | ExtractedExport::Loads { .. }
                     | ExtractedExport::Macro { .. }
-                    | ExtractedExport::Included { .. } => {}
+                    | ExtractedExport::Included { .. }
+                    | ExtractedExport::Header(_) => {}
                 }
             }
         }
@@ -1983,6 +1991,12 @@ impl Resolver {
         }
         if FIELD_EDGES.contains(&kind) {
             return Ok(exact(self.field_target(from, edge)?));
+        }
+        if let Some(written) = edge.c.as_deref() {
+            return Ok(exact(self.c_type(from, written)));
+        }
+        if kind == TYPE_USE && from.ends_with(PYTHON_FILE) {
+            return Ok(exact(self.python_type(from, edge)?));
         }
         if [TYPE_USE, IMPLEMENTS].contains(&kind) {
             return Ok(exact(self.type_target(from, edge)?));

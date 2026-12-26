@@ -8,6 +8,7 @@ mod passed_sql;
 mod reads;
 mod scopes;
 mod strings;
+mod type_uses;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -40,6 +41,7 @@ use scopes::{
     scope_bindings, target_names, with_targets,
 };
 use strings::{joins_strings, string_value};
+use type_uses::TypeUse;
 
 /// The longest text a call whose callee is no name is named by (`CALLEE_TEXT_MAX`).
 const CALLEE_TEXT_MAX: usize = 80;
@@ -944,6 +946,10 @@ struct Py<'t> {
     sql_bound: HashSet<String>,
     /// The lines a `language=` comment marks, each with whether it marks SQL.
     language_marked: HashMap<u32, bool>,
+    /// The row of each class, by the line it starts on and its name.
+    class_rows: HashMap<(u32, String), usize>,
+    /// The names in types, written once the walk has made every symbol (`Py::write_type_uses`).
+    type_uses: Vec<TypeUse<'t>>,
 }
 
 impl<'t> Py<'t> {
@@ -2269,6 +2275,7 @@ impl<'t> Py<'t> {
             }
             _ => {}
         }
+        self.keep_types_of(node, at.scope);
         if (t == "string" || joins_strings(Some(node), self.src))
             && !joins_strings(node.parent(), self.src)
             && let Some(text) = string_value(node, self.src)?
@@ -2326,7 +2333,11 @@ impl<'t> Py<'t> {
             reach,
         );
         self.out.symbol_mut(id).makes_objects = Some(1);
+        if let Some(n) = n {
+            self.class_rows.insert((start_line(anchor_of(node)), n), id);
+        }
         self.class_bases(node, id);
+        self.keep_class_types(node, id);
         let bindings = self.bindings_of(node);
         let fields = py_fields(node, &bindings, self.src);
         if !fields.is_empty() {
@@ -2423,6 +2434,7 @@ impl<'t> Py<'t> {
             next.container = id;
             next.owner = id;
         }
+        self.keep_signature_types(node, next.scope);
     }
 
     /// `runs`: the node of a definition that runs; stubs that no definition follows are one node.
@@ -2547,6 +2559,8 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         attribute_defaults: RefCell::default(),
         sql_bound: sql_bound_names(root, &source),
         language_marked: language_marked_lines(src),
+        class_rows: HashMap::new(),
+        type_uses: Vec::new(),
     };
     py.module_once = module_bindings_once(root, &source, &|d| py.is_stub(d));
     py.several_names = Several::of(root, &source, &|d| py.is_stub(d), &py.rebound);
@@ -2563,6 +2577,7 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
     };
     py.visit(root, &at)?;
     py.keep_sql_params();
+    py.write_type_uses();
     Ok(py.out.finish())
 }
 
