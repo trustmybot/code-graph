@@ -317,7 +317,7 @@ fn is_pyproject(file: &str) -> bool {
     file.rsplit('/').next() == Some("pyproject.toml")
 }
 
-fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+pub(crate) fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
         .filter(|c| c.kind() != "comment")
@@ -325,7 +325,7 @@ fn children<'t>(node: Node<'t>) -> Vec<Node<'t>> {
 }
 
 /// The names of the key a pair, or a table's head, is written with, their escapes decoded.
-fn key_of(node: Node, text: &str) -> Vec<String> {
+pub(crate) fn key_of(node: Node, text: &str) -> Vec<String> {
     children(node)
         .first()
         .map_or(Vec::new(), |key| key_parts(*key, text))
@@ -342,7 +342,7 @@ fn key_parts(key: Node, text: &str) -> Vec<String> {
 }
 
 /// The text a TOML string holds, of any of its four kinds.
-fn string_text(string: Node, text: &str) -> String {
+pub(crate) fn string_text(string: Node, text: &str) -> String {
     /// An escaped line end, which TOML drops with the blanks after it, or any other escape.
     static ESCAPES: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\\(?:[ \t]*\r?\n\s*|.)").expect("a valid pattern"));

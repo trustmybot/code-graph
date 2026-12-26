@@ -147,7 +147,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
   "rust/tools/src/room": ["cli/diff"],
   "rust/tools/src/running": ["cli/diff-interrupt", "helper-failures", "native/typescript-tools", "native/go-tools", "native/java-tools", "native/rust-tools", "pyrefly-tool"],
-  "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates"],
+  "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates", "rust-vendored-crates"],
   "rust/tools/src/ty": ["native/ty-tool"],
   "rust/tools/src/typescript": ["native/typescript-tools", "typescript/compiler-failures"],
 

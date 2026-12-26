@@ -6,13 +6,15 @@
 //! facts give, as tool.ts says call by call (answers.rs).
 //!
 //! It runs no code of the repo and downloads nothing. The repo's `.rs` files and Cargo's manifests
-//! are written to a scratch folder; Cargo runs offline, so a dependency that is not on disk is not
-//! loaded, and the layer's note says so (missing.rs). No build script and no proc macro runs. The environment rust-analyzer runs in is the
+//! are written to a scratch folder, with settings that name the folders the repo vendors its crates in
+//! (vendored.rs); Cargo runs offline, so a dependency that is not on disk is not loaded, and the
+//! layer's note says so (missing.rs). No build script and no proc macro runs. The environment rust-analyzer runs in is the
 //! process's, given whole to the opened tool, so a caller that keeps its own (the addon's tests)
 //! gives the very one the TypeScript half spawns with.
 pub mod answers;
 mod missing;
 pub mod scip;
+mod vendored;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -32,6 +34,7 @@ use crate::spawn::{command_on, program_path, set_search_path, spawn_failure};
 
 pub use answers::answer_calls;
 use scip::{ScipDocument, read_scip};
+use vendored::Vendored;
 
 /// The program type-based resolution for Rust runs, as the find order names it.
 pub const RUST_ANALYZER: &str = "rust-analyzer";
@@ -235,6 +238,13 @@ pub fn registry_crates(locks: &[String]) -> Vec<String> {
 
 /// How a git package is named among the places the tool read.
 const GIT_PLACE: &str = "git:";
+
+/// How the folders a workspace vendors its crates in are named among the places the tool read, with
+/// the workspace's folder after it.
+const VENDORED_PLACE: &str = "vendored:";
+
+/// How a workspace with no Cargo.lock in the commit is named there, with its folder after it.
+const UNLOCKED_PLACE: &str = "unlocked:";
 
 /// The packages the repo's Cargo.lock files resolve from git, as places the tool read:
 /// `git:<name>-<version>#<commit>`, sorted. A source with no commit names none.
@@ -638,7 +648,8 @@ fn failure_reason(output: &std::process::Output) -> String {
 const SCRATCH_REPO: &str = "repo";
 
 /// Runs rust-analyzer on the repo's files at the commit, written to the scratch folder `scratch`
-/// with Cargo's manifests: `scip` and `diagnostics` in each workspace's folder. When a run fails,
+/// with Cargo's manifests: `scip` and `diagnostics` in each workspace's folder, whose vendored crates
+/// `vendored` gives. When a run fails,
 /// `toolchain` (asked at most once) tells whether to add that no Rust toolchain was found, or that
 /// the one there cannot start.
 pub fn run_rust_analyzer(
@@ -646,6 +657,7 @@ pub fn run_rust_analyzer(
     input: &ToolInput,
     program: &str,
     env: &Env,
+    vendored: &dyn Fn(&str) -> Vendored,
     toolchain: &dyn Fn() -> Vec<String>,
 ) -> Result<RustAnalyzerOutput, String> {
     let mut hint: Option<String> = None;
@@ -689,6 +701,7 @@ pub fn run_rust_analyzer(
         } else {
             repo.join(root)
         };
+        vendored(root).write(input, &repo, root)?;
         let index = scratch.join(format!("index-{i}.scip"));
         let scip = output_of(
             command(program, env, &more, Some(&cwd))
@@ -780,6 +793,15 @@ impl OpenedRustAnalyzer {
             repo_dir: repo_dir.map(Path::to_path_buf),
         })
     }
+
+    /// The folders the workspace in the repo's folder `root` vendors its crates in.
+    fn vendored(&self, root: &str) -> Vendored {
+        self.repo_dir
+            .as_deref()
+            .map_or_else(Vendored::default, |repo| {
+                Vendored::of(&self.env, repo, root, &self.state_dir)
+            })
+    }
 }
 
 impl OpenedTool for OpenedRustAnalyzer {
@@ -789,20 +811,30 @@ impl OpenedTool for OpenedRustAnalyzer {
         places.extend(git_packages(&locks));
         sink.read_from(&places);
         let scratch = self.scratch.make()?;
-        let out = run_rust_analyzer(scratch.path(), input, &self.program, &self.env, &|| {
-            rust_toolchain(&self.env, &self.state_dir)
-        })?;
+        let out = run_rust_analyzer(
+            scratch.path(),
+            input,
+            &self.program,
+            &self.env,
+            &|root| self.vendored(root),
+            &|| rust_toolchain(&self.env, &self.state_dir),
+        )?;
         for failed in &out.failed {
             sink.note(failed);
         }
         // After the run, in which Cargo unpacks a crate it holds only packed.
         for (root, _) in &out.workspaces {
-            let Some(lock) = config_of(input, &in_folder(root, "Cargo.lock")) else {
-                continue;
-            };
-            let copy = scratch.path().join(SCRATCH_REPO).join(root);
-            let repo_dir = self.repo_dir.as_deref();
-            if let Some(note) = missing::missing_note(&lock, root, &self.env, repo_dir, &copy) {
+            let lock = config_of(input, &in_folder(root, "Cargo.lock"));
+            let vendored = self.vendored(root);
+            let copy = scratch.path().join(SCRATCH_REPO);
+            let note = missing::missing_note(lock.as_deref(), root, &self.env, &vendored, &copy);
+            if self.repo_dir.is_some() && (note.is_some() || !vendored.is_empty()) {
+                sink.read_from(&[format!("{VENDORED_PLACE}{root}")]);
+            }
+            if let Some(note) = note {
+                if self.repo_dir.is_some() && lock.is_none() {
+                    sink.read_from(&[format!("{UNLOCKED_PLACE}{root}")]);
+                }
                 sink.note(&note);
             }
         }
@@ -815,19 +847,40 @@ impl OpenedTool for OpenedRustAnalyzer {
 
 /// What the tool's answers rest on: of each crate Cargo.lock resolves from a registry, whether
 /// Cargo has unpacked it, in any registry's folder; of each package from git, whether Cargo has
-/// checked its commit out; then the toolchain rust-analyzer sees in the state folder `state_dir`.
-pub fn built_with_in(env: &Env, places: &[String], state_dir: &str) -> BuiltWith {
+/// checked its commit out; of each workspace among the places, the folders it vendors its crates in,
+/// or the crates of the Cargo.lock on disk that the commit has not; then the toolchain rust-analyzer
+/// sees in the state folder `state_dir`. The workspaces are the repo's at `repo_dir`.
+pub fn built_with_in(
+    env: &Env,
+    repo_dir: Option<&Path>,
+    places: &[String],
+    state_dir: &str,
+) -> BuiltWith {
     let folders = CrateFolders::of(&cargo_home(env));
+    let held = |place: &str| {
+        let held = if folders.hold(place) {
+            "held"
+        } else {
+            "not held"
+        };
+        format!("{place}: {held}")
+    };
     let mut lines = vec![format!("registry: {}", folders.sources)];
     lines.extend(places.iter().map(|place| {
-        format!(
-            "{place}: {}",
-            if folders.hold(place) {
-                "held"
-            } else {
-                "not held"
-            }
-        )
+        let repo = repo_dir.unwrap_or(Path::new("."));
+        if let Some(root) = place.strip_prefix(VENDORED_PLACE) {
+            let vendored = Vendored::of(env, repo, root, state_dir);
+            return format!("{place}: {}", vendored.record());
+        }
+        if let Some(root) = place.strip_prefix(UNLOCKED_PLACE) {
+            let lock = std::fs::read_to_string(repo.join(root).join("Cargo.lock"));
+            let lock: Vec<String> = lock.into_iter().collect();
+            let mut packages = registry_crates(&lock);
+            packages.extend(git_packages(&lock));
+            let packages: Vec<String> = packages.iter().map(|p| held(p)).collect();
+            return format!("{place}: {}", packages.join(", "));
+        }
+        held(place)
     }));
     lines.extend(rust_toolchain(env, state_dir));
     BuiltWith {
@@ -866,7 +919,12 @@ impl LanguageTool for RustAnalyzerTool {
         if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
             return BuiltWith { packages: why };
         }
-        built_with_in(&process_env(), places, &copy_places.state_dir)
+        built_with_in(
+            &process_env(),
+            Some(repo_dir),
+            places,
+            &copy_places.state_dir,
+        )
     }
 }
 
@@ -1027,10 +1085,17 @@ mod tests {
         let own = crate::scratch::testing::PrivateFolder::new("broken-rustc");
         let failed = |toolchain: &dyn Fn() -> Vec<String>| {
             let scratch = own.place().make().unwrap();
-            run_rust_analyzer(scratch.path(), &input, "/nowhere/ra", &env, toolchain)
-                .unwrap()
-                .failed
-                .remove(0)
+            run_rust_analyzer(
+                scratch.path(),
+                &input,
+                "/nowhere/ra",
+                &env,
+                &|_| Vendored::default(),
+                toolchain,
+            )
+            .unwrap()
+            .failed
+            .remove(0)
         };
         let told = failed(&|| lines.clone());
         assert!(
@@ -1081,6 +1146,7 @@ v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
             &input,
             &analyzer.program,
             &env,
+            &|_| Vendored::default(),
             &|| vec![],
         )
         .unwrap();
@@ -1097,6 +1163,7 @@ v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
             &input,
             &analyzer.program,
             &env,
+            &|_| Vendored::default(),
             &|| vec![],
         )
         .unwrap();

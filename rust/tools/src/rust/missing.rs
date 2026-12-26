@@ -1,71 +1,108 @@
-//! The note for a Cargo workspace whose dependencies are not on this computer. rust-analyzer asks
-//! `cargo metadata` for the packages of the platform it runs on; with one of them missing the
-//! command fails, and rust-analyzer goes on with no dependency at all, those on disk included.
+//! The note for a Cargo workspace that Cargo cannot load, as when its dependencies are not on this
+//! computer. rust-analyzer asks `cargo metadata` for the packages of the platform it runs on; with
+//! one of them missing the command fails, and rust-analyzer goes on with no dependency at all, those
+//! on disk included.
 //!
 //! Cargo.lock names the packages of every platform and not which platform needs which, so a crate
 //! that is not on disk is no fault by itself: `cargo build` never downloads one that only another
 //! platform needs. Cargo is asked, offline, whether it has all this platform needs, and there is a
-//! note only when it has not.
+//! note only when it has not. Its error says whether a crate is what it lacks.
 use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::vendored::Vendored;
 use super::{
-    CrateFolders, Env, GIT_PLACE, cargo_home, command, git_packages, in_folder, registry_crates,
-    toolchain_program,
+    CrateFolders, Env, GIT_PLACE, capped, cargo_home, command, git_packages, in_folder,
+    registry_crates, toolchain_program,
 };
-use crate::kit::join;
 use crate::running::output_of;
 
 /// The most dependencies the note names.
 const NAMED: usize = 3;
 
-/// The note for the workspace in the repo's folder `root`, whose Cargo.lock reads `lock`: how many
-/// of its registry crates and git packages are not on disk, and what to do. None when each is, in
-/// Cargo's home or in a folder the project vendors them in, or when Cargo has all that this
-/// platform needs. `scratch_root` is the workspace's scratch copy, where Cargo is asked.
+/// The note for the workspace in the repo's folder `root`, whose Cargo.lock reads `lock`, None when
+/// the commit has none: how many of its registry crates and git packages are not on disk, or what
+/// else Cargo says is wrong, and what to do. None when Cargo has all that this platform needs, or
+/// cannot be run while each package is on disk, in Cargo's home or in a folder of `vendored`. Cargo
+/// is asked in `copy`, the scratch copy of the repo.
 pub fn missing_note(
-    lock: &str,
+    lock: Option<&str>,
     root: &str,
     env: &Env,
-    repo_dir: Option<&Path>,
-    scratch_root: &Path,
+    vendored: &Vendored,
+    copy: &Path,
 ) -> Option<String> {
-    let locks = [lock.to_string()];
+    let error = match ask_cargo(env, &copy.join(root)) {
+        Asked::Complete => return None,
+        Asked::Fails(error) => Some(error),
+        Asked::DoesNotRun => None,
+    };
+    let folder = if root == "." {
+        "the repo's top folder"
+    } else {
+        root
+    };
+    let why = error.as_deref().map(|error| cause(error, copy));
+    let why = why.as_deref().unwrap_or_default();
+    if error.as_deref().is_some_and(|error| !lacks_crate(error)) {
+        return Some(format!(
+            "`cargo metadata` fails in {folder} ({why}); calls into the workspace's dependencies stay unresolved"
+        ));
+    }
+    if let (Some(outside), Some(_)) = (vendored.outside.first(), &error) {
+        return Some(format!(
+            "Cargo's settings take the dependencies of {} from {outside}, outside the repo, where code-graph does not read them; calls into the workspace's dependencies stay unresolved",
+            in_folder(root, "Cargo.toml"),
+        ));
+    }
+    let step = match &error {
+        Some(error) if error.contains("directory source") || !vendored.absent.is_empty() => {
+            "cargo vendor"
+        }
+        _ => "cargo fetch",
+    };
+    let locks: Vec<String> = lock.iter().map(|lock| lock.to_string()).collect();
     let mut packages = registry_crates(&locks);
     packages.extend(git_packages(&locks));
     let held = CrateFolders::of(&cargo_home(env));
-    let mut missing: Vec<&str> = packages
+    let in_repo = vendored.packages();
+    let missing: Vec<&str> = packages
         .iter()
-        .map(String::as_str)
-        .filter(|package| !held.hold(package))
+        .filter(|package| !held.hold(package) && !in_repo.contains(shown(package)))
+        .map(|package| shown(package))
         .collect();
-    if !missing.is_empty() {
-        let vendored = vendor_folders(env, repo_dir.map(|dir| dir.join(root)).as_deref());
-        missing.retain(|package| !vendored.iter().any(|dir| vendors(dir, package)));
+    if missing.is_empty() {
+        error?;
+        return Some(format!(
+            "Cargo lacks a crate that {} needs ({why}){}; calls into the workspace's dependencies stay unresolved: run `{step}` in {folder}, then index again",
+            in_folder(root, "Cargo.toml"),
+            if lock.is_none() {
+                ", and the commit has no Cargo.lock"
+            } else {
+                ""
+            },
+        ));
     }
-    if missing.is_empty() || platform_is_complete(env, scratch_root) {
-        return None;
-    }
-    let named: Vec<&str> = missing.iter().take(NAMED).map(|p| shown(p)).collect();
+    let named = &missing[..missing.len().min(NAMED)];
     let more = missing.len() - named.len();
     Some(format!(
-        "{} of {} dependencies {} names, for all platforms together, {} not downloaded ({}{}); calls into them, and into the workspace's other dependencies, stay unresolved: run `cargo fetch` in {}, then index again",
+        "{} of {} dependencies {} names, for all platforms together, {} not {} ({}{}); calls into them, and into the workspace's other dependencies, stay unresolved: run `{step}` in {folder}, then index again",
         missing.len(),
         packages.len(),
         in_folder(root, "Cargo.lock"),
         if missing.len() == 1 { "is" } else { "are" },
+        if step == "cargo vendor" {
+            "vendored"
+        } else {
+            "downloaded"
+        },
         named.join(", "),
         if more > 0 {
             format!(" and {more} more")
         } else {
             String::new()
-        },
-        if root == "." {
-            "the repo's top folder"
-        } else {
-            root
         },
     ))
 }
@@ -76,20 +113,28 @@ fn shown(package: &str) -> &str {
     package.split('#').next().unwrap_or(package)
 }
 
-/// Whether Cargo, offline, has every package this platform needs. It builds nothing and runs no
-/// build script. False when Cargo cannot be run, or does not say.
-fn platform_is_complete(env: &Env, scratch_root: &Path) -> bool {
+/// What Cargo says of a workspace's packages.
+enum Asked {
+    /// It has every package this platform needs.
+    Complete,
+    /// `cargo metadata` fails, with this error.
+    Fails(String),
+    /// Cargo or rustc cannot be run.
+    DoesNotRun,
+}
+
+/// Asks Cargo, offline, whether it has every package this platform needs. It builds nothing and
+/// runs no build script.
+fn ask_cargo(env: &Env, scratch_root: &Path) -> Asked {
     let run = |program: &str, args: &[&str]| {
-        output_of(command(program, env, &[], Some(scratch_root)).args(args))
-            .ok()
-            .filter(|out| out.status.success())
+        let plain = [("CARGO_TERM_COLOR", "never")];
+        output_of(command(program, env, &plain, Some(scratch_root)).args(args)).ok()
     };
-    let Some(rustc) = run(&toolchain_program(env, "rustc"), &["-vV"]) else {
-        return false;
-    };
-    let report = String::from_utf8_lossy(&rustc.stdout).into_owned();
-    let Some(host) = report.lines().find_map(|line| line.strip_prefix("host: ")) else {
-        return false;
+    let rustc = run(&toolchain_program(env, "rustc"), &["-vV"]).filter(|out| out.status.success());
+    let report = rustc.map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let host = report.iter().flat_map(|report| report.lines());
+    let Some(host) = host.into_iter().find_map(|l| l.strip_prefix("host: ")) else {
+        return Asked::DoesNotRun;
     };
     let args = [
         "metadata",
@@ -99,55 +144,40 @@ fn platform_is_complete(env: &Env, scratch_root: &Path) -> bool {
         "--filter-platform",
         host.trim(),
     ];
-    run(&toolchain_program(env, "cargo"), &args).is_some()
-}
-
-/// The folders that Cargo's settings replace a source with (The Cargo Book, "Source Replacement"):
-/// in the `.cargo` folder of the workspace's folder `root` and of each above it, and in Cargo's
-/// home. They are read on disk, as Cargo reads them. A relative one is below the folder that holds
-/// the settings' own folder.
-fn vendor_folders(env: &Env, root: Option<&Path>) -> Vec<String> {
-    /// Only a `[source]` table has the key `directory`, however the file writes its tables.
-    static DIRECTORY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?m)^[^#\n]*?\bdirectory\s*=\s*(?:"([^"\n]*)"|'([^'\n]*)')"#)
-            .expect("a valid pattern")
-    });
-    static REPLACED: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^[^#\n]*\breplace-with\s*=").expect("a valid pattern"));
-    let mut settings: Vec<_> = root
-        .into_iter()
-        .flat_map(Path::ancestors)
-        .map(|dir| dir.join(".cargo"))
-        .collect();
-    settings.push(cargo_home(env).into());
-    let mut replaced = false;
-    let mut folders = Vec::new();
-    for dir in settings {
-        for name in ["config.toml", "config"] {
-            let Ok(text) = std::fs::read_to_string(dir.join(name)) else {
-                continue;
-            };
-            replaced |= REPLACED.is_match(&text);
-            let base = dir.parent().unwrap_or(&dir);
-            folders.extend(DIRECTORY.captures_iter(&text).filter_map(|found| {
-                let written = found.get(1).or_else(|| found.get(2))?.as_str();
-                Some(base.join(written).to_string_lossy().into_owned())
-            }));
+    match run(&toolchain_program(env, "cargo"), &args) {
+        Some(out) if out.status.success() => Asked::Complete,
+        Some(out) => {
+            let error = String::from_utf8_lossy(&out.stderr).into_owned();
+            match error.lines().any(|line| line.starts_with(ERROR)) {
+                true => Asked::Fails(error),
+                false => Asked::DoesNotRun,
+            }
         }
+        None => Asked::DoesNotRun,
     }
-    if replaced { folders } else { Vec::new() }
 }
 
-/// Whether a vendor folder holds the package, in a folder `cargo vendor` names `<name>` or
-/// `<name>-<version>`.
-fn vendors(dir: &str, package: &str) -> bool {
-    /// A crate's name has no dot, so its version starts at the last dash before the first one.
-    static NAME: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^([^.]+)-[0-9]+\.").expect("a valid pattern"));
-    let package = shown(package);
-    let name = NAME.captures(package).map(|found| found[1].to_string());
-    [Some(package.to_string()), name]
-        .into_iter()
-        .flatten()
-        .any(|folder| Path::new(&join(&[dir, &folder, "Cargo.toml"])).exists())
+/// What Cargo starts an error with.
+const ERROR: &str = "error: ";
+
+/// Whether Cargo's error is that it has not all the crates: it then says that it is offline.
+fn lacks_crate(error: &str) -> bool {
+    static OFFLINE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"--offline\b|\boffline mode\b").expect("a valid pattern"));
+    OFFLINE.is_match(error)
+}
+
+/// The first line of Cargo's error, with the last cause it names. A path in the scratch copy is
+/// written as the repo's.
+fn cause(error: &str, copy: &Path) -> String {
+    let copy = copy.to_string_lossy();
+    let error = error
+        .replace(&format!("{copy}/./"), "")
+        .replace(&format!("{copy}/"), "")
+        .replace(&*copy, ".");
+    let first = error.lines().find_map(|line| line.strip_prefix(ERROR));
+    let last = error.rsplit_once("Caused by:\n").map(|(_, cause)| cause);
+    let last = last.and_then(|cause| cause.lines().map(str::trim).find(|line| !line.is_empty()));
+    let lines: Vec<&str> = first.into_iter().chain(last).collect();
+    capped(lines.join(": "))
 }
