@@ -201,7 +201,7 @@ pub fn failed_answer() -> ToolAnswer {
 }
 
 /// "1 file", "3 files".
-fn counted(n: usize, one: &str) -> String {
+pub(crate) fn counted(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 

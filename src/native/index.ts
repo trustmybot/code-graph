@@ -115,7 +115,7 @@ export type MapOptions = { path?: string; depth?: number };
 export type ScopeOptions = { objective: string; anchors: string[]; path?: string; k?: number } & AreaOptions;
 
 /** What an impact is asked besides the name, as `impact` takes it. */
-export type ImpactOptions = { path?: string; maxDepth?: number; includePossible?: boolean; limit?: number; offset?: number };
+export type ImpactOptions = { path?: string; maxDepth?: number; includePossible?: boolean; unreachable?: boolean; limit?: number; offset?: number };
 
 /** What `lookupSymbol` answers: cards, or the calls to an undefined name, or the nearest names. */
 export type SymbolLookup = ReturnType<typeof lookupSymbol>;

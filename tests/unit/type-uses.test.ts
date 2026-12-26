@@ -82,6 +82,29 @@ const FILES: Record<string, string> = {
     "export function outside(p: Promise<string>, d: Database, g: Gone, w: Row) { return [p, d, g, w]; }",
     "",
   ].join("\n"),
+  "src/local.ts": [
+    "interface Item { file: 1 }", //                                      1
+    "export function first() {", //                                       2
+    "  interface Item { a: 1 }", //                                       3
+    "  interface Item { b: 2 }", //                                       4
+    "  class Cell { x = 1; }", //                                         5
+    "  function reads(i: Item, c: Cell) { return [i, c]; }", //           6
+    "  if (reads.length) {", //                                           7
+    "    type Item = 2;", //                                              8
+    "    const within = (i: Item) => i;", //                              9
+    "    return within;", //                                              10
+    "  }", //                                                             11
+    "  return reads;", //                                                 12
+    "}", //                                                               13
+    "export function second() {", //                                      14
+    "  type Item = 3;", //                                                15
+    "  class Cell { y = 2; }", //                                         16
+    "  const takes = (i: Item, c: Cell, of: typeof Cell) => [i, c, of];", // 17
+    "  return takes;", //                                                 18
+    "}", //                                                               19
+    "export function third(i: Item) { return i; }", //                    20
+    "",
+  ].join("\n"),
   "tests/rows.test.ts": "import type { Row } from '../src/db/rows.ts';\nexport function fake(): Row { return { id: 1 }; }\n",
 };
 
@@ -142,6 +165,24 @@ describe.each(["name-based", "type-based"])("a use of a type, %s", (strategy) =>
     expect(ask((db) => db.query("SELECT count(*) AS n FROM edges WHERE kind = 'uses_type' AND dst_id IS NULL").get())).toEqual({ n: 0 });
   });
 
+  test("a use links to the type of its name declared nearest around it, each scope's a symbol of its own", async () => {
+    const rows = ask(
+      (db) =>
+        db
+          .query(
+            `SELECT s.qualified_name || ' ' || d.qualified_name || '@' || d.start_line AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+             WHERE e.layer = ? AND e.kind = 'uses_type' AND s.path = 'src/local.ts' ORDER BY 1`,
+          )
+          .all(MAIN_LAYER) as { edge: string }[],
+    );
+    expect(rows.map((r) => r.edge)).toEqual(["reads Cell@5", "reads Item@3", "takes Cell@16", "takes Item@15", "third Item@1", "within Item@8"]);
+    // The two declarations of one scope are one interface.
+    const items = ask((db) => db.query("SELECT start_line AS line FROM symbols WHERE layer = ? AND path = 'src/local.ts' AND name = 'Item' ORDER BY 1").all(MAIN_LAYER)) as { line: number }[];
+    expect(items.map((i) => i.line)).toEqual([1, 3, 8, 15]);
+    const unused = ask((db) => deadCode(db, MAIN_LAYER, { category: "unused", kind: "type", limit: 200 })).rows.map((r) => r.qualifiedName);
+    expect(unused).not.toContain("Cell");
+  });
+
   test("a card lists its type users apart from its callers, capped and counted", async () => {
     const row = card("Row");
     expect(row.callers).toEqual([]);
@@ -193,5 +234,11 @@ describe.each(["name-based", "type-based"])("a use of a type, %s", (strategy) =>
     const after = commitFiles(repo, { "src/db/rows.ts": ROWS.replace("Red, Blue", "Red, Green") }, "green");
     const text = await run("diff", commit, after, "--strategy", strategy);
     expect(text).toContain("    callers (2):\n      function src/values.ts#red:5 (uses_type)\n      function src/values.ts#names:6 (uses_type)");
+  });
+
+  test("diff names a type of a function by the function, and changes that one alone", async () => {
+    const after = commitFiles(repo, { "src/local.ts": FILES["src/local.ts"]!.replace("type Item = 3;", "type Item = 4;") }, "four");
+    const answer = JSON.parse(await run("diff", `${after}~1`, after, "--strategy", strategy, "--json")) as { changed: { items: { base: { kind: string; qualifiedName: string } }[] } };
+    expect(answer.changed.items.map((r) => r.base).filter((s) => s.kind === "type").map((s) => s.qualifiedName)).toEqual(["second › Item"]);
   });
 });

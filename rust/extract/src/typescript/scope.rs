@@ -734,6 +734,11 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
     /// `local_binding` does not follow: a `var` hoisted out of a block, a declaration of another
     /// `case`, one a namespace exports, an enum or a namespace, and a class expression's own name.
     pub fn hides(&self, node: Node<'_>, name: &str) -> bool {
+        self.hiding_scope(node, name).is_some()
+    }
+
+    /// The nearest scope around `node` with a binding `hides` finds.
+    pub fn hiding_scope<'n>(&self, node: Node<'n>, name: &str) -> Option<Node<'n>> {
         let src = self.src;
         let declares = |block: Node<'_>| {
             named(block)
@@ -757,10 +762,10 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
                 false
             };
             if hidden || VAR_SCOPES.contains(&kind) && !self.hoisted(at, name).is_empty() {
-                return true;
+                return Some(at);
             }
         }
-        false
+        None
     }
 
     fn of_name(&self, object: Node<'t>) -> Receiver {

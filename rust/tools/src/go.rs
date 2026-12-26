@@ -19,8 +19,10 @@
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
+
+mod vendored;
 
 use crate::contract::{
     Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
@@ -37,14 +39,9 @@ use crate::spawn::{
 /// The helper's source, the very file the TypeScript adapter builds.
 pub const GOTYPES: &str = include_str!("../../../src/languages/go/gotypes.go");
 
-/// The settings files of a Go module or workspace that the go command reads beside the code.
-pub const SETTINGS_FILES: [&str; 5] = [
-    "go.mod",
-    "go.sum",
-    "go.work",
-    "go.work.sum",
-    "vendor/modules.txt",
-];
+/// The settings files of a Go module or workspace that the go command reads beside the code; the
+/// list of the vendored modules is vendored.rs's.
+pub const SETTINGS_FILES: [&str; 4] = ["go.mod", "go.sum", "go.work", "go.work.sum"];
 
 /// The environment the helper runs in: no module is downloaded, no other Go toolchain is fetched,
 /// no C compiler runs and no workspace takes over.
@@ -54,6 +51,10 @@ pub const HELPER_ENV: [(&str, &str); 4] = [
     ("CGO_ENABLED", "0"),
     ("GOWORK", "off"),
 ];
+
+/// The variable that names the helper's file of stand-ins for paths of the repo's copy, in the form
+/// of the go command's `-overlay`; not set when the copy has no vendored packages.
+const OVERLAY_ENV: &str = "CODE_GRAPH_GO_OVERLAY";
 
 /// The rule a may edge to a method that implements a called interface method is made by.
 pub const OVERRIDE_RULE: &str = "override";
@@ -487,14 +488,15 @@ fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutp
 }
 
 /// Writes the repo's Go files and the settings files of every folder that holds them under
-/// `scratch`, runs the helper and reads its answer.
+/// `scratch`, with the packages the repo at `repo_dir` vendors, runs the helper and reads its answer.
 fn run_in(
     scratch: &Path,
-    files: &[(String, String)],
-    read: &dyn Fn(&str) -> Option<String>,
+    repo_dir: &Path,
+    input: &ToolInput,
     program: &str,
     helper: &str,
 ) -> Result<HelperOutput, String> {
+    let (files, read) = (&input.files, input.read);
     let io = |error: std::io::Error| error.to_string();
     let repo = scratch.join("repo");
     let write = |rel: &str, text: &str| -> Result<(), String> {
@@ -504,8 +506,9 @@ fn run_in(
         }
         std::fs::write(&file, text).map_err(io)
     };
+    let vendored = vendored::lay_out(repo_dir, scratch, input)?;
     for (rel, text) in files {
-        if rel.ends_with(".go") {
+        if rel.ends_with(".go") && !vendored.set_aside.contains(rel) {
             write(rel, text)?;
         }
     }
@@ -526,23 +529,30 @@ fn run_in(
         .arg(program_path(program))
         .arg(&repo)
         .envs(HELPER_ENV);
+    command.env_remove(OVERLAY_ENV);
+    if let Some(stand_ins) = vendored.stand_ins {
+        let overlay = scratch.join("overlay.json");
+        let text = serde_json::json!({ "Replace": stand_ins }).to_string();
+        std::fs::write(&overlay, text).map_err(io)?;
+        command.env(OVERLAY_ENV, &overlay);
+    }
     let heard =
         run_marked(command, helper).map_err(|why| format!("the Go helper failed: {why}"))?;
     output_of(heard.lines, heard.ended)
 }
 
 /// Runs the helper on the repo's files, written to a scratch folder with the module settings files
-/// of every folder that holds Go code, and returns its answer. A package it could not check at all
-/// makes the whole answer no answer.
+/// of every folder that holds Go code and the packages the repo at `repo_dir` vendors, and returns
+/// its answer. A package it could not check at all makes the whole answer no answer.
 pub fn run_helper(
-    files: &[(String, String)],
-    read: &dyn Fn(&str) -> Option<String>,
+    repo_dir: &Path,
+    input: &ToolInput,
     program: &str,
     helper: &str,
     place: &ScratchPlace,
 ) -> Result<HelperOutput, String> {
     let scratch = place.make()?;
-    run_in(scratch.path(), files, read, program, helper)
+    run_in(scratch.path(), repo_dir, input, program, helper)
 }
 
 /// A node of one file, by its index among all the input's nodes.
@@ -744,6 +754,7 @@ struct OpenedGo {
     program: String,
     helper: String,
     scratch: ScratchPlace,
+    repo_dir: PathBuf,
 }
 
 impl OpenedTool for OpenedGo {
@@ -751,9 +762,10 @@ impl OpenedTool for OpenedGo {
         sink.read_from(&cache_folders(
             sums_of(&input.files, input.read).iter().map(String::as_str),
         ));
+        sink.read_from(&vendored::places(&input.files, input.read));
         let out = run_helper(
-            &input.files,
-            input.read,
+            &self.repo_dir,
+            input,
             &self.program,
             &self.helper,
             &self.scratch,
@@ -794,6 +806,7 @@ impl LanguageTool for GoTypeChecker {
                 program: found.path.clone(),
                 helper,
                 scratch,
+                repo_dir: repo_dir.to_path_buf(),
             })),
             Err(why) => Opened::Unavailable(why),
         }
@@ -844,8 +857,8 @@ impl LanguageTool for GoTypeChecker {
         Some(lines.join("\n"))
     }
 
-    /// The module cache: of each module version go.sum lists, whether the cache holds it; then the
-    /// Go settings that select what is loaded.
+    /// The module cache: of each module version go.sum lists, whether the cache holds it; of each
+    /// folder that may vendor packages, what it holds; then the Go settings that select what is loaded.
     fn built_with(
         &self,
         repo_dir: &Path,
@@ -863,6 +876,10 @@ impl LanguageTool for GoTypeChecker {
             cache.as_deref().unwrap_or("none")
         )];
         for place in places {
+            if let Some(line) = vendored::record(repo_dir, place) {
+                lines.push(line);
+                continue;
+            }
             let held = cache.as_ref().is_some_and(|cache| {
                 let mut parts = vec![cache.as_str()];
                 parts.extend(place.split('/'));

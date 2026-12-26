@@ -248,17 +248,25 @@ fn user_folders(spawned: &ProgramCopy, places: &CopyPlaces) -> Vec<String> {
 }
 
 /// The user's own copy of a program, step 2 of the find order alone: its path when one is found at
-/// a version code-graph supports; None when there is none, or only one that is older or does not
-/// run. A library has no user's copy.
-pub fn user_copy(tool: &ToolCopy, places: &CopyPlaces) -> Option<String> {
+/// a version code-graph supports; None when there is none, or only one that is older; an error,
+/// which names it and says why, when the one there does not run. A library has no user's copy.
+pub fn user_copy(tool: &ToolCopy, places: &CopyPlaces) -> Result<Option<String>, String> {
     let ToolCopy::Program(spawned) = tool else {
-        return None;
+        return Ok(None);
     };
-    let mine = on_path(&spawned.program, &user_folders(spawned, places))?;
-    report_of(spawned, &mine)
-        .ok()
-        .filter(|report| (spawned.supported)(report))
-        .map(|_| mine)
+    let Some(mine) = on_path(&spawned.program, &user_folders(spawned, places)) else {
+        return Ok(None);
+    };
+    match report_of(spawned, &mine) {
+        Ok(report) => Ok((spawned.supported)(&report).then_some(mine)),
+        Err(fails) => Err(does_not_run(spawned, &mine, &fails)),
+    }
+}
+
+/// Said of a user's copy that does not run. It is named by its command, never by `what`: it may be
+/// no JDK at all, as macOS's /usr/bin/java stub is when no JDK is installed.
+fn does_not_run(tool: &ProgramCopy, file: &str, fails: &str) -> String {
+    format!("the `{}` at {file} does not run ({fails})", tool.program)
 }
 
 /// Finds the copy of a tool to use, in the one order above.
@@ -323,9 +331,7 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
                 "the `{}` at {mine} is {report}, older than {}, the lowest {program} supports",
                 spawned.program, spawned.lowest
             ),
-            // Named by its command, never by `what`: a copy that does not run may be no JDK at all,
-            // as macOS's /usr/bin/java stub is when no JDK is installed.
-            Err(fails) => format!("the `{}` at {mine} does not run ({fails})", spawned.program),
+            Err(fails) => does_not_run(spawned, &mine, &fails),
         });
     }
     // 3. The program's own copy in its tools folder; a language has none.

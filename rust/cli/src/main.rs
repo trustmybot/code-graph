@@ -120,12 +120,12 @@ fn write(run: &Run) {
 }
 
 /// Stops the language tools when a signal asks the program to end, then ends as the signal would
-/// have it: the terminal sends an interrupt to the tools too, but a host or `kill` to the program
-/// alone. A signal the caller had the program ignore, as `nohup` does, stays ignored. Windows has
+/// have it: a host or `kill` sends it to the program alone, and the tools run in process groups of
+/// their own, which the terminal's signals do not reach. A signal the caller had the program ignore, as `nohup` does, stays ignored. Windows has
 /// no such signals: it ends every program of the console on Ctrl+C.
 #[cfg(unix)]
 fn stop_tools_when_interrupted() {
-    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     let ignored = |signal: i32| {
         // SAFETY: with no new action the call only writes the present one to the struct it is
         // given, for which all zeros is a value.
@@ -135,7 +135,7 @@ fn stop_tools_when_interrupted() {
                 && now.sa_sigaction == libc::SIG_IGN
         }
     };
-    let heard: Vec<i32> = [SIGHUP, SIGINT, SIGTERM]
+    let heard: Vec<i32> = [SIGHUP, SIGINT, SIGQUIT, SIGTERM]
         .into_iter()
         .filter(|signal| !ignored(*signal))
         .collect();
@@ -147,6 +147,7 @@ fn stop_tools_when_interrupted() {
                 let _ = signal_hook::low_level::emulate_default_handler(signal);
             }
         });
+        code_graph_tools::running::use_own_groups();
     }
 }
 

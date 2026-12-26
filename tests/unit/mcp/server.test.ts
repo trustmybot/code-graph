@@ -40,7 +40,6 @@ const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: 
 const WRITES_DIFF_LAYERS = { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const annotationsOf = (name: string) => (name === "code_graph_diff" ? WRITES_DIFF_LAYERS : READ_ONLY);
 
-const BASE_TOOLS = ["code_graph_map", "code_graph_find", "code_graph_scope", "code_graph_stats", "code_graph_impact", "code_graph_tests_for", "code_graph_symbol", "code_graph_duplicates", "code_graph_edges", "code_graph_unresolved", "code_graph_dead", "code_graph_path", "code_graph_diff"];
 const ALL_TOOLS = [
   "code_graph_map",
   "code_graph_find",
@@ -134,7 +133,7 @@ afterAll(() => {
 });
 
 describe("the tool list", () => {
-  test("names the server code-graph with package.json's version, and lists the base tools with their schemas and annotations, read-only for all but code_graph_diff", async () => {
+  test("names the server code-graph with package.json's version, and lists every tool with their schemas and annotations, read-only for all but code_graph_diff", async () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     await index(repo);
@@ -143,7 +142,7 @@ describe("the tool list", () => {
     expect(SERVER_NAME).toBe("code-graph");
     expect(SERVER_VERSION).toBe(PACKAGE_VERSION);
     const { tools } = await client.listTools();
-    expect(tools.map((t) => t.name)).toEqual(BASE_TOOLS);
+    expect(tools.map((t) => t.name)).toEqual(ALL_TOOLS);
     for (const tool of tools) {
       expect(tool.annotations).toEqual(annotationsOf(tool.name));
       expect(tool.inputSchema.type).toBe("object");
@@ -164,7 +163,55 @@ describe("the tool list", () => {
     await client.close();
   });
 
-  test("lists code_graph_area_list and code_graph_concept_list once the graph holds an area and a concept", async () => {
+  test("is the same with nothing declared, with an area only and with a concept too, and each list says in a normal answer what is not declared", async () => {
+    const repo = path.join(scratch, "shop");
+    const commit = gitRepo(repo, SHOP);
+    await index(repo);
+    const client = await connect(repo);
+    const session = new GraphSession(repo);
+    const listed = async () => {
+      const names = (await client.listTools()).tools.map((t) => t.name);
+      expect(session.listTools().map((t) => t.name)).toEqual(names);
+      return names;
+    };
+    const noteOf = async (name: string, args: Record<string, unknown> = {}) => {
+      const result = await call(client, name, args);
+      expect(result.isError).toBeUndefined();
+      return json(result).note as string | undefined;
+    };
+    const declare = (write: (db: ReturnType<typeof openGraphDb>) => void) => {
+      const db = openGraphDb(repo);
+      try {
+        write(db);
+      } finally {
+        db.close();
+      }
+    };
+    const noArea = "No area is declared; add one with `code-graph area set <name>";
+    const noConcept = "No concept is declared; add one with `code-graph concept set <name>";
+
+    expect(await listed()).toEqual(ALL_TOOLS);
+    expect(await noteOf("code_graph_area_list")).toStartWith(noArea);
+    for (const args of [{}, { names_only: true }, { query: "tax" }, { path: "src" }, { gaps: "files" }, { gaps: "anchors" }]) {
+      expect(await noteOf("code_graph_concept_list", args)).toStartWith(noConcept);
+    }
+
+    declare((db) => expect("area" in upsertArea(db, ACTOR, { name: "billing", purpose: "Prices and tax.", include: ["src/shop.ts"], exclude: [] }, commit)).toBe(true));
+    expect(await listed()).toEqual(ALL_TOOLS);
+    expect(await noteOf("code_graph_area_list")).toBeUndefined();
+    expect(await noteOf("code_graph_concept_list")).toStartWith(noConcept);
+
+    declare((db) => expect(upsertConcept(db, ACTOR, { name: "checkout total", kind: "flow", body: "checkout adds tax.", anchors: [parseAnchor("src/cart.ts")] }, { repoDir: repo, commit }).concept).not.toBeNull());
+    expect(await listed()).toEqual(ALL_TOOLS);
+    // A filter that matches no concept is no graph without one.
+    for (const args of [{}, { names_only: true }, { query: "nowhere" }, { gaps: "files" }]) {
+      expect(await noteOf("code_graph_concept_list", args)).toBeUndefined();
+    }
+    expect(await noteOf("code_graph_concept_list", { gaps: "anchors" })).toStartWith("A row is a lead to check");
+    await client.close();
+  });
+
+  test("code_graph_area_list and code_graph_concept_list answer from an area and a concept", async () => {
     const repo = path.join(scratch, "shop");
     const commit = gitRepo(repo, SHOP);
     await index(repo);
@@ -272,7 +319,7 @@ describe("the tool list", () => {
     const repo = path.join(scratch, "shop");
     gitRepo(repo, SHOP);
     const client = await connect(repo);
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(BASE_TOOLS);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(ALL_TOOLS);
     await client.close();
   });
 });
@@ -631,7 +678,7 @@ describe("code-graph mcp over stdio", () => {
     const client = new Client({ name: "test", version: "0.0.0" });
     await client.connect(transport);
     expect(client.getServerVersion()?.name).toBe("code-graph");
-    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(BASE_TOOLS);
+    expect((await client.listTools()).tools.map((t) => t.name)).toEqual(ALL_TOOLS);
     const found = await call(client, "code_graph_find", { query: "checkout" });
     expect((json(found) as { hits: unknown[] }).hits[0]).toMatchObject({ qualifiedName: "checkout", path: "src/cart.ts" });
     const bad = await call(client, "code_graph_symbol", {});
@@ -743,7 +790,7 @@ describe("a GraphSession a host mounts in its own process", () => {
     expect(found.hits[0]).toMatchObject({ qualifiedName: "refund", path: "src/refund.ts" });
     expect(found.freshness.commit).toBe(otherCommit);
     expect(names(json(await session.call("code_graph_find", { query: "tax" })) as Hits)).not.toContain("tax");
-    expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+    expect(session.listTools().map((t) => t.name)).toEqual(ALL_TOOLS);
     expect(fileHash(file)).toBe(before);
 
     // A repo with no graph of its own reads the named file just the same.
@@ -770,7 +817,7 @@ describe("a GraphSession a host mounts in its own process", () => {
     const db = openSqlite(graphDbPath(repo), { readwrite: true, create: false, strict: true });
     try {
       const session = new GraphSession(repo, { db, layer: TASK_LAYER });
-      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      expect(session.listTools().map((t) => t.name)).toEqual(ALL_TOOLS);
       const found = json(await session.call("code_graph_find", { query: "levy" })) as Hits;
       expect(found.hits[0]).toMatchObject({ qualifiedName: "levy" });
       expect(found.freshness.commit).toBe(second);
@@ -802,7 +849,7 @@ describe("a GraphSession a host mounts in its own process", () => {
     try {
       // The SDK v1 client types schema properties as object, no JsonValue, so the two lists compare as values.
       expect<unknown>(session.listTools()).toEqual((await client.listTools()).tools);
-      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      expect(session.listTools().map((t) => t.name)).toEqual(ALL_TOOLS);
     } finally {
       await client.close();
     }
@@ -877,11 +924,11 @@ describe("a GraphSession a host mounts in its own process", () => {
     try {
       // The SDK v1 client types schema properties as object, no JsonValue, so the two lists compare as values.
       expect<unknown>(session.listTools()).toEqual((await client.listTools()).tools);
-      expect(session.listTools().map((t) => t.name)).toEqual(BASE_TOOLS);
+      expect(session.listTools().map((t) => t.name)).toEqual(ALL_TOOLS);
       // A host serving read tools only filters on readOnlyHint: every tool listed carries it but
       // code_graph_diff, which writes diff layers to graph.db, so such a host leaves it out.
       for (const tool of session.listTools()) expect(tool.annotations?.readOnlyHint).toBe(tool.name !== "code_graph_diff");
-      expect(session.listTools().filter((t) => t.annotations?.readOnlyHint).map((t) => t.name)).toEqual(BASE_TOOLS.filter((name) => name !== "code_graph_diff"));
+      expect(session.listTools().filter((t) => t.annotations?.readOnlyHint).map((t) => t.name)).toEqual(ALL_TOOLS.filter((name) => name !== "code_graph_diff"));
       const direct = await session.call("code_graph_find", { query: "tax" });
       expect(direct).toEqual(await call(client, "code_graph_find", { query: "tax" }));
       expect((json(direct) as Hits).freshness.commit).toBe(first);

@@ -301,7 +301,7 @@ fn real_of(path: &Path) -> std::io::Result<PathBuf> {
 
 /// A real path as programs write it: on Windows, without the `\\?\` that `canonicalize` puts before
 /// a drive, which many programs do not read.
-fn plain(path: PathBuf) -> PathBuf {
+pub(crate) fn plain(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     if let Some(rest) = path.to_str().and_then(|path| path.strip_prefix(r"\\?\"))
         && rest.as_bytes().get(1) == Some(&b':')

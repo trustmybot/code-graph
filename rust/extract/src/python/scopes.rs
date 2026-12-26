@@ -171,7 +171,7 @@ pub struct Found {
     index: HashMap<String, usize>,
     pub not_own: HashSet<String>,
     pub globals: Vec<String>,
-    deleted: Vec<String>,
+    pub deleted: Vec<String>,
 }
 
 impl Found {
@@ -365,7 +365,8 @@ fn scope_found(scope: Node<'_>, src: &Source16, is_stub: &dyn Fn(Node<'_>) -> bo
     found
 }
 
-fn walk_scope(
+/// Finds what the statements and expressions under `node` bind in the scope they are written in.
+pub fn walk_scope(
     node: Node<'_>,
     src: &Source16,
     is_stub: &dyn Fn(Node<'_>) -> bool,
@@ -376,7 +377,13 @@ fn walk_scope(
     }
 }
 
-fn walk_node(c: Node<'_>, src: &Source16, is_stub: &dyn Fn(Node<'_>) -> bool, found: &mut Found) {
+/// `walk_scope` of one node, itself included.
+pub fn walk_node(
+    c: Node<'_>,
+    src: &Source16,
+    is_stub: &dyn Fn(Node<'_>) -> bool,
+    found: &mut Found,
+) {
     match c.kind() {
         "function_definition" | "class_definition" => {
             if let Some(n) = field_text(c, "name", src).filter(|n| !n.is_empty()) {

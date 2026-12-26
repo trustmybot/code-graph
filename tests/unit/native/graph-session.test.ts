@@ -68,8 +68,7 @@ describe("GraphSessionNative lists the tools as GraphSession did", () => {
   for (const name of NAMES) {
     test(name, () => {
       const listed = sameList(`listTools ${name}`, sessions(repos[name]));
-      if (name === "shop") expect(listed).toHaveLength(Object.keys(toolsNative()).length);
-      else expect(listed).not.toContain("code_graph_concept_list");
+      expect(listed).toHaveLength(Object.keys(toolsNative()).length);
     });
   }
 });
@@ -115,7 +114,7 @@ describe("GraphSessionNative answers from the graph and layer a source names", (
     expect(await sameCall(`shop, layer ${MAIN_LAYER}: code_graph_stats`, sessions(repos.shop, { layer: MAIN_LAYER }), "code_graph_stats", {})).toContain("TypeScript");
     const missing = sessions(repos.shop, { layer: "task:nope" });
     expect(await sameCall("shop, layer task:nope: code_graph_stats", missing, "code_graph_stats", {})).toContain('no layer "task:nope"');
-    expect(sameList("listTools shop, layer task:nope", missing)).not.toContain("code_graph_concept_list");
+    expect(sameList("listTools shop, layer task:nope", missing)).toContain("code_graph_concept_list");
   });
 
   test("a graph file that is not there", async () => {

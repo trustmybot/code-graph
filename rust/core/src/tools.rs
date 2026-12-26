@@ -700,7 +700,7 @@ pub fn rust_answer(input: String, program: String, env: String) -> Result<String
 pub fn rust_built_with(places: Vec<String>, env: String) -> Result<String> {
     let env = env_of(&env)?;
     let state_dir = kit::machine_places(&env, kit::PROGRAM_NAME).state_dir;
-    Ok(rust_tool::built_with_in(&env, &places, &state_dir).packages)
+    Ok(rust_tool::built_with_in(&env, None, &places, &state_dir).packages)
 }
 
 /// Whether a `pyrefly --version` report is a Pyrefly code-graph supports.

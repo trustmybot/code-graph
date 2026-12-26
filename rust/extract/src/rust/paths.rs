@@ -8,8 +8,8 @@ use std::iter;
 use tree_sitter::Node;
 
 use super::conditions::{
-    files_included, files_of, files_placed, is_conditional, is_placed, modules_written_around,
-    paths_of,
+    files_included, files_of, files_placed, is_conditional, is_of_line, is_placed,
+    modules_written_around, paths_of, places_of,
 };
 use super::{
     Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, UNNAMED, field_text, is_module_scope, scope_of,
@@ -252,13 +252,58 @@ impl<'t> RustFile<'_, 't> {
             }
             files_placed(node, src)
         };
+        let in_macro = !paths.is_empty() && !is_of_line(node, src);
         for path in paths {
             for module in &folders {
                 self.out.export(ExtractedExport::Placed {
                     module: module.clone(),
                     path: path.clone(),
+                    in_macro,
                 });
             }
+        }
+    }
+
+    /// The places the file of the line `mod name;` may be at, for the resolver; `in_test` when the
+    /// line is test code. The outermost `#[path]` counts from the file's own folder when no inline
+    /// module stands around what it is on, and from that module's folder otherwise
+    /// (items/modules.html#the-path-attribute).
+    pub(super) fn file_loaded(&mut self, line: Node<'t>, in_test: bool) {
+        let src = self.src;
+        let mut around: Vec<Node<'t>> = iter::once(line)
+            .chain(ancestors(line).filter(|n| n.kind() == MOD_ITEM))
+            .collect();
+        around.reverse();
+        let mut places = vec![(String::new(), false, false, in_test)];
+        for (depth, module) in around.into_iter().enumerate() {
+            let (given, by_name) = places_of(module, src);
+            let name = field_text(module, "name", src).filter(|_| by_name);
+            let steps: Vec<(String, bool, bool)> = given
+                .into_iter()
+                .map(|(path, only)| (path, true, only))
+                .chain(name.map(|name| (plain(&name), false, false)))
+                .collect();
+            places = places
+                .iter()
+                .flat_map(|(outer, _, beside, only)| {
+                    steps.iter().map(move |(step, by_path, only_here)| {
+                        let path = match outer.as_str() {
+                            "" => step.clone(),
+                            _ => format!("{outer}/{step}"),
+                        };
+                        let beside = *beside || (depth == 0 && *by_path);
+                        (path, *by_path, beside, *only || *only_here)
+                    })
+                })
+                .collect();
+        }
+        for (path, by_path, beside, in_test) in places {
+            self.out.export(ExtractedExport::Loads {
+                path,
+                by_path,
+                beside,
+                in_test,
+            });
         }
     }
 

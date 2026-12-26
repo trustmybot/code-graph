@@ -10,7 +10,7 @@
 // The cases: a repo per language with its real tool (javac, Go's type checker, rust-analyzer,
 // clangd for C and for C++, Pyrefly, the TypeScript compiler), a repo mixing them, a second commit
 // built on the first, a run with every tool missing, a run with tools off by setting, and the
-// benchmark's pinned repos when they are fetched, their answers' counts and each table's row count
+// benchmark's pinned repos when they and what they depend on are fetched, their answers' counts and each table's row count
 // frozen, with Python's recall gate on the Rust graph. A static language is never tested without its
 // compiler: a missing tool fails the test. Each test asserts its case is present.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -22,10 +22,10 @@ import path from "node:path";
 import { BASE_LAYER, type BuildStats, type CopyPlaces, layerNoteParts } from "../../../src/index.ts";
 import { languageTexts } from "../../benchmark/graph.ts";
 import { scoreRuntime } from "../../benchmark/python.ts";
-import { readRuntime } from "../../benchmark/python_runtime.ts";
-import { BENCH_REPOS, locate } from "../../benchmark/repos.ts";
-import { compileDatabase } from "../../benchmark/c.ts";
-import { type PinnedRepo, pinnedRepo, PINNED_DATASETTE, PINNED_FLASK, PINNED_HTTPX, PINNED_REQUESTS, PINNED_RICH } from "../../lib/pinned-repo.ts";
+import { readRuntime, runtimeKeysNeed } from "../../benchmark/python_runtime.ts";
+import { BENCH_REPOS } from "../../benchmark/repos.ts";
+import { compileDatabaseNeed, cratesNeed, type Need, pinnedTest } from "../../lib/pinned-needs.ts";
+import { type PinnedRepo, PINNED_DATASETTE, PINNED_FLASK, PINNED_HTTPX, PINNED_REQUESTS, PINNED_RICH } from "../../lib/pinned-repo.ts";
 import { dependencyFolder } from "../../lib/pinned-tools.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../../lib/project.ts";
 import type { BuildRun } from "./build-types-run.ts";
@@ -769,15 +769,16 @@ describe("no tool to ask", () => {
 // ---- The benchmark ----
 
 describe("the benchmark's pinned repos, type-based", () => {
+  /** What a language's saved answer needs beside the repo; TypeScript's, Java's and Go's were saved with none of the repo's packages. */
+  const NEEDS: Partial<Record<string, readonly Need[]>> = { rust: [cratesNeed], c: [compileDatabaseNeed], cpp: [compileDatabaseNeed] };
   // TypeScript, Java, Go, Rust, C and C++: the Rust graph's answer and row counts are the TypeScript one's.
   for (const r of BENCH_REPOS.filter((r) => ["typescript", "java", "go", "rust", "c", "cpp"].includes(r.language))) {
-    const where = locate(r);
-    const database = "folder" in where && (r.language === "c" || r.language === "cpp") ? compileDatabase(where.folder, r.fetched.env) : null;
-    const ready = "folder" in where && (database === null || "file" in database);
-    test.skipIf(!ready)(`${r.repo} (${r.language}): the Rust graph's answer and row counts are the TypeScript one's`, () => {
-      if (!("folder" in where)) throw new Error(where.error);
+    pinnedTest(`${r.repo} (${r.language}): the Rust graph's answer and row counts are the TypeScript one's`, [{ repo: r.fetched, needs: NEEDS[r.language] }], (folder) => {
       const graphs = newGraphs();
-      expectSameBuild(`${r.repo} (${r.language})`, graphs, where.folder, where.ref, { counted: true });
+      // An empty module cache, whatever this machine's holds.
+      const noModules = path.join(scratch, "no-modules");
+      mkdirSync(noModules, { recursive: true });
+      expectSameBuild(`${r.repo} (${r.language})`, graphs, folder, r.pinned.commit, { counted: true, env: { GOMODCACHE: noModules } });
       // The TypeScript compiler's process answers for TypeScript and JavaScript alike, so none of the three falls back.
       for (const language of r.language === "typescript" ? ["typescript", "tsx", "javascript"] : [r.language]) expect(fallbacks(graphs.native, language)).toEqual([]);
     }, 3_600_000);
@@ -799,24 +800,22 @@ describe("the benchmark's pinned repos, type-based", () => {
     pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
   ];
   const PYTHON_FILES = new Set(["python"]) as Parameters<typeof languageTexts>[2];
-  const present = RUNTIME_REPOS.every((repo) => "folder" in pinnedRepo(repo) && !("error" in readRuntime(repo.name, repo.commit)));
-  test.skipIf(!present)("Python on the Rust graph: pooled runtime recall at least 82.6% and must precision at least 98.0%", () => {
+  pinnedTest("Python on the Rust graph: pooled runtime recall at least 82.6% and must precision at least 98.0%", RUNTIME_REPOS.map((repo) => ({ repo, needs: [runtimeKeysNeed(repo)] })), (...folders) => {
     let n = 0;
     let of = 0;
     let right = 0;
     let contradicted = 0;
     const report: string[] = [];
-    for (const repo of RUNTIME_REPOS) {
-      const at = pinnedRepo(repo);
-      if (!("folder" in at)) throw new Error("skip" in at ? at.skip : at.error);
+    for (const [i, repo] of RUNTIME_REPOS.entries()) {
+      const folder = folders[i]!;
       const runtime = readRuntime(repo.name, repo.commit);
       if ("error" in runtime) throw new Error(runtime.error);
       const graphs = newGraphs();
-      runBuilds({ repoDir: at.folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT });
+      runBuilds({ repoDir: folder, commit: repo.commit, layer: BASE_LAYER, force: true, strategy: "type-based", places: places(), native: graphs.native, typescriptScript: TYPESCRIPT_SCRIPT });
       // Read-write, as contentsOf opens: the graph is in WAL mode and its build left no -shm file, which a read-only connection cannot create.
       const db = openSqlite(graphs.native, { create: false });
       try {
-        const score = scoreRuntime(db, runtime, languageTexts(at.folder, repo.commit, PYTHON_FILES));
+        const score = scoreRuntime(db, runtime, languageTexts(folder, repo.commit, PYTHON_FILES));
         n += score.recall.n;
         of += score.recall.of;
         right += score.must.asJudged.right;

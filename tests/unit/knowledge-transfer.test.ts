@@ -730,7 +730,7 @@ describe("what an upgrade and a rebuild keep", () => {
       if (version >= 20) declared.push(["area_placements", "area_id = 'A1'"]);
       if (version >= 22) declared.push(["databases", "id = 'D1'"]);
       const read = () => onGraphFile((db) => declared.map(([table, where]) => db.query(`SELECT * FROM ${table} WHERE ${where}`).all() as Record<string, unknown>[]));
-      const onGraphFile = <T>(work: (db: import("bun:sqlite").Database) => T): T => {
+      const onGraphFile = <T>(work: (db: ReturnType<typeof openSqlite>) => T): T => {
         const db = openSqlite(file);
         try {
           return work(db);

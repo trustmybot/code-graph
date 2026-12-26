@@ -152,16 +152,21 @@ pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
   --json         print machine output
   --help         print this help"#;
 
-pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--include-possible] [--limit <n>] [--offset <n>]
+pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--include-possible] [--unreachable] [--limit <n>] [--offset <n>]
   List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth
   over proven calls and constructions, each with its depth, then the tests that cover the symbol or
   any caller. Code that runs a script in a process of its own is listed as running it, and is
   followed as a caller is. A cycle is walked once. With --include-possible, callers reached
   only through a possible (unproven) call are listed apart and labelled, never counted with the proven ones.
+  With --unreachable, what nothing would use once the symbol is removed is listed too, followed to the
+  end and through cycles, each with its lines and the removed symbol that used it last; then the tests
+  that reach nothing else. It judges by the uses `code-graph dead` reads, and counts what only a
+  possible use keeps off the list.
   A page cuts the tests too: testMore and possibleTestMore count those that follow it.
   --path <file>  the symbol's file, when several share the name (or write path#name)
   --depth <n>    the most calls away to walk, 1 or more; no limit by default
   --include-possible  follow possible (unproven) calls too, and list their callers and tests apart
+  --unreachable  list the functions, methods and classes, and the tests, that removing it leaves without a use; --depth does not limit it
   --limit <n>    callers per page, and tests per page, 1 to 500; default 50
   --offset <n>   callers and tests to skip, to read the next page; default 0
   --ref <ref>    the commit to compare the graph to; default HEAD
@@ -245,7 +250,8 @@ pub const TESTS_FOR_USAGE: &str = r#"Usage: code-graph tests-for <name or file>.
   List the tests to run for a change: those that cover each named symbol (or file) directly or
   through its callers at any depth, over proven calls, each once, with the symbol it reaches and
   how many calls away it is. A test that runs a script in a process of its own covers what the
-  script loads and calls, and one that reads a file as text covers the file; the line says so. When a symbol has no test, the test files that load a module by a path
+  script loads and calls, and one that reads a file as text covers the file; the line says so. The tests that only a
+  possible, unproven use leads to are listed apart. When a symbol has no test, the test files that load a module by a path
   the graph could not follow are named too.
   --path <file>  the file of every symbol named, when several share a name (or write path#name for each)
   --ref <ref>    the commit to compare the graph to; default HEAD

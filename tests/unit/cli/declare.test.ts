@@ -155,6 +155,15 @@ describe("code-graph area", () => {
     expect(await json("area", "list")).toEqual(await tool());
   });
 
+  test("concept list, with no concept declared, names concept set, and gaps still lists the files", async () => {
+    await index();
+    const none = "No concept is declared; add one with `code-graph concept set <name>";
+    expect(await ok("concept", "list")).toContain(none);
+    const gaps = await ok("concept", "list", "--gaps", "files");
+    expect(gaps).toContain(none);
+    expect(gaps).toContain("\n  src/shop.ts");
+  });
+
   test("edges, with no area declared, names area set", async () => {
     await index();
     const said = await ok("edges");

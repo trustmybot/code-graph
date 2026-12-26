@@ -24,11 +24,13 @@ use code_graph_read::GraphCache;
 use code_graph_read::{
     self as read, AreaEdgesOptions, ConceptPageOptions, DeadCodeOptions, DuplicatesOptions,
     GraphError, ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list,
-    concepts, dead_code, duplicates, js_json, text as lines, unresolved,
+    dead_code, duplicates, js_json, text as lines, unresolved,
 };
+use code_graph_tools::running::{self, ToolRun};
 use serde_json::{Map, Value, json};
-use std::io::{BufRead, Write};
-use std::sync::{LazyLock, Mutex};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// The server's name and version: the package's.
 pub const SERVER_NAME: &str = "code-graph";
@@ -44,10 +46,13 @@ const PROTOCOL_VERSIONS: [&str; 5] = [
     "2024-10-07",
 ];
 
+/// The answer to a diff that ran, or waited, when the client closed the server's input.
+const DIFF_STOPPED: &str = "the diff was stopped, as the client closed the server's standard input; keep it open until the answer is read";
+
 /// The tools' groups in the order they are listed.
 const TOOL_GROUPS: [&str; 3] = ["planning", "coding", "debugging-review"];
 
-/// Each tool, in the order they are listed: name, group, when it is listed, its
+/// Each tool, in the order they are listed: name, group, its
 /// description with its group lead's pointer, and its input schema. tests/unit/native compares this
 /// file with `TOOLS`, so the two cannot drift.
 const TOOLS_JSON: &str = include_str!("tools.json");
@@ -57,7 +62,6 @@ pub struct Tool {
     pub name: String,
     title: String,
     group: String,
-    listed_when: Option<String>,
     description: String,
     input_schema: Value,
     /// tools.json's `annotations`, when the tool overrides `READ_ONLY_ANNOTATIONS`.
@@ -100,7 +104,6 @@ pub static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
             name: item["name"].as_str().unwrap_or_default().to_string(),
             title: item["title"].as_str().unwrap_or_default().to_string(),
             group: item["group"].as_str().unwrap_or_default().to_string(),
-            listed_when: item["listedWhen"].as_str().map(str::to_string),
             description: item["description"].as_str().unwrap_or_default().to_string(),
             input_schema: item["inputSchema"].clone(),
             annotations: item.get("annotations").filter(|v| v.is_object()).cloned(),
@@ -303,30 +306,21 @@ pub fn area_answer(area: Value) -> Value {
 }
 
 /// Every area as `area_answer` gives it and the files of the layer in none, at most `unplaced`
-/// listed, 50 when absent: what code_graph_area_list and `code-graph area list` answer.
+/// listed, 50 when absent: what code_graph_area_list and `code-graph area list` answer. With only
+/// the built-in areas, a `note` says that none is declared.
 pub fn area_list_answer(read: &GraphRead, unplaced: Option<f64>) -> Result<Value, LookupError> {
-    let areas: Vec<Value> = area_list::list_areas_of(&read.graph)?
+    let areas = area_list::list_areas_of(&read.graph)?;
+    let declared = areas.iter().any(|area| !area.builtin);
+    let areas: Vec<Value> = areas
         .into_iter()
         .map(|area| area_answer(json!(area)))
         .collect();
     let files = area_list::unplaced_files(&read.graph, &read.layer, unplaced)?;
-    Ok(json!({ "areas": areas, "unplaced": files }))
-}
-
-/// Whether the graph holds an area of its own, not only the built-in ones.
-fn has_own_areas(read: &GraphRead) -> Result<bool, String> {
-    let areas = to_value(area_list::list_areas_of(&read.graph).map_err(|e| e.message)?)?;
-    Ok(areas.as_array().is_some_and(|areas| {
-        areas
-            .iter()
-            .any(|area| area["builtin"] != Value::Bool(true))
-    }))
-}
-
-fn has_concepts(read: &GraphRead) -> Result<bool, String> {
-    Ok(!concepts::list_concepts(&read.graph, None)
-        .map_err(|e| e.message)?
-        .is_empty())
+    let mut answer = json!({ "areas": areas, "unplaced": files });
+    if !declared {
+        answer["note"] = json!(area_list::NO_AREAS_NOTE);
+    }
+    Ok(answer)
 }
 
 fn areas_of(input: &Map<String, Value>) -> read::AreaOptions {
@@ -432,6 +426,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 path: text_of(input, "path"),
                 max_depth: number_of(input, "depth"),
                 include_possible: input.get("include_possible").and_then(Value::as_bool),
+                unreachable: input.get("unreachable").and_then(Value::as_bool),
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
@@ -565,6 +560,8 @@ pub struct Session {
     pub repo: String,
     pub source: Source,
     graphs: Mutex<GraphCache>,
+    /// What the session's diffs start, stopped when the client is gone (`serve_on`).
+    diffs: Arc<ToolRun>,
 }
 
 fn text_result(texts: Vec<String>, is_error: bool) -> Value {
@@ -588,6 +585,7 @@ impl Session {
             repo,
             source,
             graphs: Mutex::new(GraphCache::new(1)),
+            diffs: Arc::default(),
         }
     }
 
@@ -622,34 +620,11 @@ impl Session {
         Ok(result)
     }
 
-    /// The names of the tools listed now; with no graph to read, those for every graph.
-    fn listed_now(&self) -> Result<Vec<&'static Tool>, String> {
-        let always = || {
-            TOOLS
-                .iter()
-                .filter(|tool| tool.listed_when.is_none())
-                .collect()
-        };
-        let Ok(held) =
-            self.with_read(|read| Ok::<_, String>((has_own_areas(read)?, has_concepts(read)?)))
-        else {
-            return Ok(always());
-        };
-        let (areas, concepts) = held?;
-        Ok(TOOLS
-            .iter()
-            .filter(|tool| match tool.listed_when.as_deref() {
-                None => true,
-                Some("areas") => areas,
-                Some("concepts") => concepts,
-                Some(_) => false,
-            })
-            .collect())
-    }
-
-    /// `listTools()`: the tools to list, ordered by group, each with its group in `_meta`.
-    pub fn list_tools(&self) -> Result<Value, String> {
-        let mut listed = self.listed_now()?;
+    /// `listTools()`: every tool, ordered by group, each with its group in `_meta`. What the graph
+    /// holds never changes the list: many clients read it once, and a host may serve one list for
+    /// several repos. A tool with nothing to answer from says so in its answer.
+    pub fn list_tools(&self) -> Value {
+        let mut listed: Vec<&Tool> = TOOLS.iter().collect();
         let rank = |tool: &Tool| {
             TOOL_GROUPS
                 .iter()
@@ -670,7 +645,7 @@ impl Session {
                 })
             })
             .collect();
-        Ok(json!({ "tools": tools }))
+        json!({ "tools": tools })
     }
 
     /// `call(name, args, { freshness })`: the tool's answer, or an isError answer saying what was
@@ -709,6 +684,17 @@ impl Session {
     /// form the input names, a pathspec read from the repo's top, its layers built in the graph
     /// database the session's source names, the one every other tool reads.
     fn diff(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
+        self.diffs.within(|| {
+            let answer = self.diff_answer(tool, input);
+            // What a stopped diff says, a failure included, comes of the stop.
+            if running::stopped() {
+                return Err(DIFF_STOPPED.to_string());
+            }
+            answer
+        })
+    }
+
+    fn diff_answer(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
         let form = diff_input_form(input)?;
         for reference in named_refs(&form) {
             if resolve_commit(&self.repo, reference).is_none() {
@@ -832,7 +818,7 @@ fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) 
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => session.list_tools().map_err(|message| (-32603, message)),
+        "tools/list" => Ok(session.list_tools()),
         "tools/call" => match call_params(params) {
             Ok((name, args)) => Ok(session.call(&name, args.as_ref(), true)),
             Err(issues) => Err((
@@ -877,16 +863,33 @@ pub fn handle_line(session: &Session, text: &str) -> Option<String> {
 }
 
 /// Serves the session's tools on `input` and `output`, one JSON-RPC message a line, until `input`
-/// ends.
+/// ends. The lines are read on a thread of their own, so the end of `input` is seen during a call:
+/// the client is gone, or asks no more, and the diff that runs is stopped with its language tools.
+/// The lookups still waiting are answered, as they are short; a diff still waiting is refused.
 pub fn serve_on(
     session: &Session,
-    mut input: impl BufRead,
+    mut input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> std::io::Result<()> {
-    let mut line = Vec::new();
+    let (sender, lines) = channel();
+    let diffs = session.diffs.clone();
+    std::thread::spawn(move || {
+        loop {
+            let mut line = Vec::new();
+            let read = input.read_until(b'\n', &mut line);
+            let ended = !matches!(read, Ok(1..));
+            if ended {
+                diffs.stop();
+            }
+            // Nobody takes the lines once the output is closed.
+            if sender.send(read.map(|_| line)).is_err() || ended {
+                return;
+            }
+        }
+    });
     loop {
-        line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
+        let line = lines.recv().unwrap_or_else(|_| Ok(Vec::new()))?;
+        if line.is_empty() {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&line);
@@ -902,7 +905,11 @@ pub fn serve_on(
 /// Serves the repo's tools on stdin and stdout until stdin ends.
 pub fn serve(repo: String) -> std::io::Result<()> {
     let session = Session::new(repo, Source::default());
-    serve_on(&session, std::io::stdin().lock(), std::io::stdout())
+    serve_on(
+        &session,
+        BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+    )
 }
 
 /// Each group's lead tool and the pointer to it the group's other tools end their description
@@ -1017,9 +1024,13 @@ mod tests {
     #[test]
     fn every_tool_but_diff_is_listed_read_only_and_diff_as_writing() {
         let session = super::Session::new("/nowhere".into(), super::Source::default());
-        let listed = session.list_tools().unwrap();
+        let listed = session.list_tools();
         let tools = listed["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|t| t["name"] == "code_graph_diff"));
+        assert_eq!(
+            tools.len(),
+            TOOLS.len(),
+            "every tool is listed, with no graph too"
+        );
         for tool in tools {
             let expected = if tool["name"] == "code_graph_diff" {
                 json!({ "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false })
@@ -1431,9 +1442,7 @@ mod tests {
             diff.input_schema["properties"]["strategy"]["enum"],
             json!(["type-based", "name-based"])
         );
-        let listed = super::Session::new("/nowhere".into(), super::Source::default())
-            .list_tools()
-            .unwrap();
+        let listed = super::Session::new("/nowhere".into(), super::Source::default()).list_tools();
         let entry = listed["tools"]
             .as_array()
             .unwrap()

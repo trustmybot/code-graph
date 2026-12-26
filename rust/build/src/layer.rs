@@ -49,6 +49,9 @@ const MAX_ERROR_CHARS: usize = 200;
 const MACRO_INPUT_RULE: &str = "macro-input";
 /// The rule of a may edge to an export of a module the code reads as a whole, as `m[key]` does.
 const WHOLE_MODULE_RULE: &str = "whole-module";
+/// The rule of a may edge to a definition a Python name may mean, where the module binds the name to
+/// more than one thing and no one of them is proven to hold.
+const SEVERAL_BINDINGS_RULE: &str = "several-bindings";
 /// How an unresolved call with no reason is counted: `REASON_NOT_STATED`.
 const REASON_NOT_STATED: &str = "not-stated";
 
@@ -493,6 +496,7 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
     let mut parsed = 0;
     let mut readmes: HashMap<String, String> = HashMap::new();
     for plan in &mut plans {
+        refuse_when_stopped()?;
         let text = texts.get(&plan.entry.blob);
         if let Some(lang) = plan.lang
             && plan.extraction.is_none()
@@ -791,6 +795,27 @@ fn apply_layer(
         }
     }
 
+    // A name in a macro's input is resolved by no name rule.
+    let resolvable: Vec<Pending> = pending
+        .iter()
+        .filter(|(_, _, edge)| edge.in_macro != Some(1))
+        .map(|(file, _, edge)| Pending {
+            from: file.to_string(),
+            edge: (*edge).clone(),
+        })
+        .collect();
+    let tree_files: HashSet<String> = planned.tree.iter().map(|e| e.path.clone()).collect();
+    let resolver = Resolver::new(
+        candidates,
+        &resolvable,
+        ImportConfig::new(&planned.configs),
+        exports,
+        &tree_files,
+    );
+    // A file only a test build has is test code, whatever its own text marks. Its node is none, as
+    // that of a file with `#![cfg(test)]`: its lane is the "tests" area's answer.
+    let only_in_tests = resolver.only_in_tests();
+
     // A symbol's container and owner come before it in its file's list, so their ids are known.
     let mut ids: Vec<i64> = Vec::with_capacity(symbol_rows.len());
     let mut functions = 0;
@@ -820,7 +845,8 @@ fn apply_layer(
                 lang: s.lang.clone().unwrap_or_default(),
                 makes_objects: s.makes_objects == Some(1),
                 constructs: s.constructs == Some(1),
-                marked_test: s.marked_test == Some(1),
+                marked_test: s.marked_test == Some(1)
+                    || (s.kind != labels::FILE && only_in_tests.contains(*file)),
                 body_hash: code_hash(s).map(str::to_string),
                 default_export: s.default_export == Some(1),
             },
@@ -887,23 +913,6 @@ fn apply_layer(
         .filter(|p| p.lang.is_some() && p.extraction.is_none())
         .count() as i64;
 
-    // A name in a macro's input is resolved by no name rule.
-    let resolvable: Vec<Pending> = pending
-        .iter()
-        .filter(|(_, _, edge)| edge.in_macro != Some(1))
-        .map(|(file, _, edge)| Pending {
-            from: file.to_string(),
-            edge: (*edge).clone(),
-        })
-        .collect();
-    let tree_files: HashSet<String> = planned.tree.iter().map(|e| e.path.clone()).collect();
-    let resolver = Resolver::new(
-        candidates,
-        &resolvable,
-        ImportConfig::new(&planned.configs),
-        exports,
-        &tree_files,
-    );
     let mut unresolved = 0;
     let mut written = 0;
     let edge_row = |src: usize, edge: &ExtractedEdge| EdgeRow {
@@ -966,6 +975,8 @@ fn apply_layer(
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each value read in a macro's input stored as a may edge, by its source and candidate.
     let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each value read of a name with several bindings stored as a may edge, by its source and candidate.
+    let mut several_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each export a read of its module as a whole may use, stored as a may edge, by its source and
     // the export.
     let mut whole_reads: HashSet<(usize, u64)> = HashSet::new();
@@ -1168,6 +1179,29 @@ fn apply_layer(
             } else if kind == IMPLEMENTS {
                 // That the method is some trait's is known, so it is told apart from one of none.
                 write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
+            } else {
+                let may = resolver.possible(file, edge);
+                for dst in may.iter().copied() {
+                    if kind == VALUE_REFERENCE
+                        && (value_reads.contains(&(*symbol_index, dst))
+                            || !several_reads.insert((*symbol_index, dst)))
+                    {
+                        continue;
+                    }
+                    write::write_may_edge(
+                        db,
+                        layer,
+                        &MayEdgeRow {
+                            src_id: ids[*symbol_index],
+                            dst_id: ids[dst as usize],
+                            kind: edge.kind.clone(),
+                            line: Some(i64::from(edge.line)),
+                            pos: edge.pos.map(|p| p as i64),
+                            candidates: may.len() as i64,
+                            rule: SEVERAL_BINDINGS_RULE.to_string(),
+                        },
+                    )?;
+                }
             }
             continue;
         }
@@ -1297,7 +1331,8 @@ fn apply_layer(
             )?;
         }
         // The call's may edges, in their own table: one row per candidate of each rule. With no tool's
-        // answer, the default of the holder it calls is its one candidate.
+        // answer, the default of the holder it calls is its one candidate, or else each definition a
+        // name with several bindings may mean; an import of one ends at the module's file as well.
         let held: Option<MayEdgeGroup>;
         let may = match answer {
             Some(
@@ -1312,14 +1347,23 @@ fn apply_layer(
                 });
                 held.as_slice()
             }
-            None if state == Some(CallState::Unresolved) => {
-                held = resolver
+            None => {
+                let default = resolver
                     .held_default(file, edge)
+                    .filter(|_| state == Some(CallState::Unresolved))
                     .zip(edge.held.as_ref())
                     .map(|(node, default)| MayEdgeGroup {
                         rule: default.rule.clone(),
                         nodes: vec![node as usize],
                     });
+                held = default.or_else(|| {
+                    let asked = target.is_none() || kind == "imports";
+                    let may = asked.then(|| resolver.possible(file, edge))?;
+                    (!may.is_empty()).then(|| MayEdgeGroup {
+                        rule: SEVERAL_BINDINGS_RULE.to_string(),
+                        nodes: may.into_iter().map(|dst| dst as usize).collect(),
+                    })
+                });
                 held.as_slice()
             }
             _ => &[],
@@ -1515,7 +1559,9 @@ pub fn build_layer(
     layer: &str,
     options: &BuildOptions,
 ) -> Result<BuildStats, GraphError> {
-    on_deep_stack(|| build_on_this_stack(db, repo_dir, commit, layer, options))?
+    on_deep_stack(running::carried(|| {
+        build_on_this_stack(db, repo_dir, commit, layer, options)
+    }))?
 }
 
 fn build_on_this_stack(
@@ -1548,7 +1594,9 @@ pub fn build_two_layers(
     options: &BuildOptions,
     room: fn([u64; 2]) -> bool,
 ) -> Result<(), GraphError> {
-    on_deep_stack(|| build_two_on_this_stack(db, repo_dir, sides, options, room))?
+    on_deep_stack(running::carried(|| {
+        build_two_on_this_stack(db, repo_dir, sides, options, room)
+    }))?
 }
 
 fn build_two_on_this_stack(
@@ -1607,7 +1655,7 @@ fn ask_tools_at_once(
     planned: [Planned; 2],
     recipe: &Recipe,
 ) -> (Result<Prepared, Unready>, Result<Prepared, Unready>) {
-    let runs = [Arc::new(ToolRun::default()), Arc::new(ToolRun::default())];
+    let runs = [ToolRun::part(), ToolRun::part()];
     let side = |planned: Planned, own: &Arc<ToolRun>, other: &Arc<ToolRun>| {
         let asked = on_deep_stack(|| {
             own.within(|| {
@@ -1686,6 +1734,14 @@ fn plan(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, GraphE
     Ok(planned)
 }
 
+/// Fails when this thread's run was stopped.
+fn refuse_when_stopped() -> Result<(), GraphError> {
+    if running::stopped() {
+        return Err(running::STOPPED.to_string().into());
+    }
+    Ok(())
+}
+
 /// The second part of a build, which reads and writes no graph: asks the language tools, when the
 /// strategy is type-based. Refused when the tools were stopped: what they answered is not whole.
 fn ask_tools(
@@ -1703,9 +1759,7 @@ fn ask_tools(
     } else {
         ToolEdges::default()
     };
-    if running::stopped() {
-        return Err(running::STOPPED.to_string().into());
-    }
+    refuse_when_stopped()?;
     if let Some(part) = too_deep_note(&planned.plans) {
         let mut parts = layer_note_parts(by_tool.note.as_deref());
         parts.push(part);
@@ -1753,6 +1807,7 @@ fn write_prepared(
             recheck(&transaction)?;
         }
         let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
+        refuse_when_stopped()?;
         transaction.commit()?;
         return Ok(BuildStats {
             layer: layer.to_string(),
@@ -1780,6 +1835,8 @@ fn write_prepared(
         recheck(&transaction)?;
     }
     let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
+    // git tells a stopped run nothing, so a re-check may have found every file missing.
+    refuse_when_stopped()?;
     transaction.commit()?;
     Ok(BuildStats {
         layer: layer.to_string(),

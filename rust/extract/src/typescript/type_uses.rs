@@ -6,10 +6,10 @@ use std::collections::hash_map::Entry;
 
 use tree_sitter::Node;
 
-use super::scope::{binds_name, type_parameter};
+use super::scope::{binding as value_binding, binds_name, type_parameter};
 use super::{
-    CLASS_DECLARATIONS, Walk, field, innermost_declaration, line, local_binding, named,
-    outermost_statement, text,
+    CLASS_DECLARATIONS, Walk, declaring_scope, field, innermost_declaration, line, named, scope_id,
+    text,
 };
 use crate::contract::{ExtractedEdge, ExtractedSymbol, TYPE_USE, TYPE_USE_OF_VALUE, labels};
 use crate::tree16::{Source16, ancestors, descendants_of_type};
@@ -134,6 +134,11 @@ fn infers(within: Node<'_>, name: &str, src: &Source16) -> bool {
     })
 }
 
+/// Whether a declaration of a type is one of a value too: an enum or a class.
+fn names_value(declaration: Node<'_>) -> bool {
+    declaration.kind() == "enum_declaration" || CLASS_DECLARATIONS.contains(&declaration.kind())
+}
+
 /// The name a declaration gives a type or a namespace.
 fn declared_name<'t>(declaration: Node<'t>) -> Option<Node<'t>> {
     match declaration.kind() {
@@ -247,10 +252,11 @@ struct Lookup<'t> {
 }
 
 impl<'t> Walk<'t, '_> {
-    /// Keeps `row` as the symbol the type declaration `node` is. Two types of one name in a file are
-    /// one symbol: only those of one scope, as a merged interface is, are the same type.
+    /// Keeps `row` as the symbol the type declaration `node` is. Two types of one name outside every
+    /// function, as one of the file and one of a namespace, are one symbol: only those of one scope,
+    /// as a merged interface is, are the same type.
     pub(super) fn keep_type_row(&mut self, node: Node<'t>, row: usize) {
-        let scope = outermost_statement(node).parent().map(|p| p.id());
+        let scope = declaring_scope(node);
         if *self.type_scopes.entry(row).or_insert(scope) == scope {
             self.type_rows.insert(node.id(), row);
         }
@@ -342,10 +348,23 @@ impl<'t> Walk<'t, '_> {
         let last = members.last().copied().unwrap_or(first);
         let name = text(self.src, first);
         if of_value {
-            if local_binding(first, &name, self.src).is_some()
-                || self.types.hides(first, &name)
-                || parameter_hides(first, &name, self.src)
-            {
+            if parameter_hides(first, &name, self.src) {
+                return None;
+            }
+            let bound = value_binding(first, &name, self.src).map(|(_, by)| by);
+            if let Some(scope) = self.types.hiding_scope(first, &name) {
+                // Of what a function declares, a class and an enum are values with a symbol.
+                let found = binding(first, &name, Space::Type, self.src, &mut lookup.scopes);
+                let Binding::Declared(d) = found else {
+                    return None;
+                };
+                let nearer = bound.is_some_and(|by| by != d && ancestors(by).any(|a| a == scope));
+                if nearer || declaring_scope(d) != scope_id(scope) || !names_value(d) {
+                    return None;
+                }
+                return Some((first, Named::Row(*self.type_rows.get(&d.id())?)));
+            }
+            if bound.is_some() {
                 return None;
             }
             // A function inside a namespace of the file is a symbol of the file, but no name of it.
@@ -365,8 +384,7 @@ impl<'t> Walk<'t, '_> {
             Binding::Hidden => return None,
             Binding::Declared(d) => {
                 let means = if of_value {
-                    // Of what names a type, an enum and a class are values too.
-                    d.kind() == "enum_declaration" || CLASS_DECLARATIONS.contains(&d.kind())
+                    names_value(d)
                 } else {
                     // `Color.Red` is a use of the enum `Color`.
                     members.len() < 2

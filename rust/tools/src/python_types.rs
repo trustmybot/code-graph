@@ -129,7 +129,7 @@ struct RepoSigns {
 }
 
 const PYREFLY_CONFIG: RepoSigns = RepoSigns {
-    files: &["pyrefly.toml"],
+    files: &["pyrefly.toml", ".pyrefly.toml"],
     table: "tool.pyrefly",
 };
 const TY_CONFIG: RepoSigns = RepoSigns {
@@ -210,8 +210,8 @@ fn ty() -> &'static dyn LanguageTool {
 /// 1. a setting names it: [`PYTHON_TOOL_ENV`], else the one tool whose path tools.json names;
 /// 2. exactly one of the user's own `pyrefly` and `ty` is found, at a version code-graph supports:
 ///    that one, and nothing is installed;
-/// 3. both are: the one the repo's top configures (`pyrefly.toml` or `[tool.pyrefly]`, `ty.toml` or
-///    `[tool.ty]`); configuring neither or both, rule 4's choice;
+/// 3. both are: the one the repo's top configures (`pyrefly.toml`, `.pyrefly.toml` or
+///    `[tool.pyrefly]`, `ty.toml` or `[tool.ty]`); configuring neither or both, rule 4's choice;
 /// 4. neither is: ty when the user works with uv or ruff ([`astral_sign`]), else Pyrefly; the
 ///    find order then finds code-graph's copy, or names the install.
 ///
@@ -244,20 +244,27 @@ pub fn choose_python_tool(
     } else {
         String::new()
     };
-    let has_pyrefly = set_pyrefly || user_copy(pyrefly().copy(), places).is_some();
-    let has_ty = set_ty || user_copy(ty().copy(), places).is_some();
-    let install_choice = |found: &str| match astral_sign(places, repo) {
-        Some(sign) => (ty(), sign),
-        None => (pyrefly(), format!("no {found} found")),
+    // Here the settings name both or neither; both named, neither is asked for its version.
+    let users = |tool: &dyn LanguageTool| match set_pyrefly {
+        true => Ok(None),
+        false => user_copy(tool.copy(), places),
+    };
+    let (user_pyrefly, user_ty) = (users(pyrefly()), users(ty()));
+    let has_pyrefly = set_pyrefly || matches!(user_pyrefly, Ok(Some(_)));
+    let has_ty = set_ty || matches!(user_ty, Ok(Some(_)));
+    // Why a tool is not used: a copy that is there and does not run is never "not found".
+    let unused = |name: &str, copy: &Result<Option<String>, String>| match copy {
+        Err(fails) => fails.clone(),
+        Ok(_) => format!("{name} not found"),
     };
     match (has_pyrefly, has_ty) {
         (true, false) => PythonChoice {
             tool: pyrefly(),
-            why: format!("ty not found{named}"),
+            why: unused("ty", &user_ty),
         },
         (false, true) => PythonChoice {
             tool: ty(),
-            why: format!("Pyrefly not found{named}"),
+            why: unused("Pyrefly", &user_pyrefly),
         },
         (true, true) => {
             let configured = |signs: &RepoSigns| repo.and_then(|repo| repo_sign(repo, signs));
@@ -276,7 +283,10 @@ pub fn choose_python_tool(
                     } else {
                         "neither"
                     };
-                    let (tool, why) = install_choice("uv or ruff");
+                    let (tool, why) = match astral_sign(places, repo) {
+                        Some(sign) => (ty(), sign),
+                        None => (pyrefly(), "no uv or ruff found".to_string()),
+                    };
                     PythonChoice {
                         tool,
                         why: format!(
@@ -287,25 +297,40 @@ pub fn choose_python_tool(
             }
         }
         (false, false) => {
-            let (tool, why) = install_choice("Pyrefly, ty, uv or ruff");
+            let mut why = Vec::new();
+            let mut absent = Vec::new();
+            for (name, copy) in [("Pyrefly", user_pyrefly), ("ty", user_ty)] {
+                match copy {
+                    Err(fails) => why.push(fails),
+                    Ok(_) => absent.push(name),
+                }
+            }
+            let sign = astral_sign(places, repo);
+            if sign.is_none() {
+                absent.extend(["uv", "ruff"]);
+            }
+            if let Some((last, others)) = absent.split_last() {
+                why.push(if others.is_empty() {
+                    format!("no {last} found")
+                } else {
+                    format!("no {} or {last} found", others.join(", "))
+                });
+            }
+            let tool = if sign.is_some() { ty() } else { pyrefly() };
+            why.extend(sign);
             PythonChoice {
                 tool,
-                why: if why.starts_with("no ") {
-                    why
-                } else {
-                    format!("no Pyrefly or ty found; {why}")
-                },
+                why: why.join("; "),
             }
         }
     }
 }
 
 /// The files that mark a Python project's top when no `.git` is found above a folder.
-const PYTHON_TOP_FILES: [&str; 3] = ["pyproject.toml", "pyrefly.toml", "ty.toml"];
+const PYTHON_TOP_FILES: [&str; 4] = ["pyproject.toml", "pyrefly.toml", ".pyrefly.toml", "ty.toml"];
 
 /// The repo's top for a folder in it: the nearest folder at or above `from` holding `.git`, else
-/// the nearest holding `pyproject.toml`, `pyrefly.toml` or `ty.toml`; None when no folder above
-/// holds any. A relative `from` is read from the working folder.
+/// the nearest holding one of [`PYTHON_TOP_FILES`]; None when no folder above holds any. A relative `from` is read from the working folder.
 pub fn repo_top(from: &Path) -> Option<PathBuf> {
     let from = if from.is_absolute() {
         from.to_path_buf()
@@ -799,6 +824,16 @@ mod choice_tests {
             )
         );
         let m = both();
+        m.repo_file("uv.lock", "");
+        m.repo_file(".pyrefly.toml", "");
+        assert_eq!(
+            chosen(&m.choose()),
+            (
+                "Pyrefly",
+                "ty found too; the repo configures Pyrefly (.pyrefly.toml)"
+            )
+        );
+        let m = both();
         m.repo_file(
             "pyproject.toml",
             "[project]\nname = \"a\"\n\n[tool.pyrefly]\n",
@@ -949,6 +984,38 @@ mod choice_tests {
     }
 
     #[test]
+    fn a_user_copy_that_cannot_start_is_named_with_why_and_never_as_not_found() {
+        let m = Machine::new();
+        // Run by a folder, which no system permits.
+        let broken = |program: &str| {
+            let file = m.program("bin", program, "");
+            std::fs::write(&file, "#!/\n").unwrap();
+            format!(
+                "the `{program}` at {file} does not run (EACCES: permission denied, posix_spawn '{file}')"
+            )
+        };
+        let pyrefly = broken("pyrefly");
+        m.program("bin", "ty", "ty 1.5.0");
+        assert_eq!(chosen(&m.choose()), ("ty", pyrefly.as_str()));
+        std::fs::remove_file(m.at("bin").join("ty")).unwrap();
+        let why = format!("{pyrefly}; no ty, uv or ruff found");
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", why.as_str()));
+        let ty = broken("ty");
+        let why = format!("{pyrefly}; {ty}; no uv or ruff found");
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", why.as_str()));
+        m.program("bin", "uv", "uv 1.0.0");
+        let choice = m.choose();
+        assert_eq!(choice.tool.name(), "ty");
+        assert!(
+            choice.why.starts_with(&format!("{pyrefly}; {ty}; ")) && !choice.why.contains("found;"),
+            "{}",
+            choice.why
+        );
+        m.program("bin", "pyrefly", "pyrefly 1.5.3");
+        assert_eq!(chosen(&m.choose()), ("Pyrefly", ty.as_str()));
+    }
+
+    #[test]
     fn the_users_own_copies_are_found_where_their_installers_put_them() {
         let m = Machine::new();
         m.program("home/.local/bin", "pyrefly", "pyrefly 1.5.3");
@@ -986,6 +1053,7 @@ mod choice_tests {
     fn run_from_a_subfolder_the_choice_reads_the_tops_config() {
         for (file, text, tool) in [
             ("pyrefly.toml", "", "Pyrefly"),
+            (".pyrefly.toml", "", "Pyrefly"),
             ("ty.toml", "", "ty"),
             ("pyproject.toml", "[tool.ty]\n", "ty"),
             ("pyproject.toml", "[tool.pyrefly]\n", "Pyrefly"),

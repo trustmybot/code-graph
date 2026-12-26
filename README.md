@@ -113,6 +113,12 @@ The repos go to `~/.cache/code-graph/pinned` (or the folder each repo's variable
 also needs a language's own tool, such as `go`, a JDK, `rust-analyzer` or `clangd`, skips and says
 so when it is not installed.
 
+A saved answer of a pinned repo is compared only where the repo and what its answer was saved with
+are on the machine: the crates it uses (`cargo fetch --locked` in the repo), or its compile database
+(`cmake -S <repo> -B <repo>/build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`, for leveldb also with
+`-DLEVELDB_BUILD_TESTS=OFF -DLEVELDB_BUILD_BENCHMARKS=OFF`). Without them the test skips and prints
+the repo and what is missing ([tests/lib/pinned-needs.ts](tests/lib/pinned-needs.ts)).
+
 The parity tests compare the Rust core's answers with those saved in `tests/fixtures/expected/`.
 When a change moves an answer on purpose, `CODE_GRAPH_FREEZE=1 bun test tests/unit/native` saves
 the new answers, and `git diff tests/fixtures/expected` names the cases that moved.
@@ -131,6 +137,7 @@ code-graph find "resolve imports"      # where a symbol, file or topic lives; "c
 code-graph scope --objective "install a tool" --anchor installTool   # a change's likely files and tests
 code-graph stats                       # the commit it was built from, languages, calls by state, notes
 code-graph impact buildLayer --include-possible   # callers at every depth, possible (unproven) ones apart, then the covering tests
+code-graph impact buildLayer --unreachable        # and what nothing would use once it is removed, with the tests that reach nothing else
 code-graph tests-for lookupSymbol scope   # the tests to run for a change to these symbols
 code-graph concept list --names-only   # the concepts: business rules and workflows; by --path or --area, and what none covers by --gaps
 
@@ -271,8 +278,8 @@ A host calls the same as `exportKnowledge(db)` and `importKnowledge(db, actor, t
 same groups as the commands, listed in this order, each tool's group in its `_meta["trustmybot/group"]`:
 
 - `planning`: `code_graph_map`, `code_graph_find`, `code_graph_scope` (the lead), `code_graph_stats`,
-  `code_graph_impact`, `code_graph_tests_for`, and `code_graph_area_list` and `code_graph_concept_list`
-  when the graph holds areas or concepts.
+  `code_graph_impact`, `code_graph_tests_for`, `code_graph_area_list` and `code_graph_concept_list`; the
+  last two say so when no area or no concept is declared.
 - `coding`: `code_graph_symbol` (the lead), `code_graph_duplicates`, and `code_graph_edges`, which
   compares areas and says so when none are declared.
 - `debugging-review`: `code_graph_path` (the lead), `code_graph_unresolved`, `code_graph_dead`.
@@ -308,7 +315,7 @@ From a checkout, use `"command": "node"` with `"args": ["/path/to/code-graph/bin
 A host that runs its own MCP server, such as tmb, serves the same tools without starting
 `code-graph mcp`: a `GraphSession` answers its `tools/list` with `listTools()` and its
 `tools/call` with `call(name, arguments)`. `listTools()` is the list `code-graph mcp` serves,
-`code_graph_area_list` and `code_graph_concept_list` only when the graph holds areas or concepts; `call()` returns the MCP `CallToolResult`,
+the same for every graph; `call()` returns the MCP `CallToolResult`,
 a fixable failure as `isError` with what to do. The tool descriptions are the tools' documentation.
 Every tool listed carries `annotations.readOnlyHint: true`; a host that must serve read tools only
 should filter `listTools()` on `annotations.readOnlyHint`, so a tool added later that writes is left

@@ -211,6 +211,9 @@ export interface ExtractedEdge {
   // the default as a name read as a value where it is written; `rule` is the may edge rule that
   // reads such a holder in type-based resolution.
   held?: { rule: MayEdgeRule; value: ExtractedEdge };
+  // In Python, on a use of a name the module binds to more than one thing, where no one of them is
+  // proven to hold: each that may. The edge itself then proves nothing.
+  several?: Meaning[];
   // 1 on an 'instantiates' edge that is no call expression where a class's body makes the object
   // outside a method, such as a JSX element in a field initializer. It records a state as a call
   // does, and no tool is asked about it. So a class's `extends` clause is its one 'instantiates' edge
@@ -269,6 +272,14 @@ export type CallAt = CallMark & { pos: number; inMacro?: 1 };
 // - typeof: a 'uses_type' edge whose name is a value's, as in `typeof CONFIG`.
 export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loaded-variable' | 'package' | 'package-operand' | 'package-element' | 'typeof';
 
+// One thing a Python module binds a name to: the function or class of the file on `line`, what
+// `from module import name` gives, a module itself, or a value assigned to it.
+export type Meaning =
+  | { is: 'defined'; line: number }
+  | { is: 'imported'; name: string; module: string }
+  | { is: 'module'; module: string }
+  | { is: 'value' };
+
 // A name a file gives other files (trustmybot/tmb#233), which the resolver follows to the
 // declaration: in TypeScript and JavaScript every exported name, in Python those the file does not
 // declare. `source` is a module specifier as the file
@@ -281,12 +292,20 @@ export type Bound = 'function' | 'value' | 'import' | 'self' | 'loaded' | 'loade
 // - namespace: `name` is the whole module `source`, as `export * as name from` makes it;
 // - all: a Python module's `__all__`, its names when it is a plain list or tuple of strings,
 //   null when code builds it;
+// - settled: `name` is one a Python module's top binds to more than one thing; `line` is that of the
+//   function or class it is once the module has run, left out when no one definition is proven;
+//   `may` then holds each thing it may be;
 // - item: what a module of a Rust file has under `name`, for the reads of other files. `module` is
 //   the path of an inline module, '' for the file's own, and the name `self` is that module itself.
 //   `is` says what the name gives (RustModuleItem);
 // - placed: a file a Rust `mod` line may make a module of at a place the lookup does not follow:
 //   `path` as a `#[path]` attribute writes it, or as the line of a macro's input implies it.
-//   `module` as in item, an inline module that a `#[path]` moves by that path;
+//   `module` as in item, an inline module that a `#[path]` moves by that path; `in_macro` when no
+//   `mod` line or `#[path]` of one writes it, but a macro's input or another attribute;
+// - loads: a line `mod a;` of a Rust file, one for each place some build may look for its file at:
+//   `path` is the file a `#[path]` names (`by_path`), else the module's place, `a` for `a.rs` and
+//   `a/mod.rs`; it starts at the folder of the file's child modules, or with `beside` at the file's
+//   own folder; `in_test` when only a test build takes the module from there;
 // - macro: the module `module` of a Rust file calls a macro in an item's place, which may write a
 //   `mod` line of any name; `module` as in placed, and `by_path` when a
 //   `#[path]` moves it; `includes` is the file an `include!` takes in, a path from the file's folder;
@@ -297,8 +316,10 @@ export type ExtractedExport =
   | { kind: 'star'; source: string }
   | { kind: 'namespace'; name: string; source: string }
   | { kind: 'all'; names: string[] | null }
+  | { kind: 'settled'; name: string; line?: number; may?: Meaning[] }
   | { kind: 'item'; module: string; name: string; is: RustModuleItem }
-  | { kind: 'placed'; module: string; path: string }
+  | { kind: 'placed'; module: string; path: string; in_macro?: true }
+  | { kind: 'loads'; path: string; by_path: boolean; beside: boolean; in_test: boolean }
   | { kind: 'macro'; module: string; by_path: boolean; includes?: string }
   | { kind: 'included'; path: string };
 

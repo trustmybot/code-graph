@@ -268,6 +268,73 @@ test("a graph of schema 28 gains the column, keeps its areas and concepts, and h
   }
 });
 
+describe("a file a `mod` line loads in a test build alone", () => {
+  const UTIL = "src/testutil.rs";
+  const DEEP = "src/testutil/deep.rs";
+  const CRATE: Record<string, string> = {
+    ".gitignore": RECORD_IGNORE,
+    "Cargo.toml": FILES["Cargo.toml"]!,
+    "src/lib.rs": lines("mod shop;", "#[cfg(test)]", "mod testutil;"),
+    "src/shop.rs": lines("pub fn price() -> u32 { 1 }", "pub fn priced() -> u32 { crate::shop::price() }"),
+    [UTIL]: lines(
+      "mod deep;",
+      "pub struct Fake { pub size: u32 }",
+      "impl Fake { pub fn new() -> Fake { let n = crate::shop::price(); Fake { size: n } } }",
+      "#[test]",
+      "fn makes() { deep::sample(); }",
+    ),
+    [DEEP]: lines("pub fn sample() -> u32 { 2 }"),
+  };
+  const PUBLIC = CRATE["src/lib.rs"]!.replace("#[cfg(test)]\n", "");
+  const HELPERS = [`${UTIL}#Fake`, `${UTIL}#Fake.new`, `${UTIL}#Fake.size`, `${UTIL}#makes`, `${DEEP}#sample`].sort();
+  const marked = (graph: Database): string[] =>
+    (graph.query("SELECT path || '#' || qualified_name AS name FROM symbols WHERE layer = ? AND marked_test = 1").all(BASE_LAYER) as { name: string }[]).map((row) => row.name).sort();
+
+  test("has each of its symbols marked, and so have the files below it, in tests-for and the dead-code list too", async () => {
+    const dir = path.join(scratch, "loaded");
+    const sha = gitRepo(dir, CRATE);
+    const graph = openGraphDb(dir);
+    try {
+      await buildLayer(graph, dir, sha, BASE_LAYER, { strategy: "name-based" });
+      expect(marked(graph)).toEqual(HELPERS);
+      expect(lookupSymbol(graph, BASE_LAYER, "Fake.new", UTIL).cards[0]!.codeType).toBe("test");
+      expect(testsFor(graph, BASE_LAYER, ["src/shop.rs#price"]).tests.map((t) => t.test)).toEqual([`${UTIL}#Fake.new`]);
+      const dead = (["unused", "test-only"] as const).flatMap((category) => deadCode(graph, BASE_LAYER, { category }).rows);
+      expect(dead.filter((row) => row.path !== "src/shop.rs")).toEqual([]);
+    } finally {
+      graph.close();
+    }
+  });
+
+  test("follows the declaring file when that alone changes, as a full build gives it", async () => {
+    const dir = path.join(scratch, "followed");
+    const shas = [gitRepo(dir, CRATE), commitFiles(dir, { "src/lib.rs": PUBLIC }, "public"), commitFiles(dir, { "src/lib.rs": CRATE["src/lib.rs"]! }, "tests again")];
+    const graph = openGraphDb(dir);
+    try {
+      for (const [at, expected] of [HELPERS, [`${UTIL}#makes`], HELPERS].entries()) {
+        await buildLayer(graph, dir, shas[at]!, BASE_LAYER, { strategy: "name-based" });
+        expect(marked(graph)).toEqual(expected);
+      }
+    } finally {
+      graph.close();
+    }
+  });
+
+  test.skipIf(!HAS_RUST_ANALYZER)("is marked in a type-based build as in a name-based one", async () => {
+    setEnv("CARGO_HOME", path.join(scratch, "cargo-home"));
+    const dir = path.join(scratch, "loaded-typed");
+    const sha = gitRepo(dir, CRATE);
+    const graph = openGraphDb(dir);
+    try {
+      await buildLayer(graph, dir, sha, BASE_LAYER, { strategy: "type-based" });
+      expect(marked(graph)).toEqual(HELPERS);
+    } finally {
+      graph.close();
+      restoreEnv();
+    }
+  });
+});
+
 test("rust-analyzer is on PATH when CODE_GRAPH_REQUIRE_RUST_ANALYZER is set", () => {
   expect(HAS_RUST_ANALYZER || !REQUIRED).toBe(true);
 });

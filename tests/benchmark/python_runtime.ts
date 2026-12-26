@@ -52,6 +52,12 @@ export function readRuntime(repo: string, commit: string): RuntimeFile | { error
   return answer;
 }
 
+/** What the runtime score of `repo` needs beside its checkout (tests/lib/pinned-needs.ts): its runtime calls. */
+export const runtimeKeysNeed = (repo: { name: string; commit: string }) => (): string | null => {
+  const read = readRuntime(repo.name, repo.commit);
+  return "error" in read ? read.error : null;
+};
+
 /**
  * How each pinned Python repo installs its test dependencies and runs its tests, from its own CI
  * or docs (`source`). Each install is `uv pip install` arguments, run in the repo's copy; each test

@@ -713,6 +713,20 @@ export type NameMiss = {
   candidates?: ImpactNode[];
   nearest?: NearName[];
 };
+/** A symbol that nothing in production code uses once the symbol asked about is removed. */
+export type UnreachableSymbol = ImpactNode & {
+  /** The lines it takes with what it contains. */
+  lineCount: number;
+  /** `test-only` when test code still uses it. */
+  reachability: "unused" | "test-only";
+  /** The removed symbol that used it last. */
+  lastUser: { qualifiedName: string; path: string };
+};
+/** A test that reaches production code only in what goes, and one symbol of that it reaches. */
+export type UnreachableTest = {
+  test: string;
+  reaches: { qualifiedName: string; path: string };
+};
 export type ImpactAnswer = {
   symbol: ImpactNode;
   /** The deepest level walked; null when unbounded. */
@@ -744,6 +758,20 @@ export type ImpactAnswer = {
   possibleTestMore?: number;
   /** @deprecated The old name of `possibleTestMore`. */
   mayTestMore?: number;
+  /** With the option `unreachable`: the symbols that removing the symbol leaves without a use, nearest first, paged by the same `offset` and `limit`. */
+  unreachable?: UnreachableSymbol[];
+  unreachableTotal?: number;
+  unreachableMore?: number;
+  /** The lines of them all, on this page or not, a line two of them share counted once. */
+  unreachableLineCount?: number;
+  /** How many more a possible use alone keeps off the list: a possible or an unresolved call, an import with no proven use, a re-export or a base class outside the repo. */
+  unreachableLeftOut?: number;
+  /** The tests that reach the symbol or one of these, and no other production code. */
+  unreachableTests?: UnreachableTest[];
+  unreachableTestTotal?: number;
+  unreachableTestMore?: number;
+  /** How many more a possible use of other production code keeps off the list. */
+  unreachableTestsLeftOut?: number;
 } | {
   symbol: null;
   miss: NameMiss;
@@ -760,6 +788,10 @@ export type NotFollowed = {
 export type TestsForAnswer = {
   symbols: ImpactNode[];
   tests: (CoveringTest & {
+    symbol: string;
+  })[];
+  /** The tests that reach a symbol only through a possible, unproven use; present when there are any. */
+  possibleTests?: (CoveringTest & {
     symbol: string;
   })[];
   misses: NameMiss[];
@@ -790,6 +822,7 @@ export type PathAnswer = {
  * depth over must edges, each with its depth, and the code that names it in a type at depth 1, a
  * page of them by `offset` and `limit`, and the tests that cover the symbol or a caller.
  * With `includePossible`, the callers reached only through possible, unproven calls come apart, labelled, with their own tests.
+ * With `unreachable`, what removing the symbol leaves without a use comes too, judged by the uses `deadCode` reads, with the tests that reach nothing else.
  */
 export declare function impact(db: Database, layer: string, name: string, options?: {
   path?: string;
@@ -797,6 +830,7 @@ export declare function impact(db: Database, layer: string, name: string, option
   includePossible?: boolean;
   /** @deprecated The old name of `includePossible`. */
   may?: boolean;
+  unreachable?: boolean;
   limit?: number;
   offset?: number;
 }): ImpactAnswer;
@@ -992,6 +1026,8 @@ export type ConceptPaging = {
   more: number;
   /** Left out on the last page. */
   nextOffset?: number;
+  /** That no concept is declared, and the command that declares one; left out when the graph has one. */
+  note?: string;
 };
 /** What a page of concepts is asked: those anchored in both `path` and `area`, when given. */
 export type ConceptPageOptions = {
@@ -1014,7 +1050,7 @@ export type UncalledAnchors = ConceptPaging & {
   anchors: UncalledAnchor[];
   /** The anchors not judged: on a file, gone from the graph, test code or of a kind the dead-code listing never has, or counted there since an unproven use may reach them. */
   notJudged: { files: number; gone: number; otherKinds: number; unproven: number };
-  /** That a row is a lead to check, not proof. */
+  /** That a row is a lead to check, not proof; with no concept declared, that none is. */
   note: string;
 };
 /**
@@ -1597,13 +1633,8 @@ export declare class GraphSession {
   readonly repo: string;
   readonly source: GraphSource;
   constructor(repo: string, source?: GraphSource);
-  /**
-   * The tools to list: those for every graph, and those whose part the repo's graph holds now, such as its concepts;
-   * ordered by group, each tool's group in `_meta` under TOOL_GROUP_KEY.
-   */
+  /** The tools to list: every tool, whatever the repo's graph holds, ordered by group, each tool's group in `_meta` under TOOL_GROUP_KEY. */
   listTools(): Tool[];
-  /** The names of the tools listed now; with no graph to read, those for every graph. */
-  private listedNow;
   /** The answer of the tool `name` to `args`: the MCP `CallToolResult`, a fixable failure as `isError` with what to do. */
   call(name: string, args: Record<string, unknown> | undefined, options?: CallOptions): Promise<CallToolResult>;
 }
@@ -1637,8 +1668,6 @@ export type ReadTool = {
   group: ToolGroup;
   description: string;
   inputSchema: InputSchema;
-  /** Listed only when this holds of the graph, such as a graph that holds concepts; always listed when absent. */
-  listedWhen?: (db: Database) => boolean;
   /** Answers from the graph `read`, inside one read transaction, for the checked input. */
   answer(read: GraphRead, input: Record<string, unknown>): ToolAnswer;
 };

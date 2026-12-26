@@ -778,6 +778,7 @@ fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
             text("path"),
             text("depth"),
             flag("include-possible"),
+            flag("unreachable"),
             text("limit"),
             text("offset"),
         ],
@@ -796,6 +797,7 @@ fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         path: values.text("path").map(str::to_string),
         max_depth: whole_number("depth", values.text("depth"), 1.0, None)?,
         include_possible: Some(values.flag("include-possible")),
+        unreachable: Some(values.flag("unreachable")),
         limit: whole_number("limit", values.text("limit"), 1.0, Some(500.0))?,
         offset: whole_number("offset", values.text("offset"), 0.0, None)?,
     };

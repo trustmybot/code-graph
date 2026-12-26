@@ -326,7 +326,8 @@ describe.skipIf(!HAS_RUST_ANALYZER)("type-based resolution for Rust", () => {
   test("type-based resolution runs no code of the repo and downloads nothing", async () => {
     const { db, note } = await built();
     db.close();
-    expect(note).toBeNull();
+    // The crate it lacks is only named.
+    expect(note).toContain("no matching package named `faraway` found");
     expect(existsSync(marker())).toBe(false);
     // Cargo's home holds no crate it fetched.
     const fetched = ["registry/cache", "registry/src", "git/db"].filter((dir) => existsSync(path.join(cargoHome, dir)) && readdirSync(path.join(cargoHome, dir)).length > 0);

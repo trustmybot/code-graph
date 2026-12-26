@@ -4,13 +4,14 @@
 // ty's adapter, each held to what Python itself runs (a bare decorator `@obj` runs the first
 // `__call__` of obj's class order; a call of a decorated name whose value ty does not know reaches
 // the def the name declares, through its decorator's wrapper); the build on ty and on the default;
-// and code-graph's install of its pinned ty from PyPI. The ty is a real one: the user's own ty
+// ty's settings files, each held to what ty itself says of the repo; the environment ty reads;
+// a ty that ends midway; and code-graph's install of its pinned ty from PyPI. The ty is a real one: the user's own ty
 // 1.5.0 or later on the PATH, in a user install's or Homebrew's folder or in code-graph's tools
 // folder, else code-graph's pinned copy installed into the test's state folder. These tests fail,
 // never skip, without one. Each test asserts its case is present.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -170,6 +171,16 @@ function typedCalls(graph: string): string[] {
   }
 }
 
+/** The layer's note. */
+function noteOf(graph: string): string {
+  const db = openSqlite(graph, { readonly: true });
+  try {
+    return (db.query("SELECT strategy_note AS note FROM layers").get() as { note: string | null }).note ?? "";
+  } finally {
+    db.close();
+  }
+}
+
 /** The layer's built_with record. */
 function builtWith(graph: string): Record<string, { whose?: string; path?: string; tool?: string; packages?: string }> {
   const db = openSqlite(graph, { readonly: true });
@@ -316,6 +327,278 @@ describe("the modules on ty's answers", () => {
     // Lost's __init__ too.
     const other = (answers: string[]) => answers.filter((a) => !a.startsWith("pkg/app.py:Lost "));
     expect(other(onTy)).toEqual(other(answersOf(MODULES, "pyrefly")));
+  });
+});
+
+describe("ty's settings files", () => {
+  const LIBS = '[environment]\nextra-paths = ["libs"]\n';
+  const TABLE = '[tool.ty.environment]\nextra-paths = ["libs"]\n';
+  const BROKEN = "[environment\n";
+  const NOT_TAKEN = "ty could not take all its settings: ";
+  /** Calls `reqs.go`, of a module only `libs` holds. */
+  const CODE = { "app/__init__.py": "", "app/main.py": lines("import reqs", "", "", "def main():", "    reqs.go()"), "libs/reqs.py": lines("def go():", "    return 1") };
+
+  /** The files of an environment ty can read; ty reads one by its folders. */
+  const environment = (dir: string) => ({ [`${dir}/pyvenv.cfg`]: "home = /usr/bin\n", [`${dir}/lib/python3.12/site-packages/x.py`]: "", [`${dir}/bin/python`]: "" });
+
+  /** Whether the call resolves in the graph of a repo with these files, whether `ty check` finds no error in the repo's own folder, and the layer's note. */
+  function indexed(name: string, files: Record<string, string>, untracked: Record<string, string> = {}): { resolves: boolean; inRepo: boolean; note: string } {
+    const dir = path.join(scratch, name);
+    const commit = gitRepo(dir, { ...CODE, ...files });
+    for (const [file, text] of Object.entries(untracked)) {
+      mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+      writeFileSync(path.join(dir, file), text);
+    }
+    const { graph } = build(dir, commit, { CODE_GRAPH_PYTHON_TOOL: "ty" }, [path.dirname(ty), "/usr/bin", "/bin"].join(path.delimiter));
+    const checked = spawnSync(ty, ["check", "app"], { cwd: dir, encoding: "utf8", env: { ...process.env, TY_UV: "off" } });
+    return { resolves: typedCalls(graph).some((c) => c.startsWith("main -> go:")), inRepo: checked.status === 0, note: noteOf(graph) };
+  }
+
+  test.each([
+    ["ty.toml", { "ty.toml": LIBS }, true],
+    ["the table of pyproject.toml", { "pyproject.toml": TABLE }, true],
+    ["ty.toml before the table of pyproject.toml beside it", { "ty.toml": LIBS, "pyproject.toml": TABLE.replace("libs", "app") }, true],
+    ["ty.toml in place of that table, whole", { "ty.toml": "", "pyproject.toml": TABLE }, false],
+    ["ty.toml below the repo's root, which ty does not read for the repo", { "app/ty.toml": LIBS.replace("libs", "../libs") }, false],
+  ] as [string, Record<string, string>, boolean][])("%s: a call resolves as ty resolves it in the repo itself", (name, files, resolves) => {
+    const found = indexed(`settings-${name.replace(/\W+/g, "-")}`, files);
+    expect(found).toMatchObject({ resolves, inRepo: resolves });
+    expect(found.note).not.toContain(NOT_TAKEN);
+  });
+
+  test.each([
+    ["ty.toml", { "ty.toml": BROKEN }, "ty.toml is not a valid `ty.toml`"],
+    ["pyproject.toml", { "ty.toml": LIBS, "pyproject.toml": "[tool.ty\n" }, "pyproject.toml is not a valid `pyproject.toml`"],
+  ] as [string, Record<string, string>, string][])("a broken %s is named in the note, and its settings are left out as in the repo itself", (name, files, said) => {
+    const found = indexed(`broken-${name}`, files);
+    expect(found).toMatchObject({ resolves: false, inRepo: false });
+    expect(found.note).toContain(NOT_TAKEN);
+    expect(found.note).toContain(said);
+    expect(found.note).not.toContain(scratch);
+  });
+
+  test("a folder that only the repo's own folder holds is named with the settings file, and the other settings stand", () => {
+    const found = indexed("untracked", { ".gitignore": ".venv/\n", "ty.toml": '[environment]\nextra-paths = ["libs", "made"]\n' }, { "made/other.py": "", ...environment(".venv") });
+    expect(found).toMatchObject({ resolves: true, inRepo: true });
+    expect(found.note).toContain(`${NOT_TAKEN}ty.toml: made does not point to a directory`);
+  });
+
+  test("a reason ty gives for the environment alone still names the settings file", () => {
+    const { note } = indexed("environment-unread", { ".gitignore": ".venv/\n", "ty.toml": LIBS.replace("libs", "gone") }, { ".venv/pyvenv.cfg": "home = /usr/bin\n" });
+    expect(note).toContain("ty could not read the Python environment it is given: ");
+    expect(note).toContain("so not all of ty.toml may be in use");
+  });
+
+  test("an environment ty.toml names that is not the one chosen is named in the note", () => {
+    const named = (python: string) => ({ ".gitignore": ".venv/\nenvs/\n", "ty.toml": `${LIBS}python = "${python}"\n` });
+    const other = indexed("environment-other", named("envs/dev"), { ...environment(".venv"), ...environment("envs/dev") });
+    expect(other.note).toContain("the Python environment ty.toml names (envs/dev) is not read");
+    expect(other.resolves).toBe(true);
+    expect(indexed("environment-same", named(".venv"), environment(".venv")).note).not.toContain("is not read");
+  });
+});
+
+describe("the environment chosen for the repo is the one ty reads", () => {
+  /** A construction runs `Shelf.__init__`, proven only where ty answers Mapping's own bases, which typeshed declares. */
+  const SHELF = lines("from collections.abc import Mapping", "", "", "class Shelf(Mapping[str, str]):", "    def __init__(self):", "        self.kept = {}", "", "", "def stock():", "    Shelf()");
+  /** `run` resolves only where ty reads the installed `keeps`, whose `keep` gives back what it takes. */
+  const CODE = { ".gitignore": ".venv/\n", "app.py": lines("from keeps import keep", "", "", "class App:", "    def run(self):", "        return 1", "", "", "def main():", "    keep(App()).run()"), "shelf.py": SHELF };
+  const KEEPS = lines("from typing import TypeVar", "", "T = TypeVar('T')", "", "", "def keep(x: T) -> T:", "    return x");
+  const UNREAD = "ty could not read the Python environment it is given: ";
+
+  function program(file: string, text: string): void {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `#!/bin/sh\n${text}\n`);
+    chmodSync(file, 0o755);
+  }
+
+  /** A stand-in Python installation that holds `keeps`: its interpreter answers as Python does of its folders. */
+  function installation(name: string): { prefix: string; python: string } {
+    const prefix = path.join(scratch, name);
+    const site = path.join(prefix, "lib", "python3.12", "site-packages");
+    mkdirSync(path.join(site, "keeps"), { recursive: true });
+    writeFileSync(path.join(site, "keeps", "__init__.py"), KEEPS);
+    const python = path.join(prefix, "bin", "python3.12");
+    program(python, `echo '${JSON.stringify({ path: [site], prefix })}'`);
+    return { prefix, python };
+  }
+
+  /** A virtual environment made by the real Python, its interpreter a link to that Python, holding `keeps`. */
+  function virtual(dir: string): void {
+    const made = spawnSync("python3", ["-m", "venv", "--without-pip", "--symlinks", dir], { encoding: "utf8" });
+    if (made.status !== 0) throw new Error(`python3 -m venv failed: ${made.stderr}`);
+    const lib = path.join(dir, "lib");
+    const site = path.join(lib, readdirSync(lib)[0]!, "site-packages", "keeps");
+    mkdirSync(site, { recursive: true });
+    writeFileSync(path.join(site, "__init__.py"), KEEPS);
+  }
+
+  /** Whether the call the package types resolves, and the layer's note, with `pythons` first on the PATH; `made` adds to the repo's folder what git does not hold. */
+  function indexed(name: string, pythons: string, made: (repo: string) => void = () => {}): { graph: string; resolves: boolean; note: string } {
+    const dir = path.join(scratch, name);
+    const commit = gitRepo(dir, CODE);
+    made(dir);
+    const { graph } = build(dir, commit, { CODE_GRAPH_PYTHON_TOOL: "ty" }, [pythons, path.dirname(ty), "/usr/bin", "/bin"].join(path.delimiter));
+    return { graph, resolves: typedCalls(graph).includes("main -> run:5"), note: noteOf(graph) };
+  }
+
+  /** The `__init__` each construction in `stock` runs, as `name:line`. */
+  function constructed(graph: string): string[] {
+    const db = openSqlite(graph, { readonly: true });
+    try {
+      const rows = db.query("SELECT d.name AS name, d.start_line AS line FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE s.name = 'stock' AND d.name = '__init__'").all() as { name: string; line: number }[];
+      return rows.map((r) => `${r.name}:${r.line}`);
+    } finally {
+      db.close();
+    }
+  }
+
+  function expectRead(found: { resolves: boolean; note: string }): void {
+    expect(found.note).not.toContain("environment");
+    expect(found.resolves).toBe(true);
+  }
+
+  test("a Python on the PATH that is a link into its installation: a package installed there is read, with no note", () => {
+    const links = path.join(scratch, "links");
+    mkdirSync(links);
+    symlinkSync(installation("linked").python, path.join(links, "python3"));
+    expectRead(indexed("env-link", links));
+  });
+
+  test("a starter of another Python: the installation it reports is read, with no note", () => {
+    const starters = path.join(scratch, "starters");
+    program(path.join(starters, "python3"), `exec '${installation("started").python}' "$@"`);
+    expectRead(indexed("env-starter", starters));
+  });
+
+  test("a virtual environment whose Python is a link keeps its own packages, at the top of the repo and on the PATH", () => {
+    expectRead(indexed("env-top", path.join(scratch, "empty"), (repo) => virtual(path.join(repo, ".venv"))));
+    const active = path.join(scratch, "active");
+    virtual(active);
+    expectRead(indexed("env-active", path.join(active, "bin")));
+  });
+
+  test("an environment ty cannot read is named once in the note, with what to do", () => {
+    const gone = path.join(scratch, "gone");
+    program(path.join(gone, "python3"), `echo '{"path": [], "prefix": "${gone}"}'`);
+    const onPath = indexed("env-gone", gone);
+    expect(onPath.resolves).toBe(false);
+    expect(onPath.note.split("Python environment")).toHaveLength(2);
+    expect(onPath.note).toContain(UNREAD);
+    expect(onPath.note).toContain("make a virtual environment at the top of the repo (`python3 -m venv .venv`) and install them there");
+    const top = indexed("env-broken", gone, (repo) => {
+      mkdirSync(path.join(repo, ".venv"));
+      writeFileSync(path.join(repo, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+    });
+    expect(top.note).toContain(UNREAD);
+    expect(top.note).toContain("make that environment again and install them there");
+  });
+
+  test("a class with a base of the standard library keeps its construction's `__init__`, as with no environment to read", () => {
+    const active = path.join(scratch, "standard");
+    virtual(active);
+    for (const [name, pythons] of [["standard-read", path.join(active, "bin")], ["standard-unread", path.join(scratch, "empty")]] as const) {
+      const { graph } = indexed(name, pythons);
+      expect(constructed(graph)).toEqual(["__init__:5"]);
+    }
+  });
+
+  test("a Python that does not say where its packages are: one note, which names it", () => {
+    const mute = path.join(scratch, "mute");
+    program(path.join(mute, "python3"), "exit 3");
+    const { note } = indexed("env-mute", mute);
+    expect(note.split("Python environment")).toHaveLength(2);
+    expect(note).toContain(`no Python environment found: the Python on the PATH (${path.join(mute, "python3")}) did not say where its packages are (it exited 3)`);
+  });
+});
+
+describe("a ty that ends midway", () => {
+  const CALLS = 3000;
+  const FILES = {
+    "app.py": lines("class Base:", "    pass", "", "", "class App(Base):", "    pass", "", "", "def go():", "    return 1"),
+    "main.py": lines("from app import go", "", "", "def main():", ...Array.from({ length: CALLS }, () => "    go()")),
+  };
+
+  /** A `ty` in a folder of its own whose server answers so many requests of one method, then ends. */
+  function endsAfter(answered: number): string {
+    const dir = path.join(scratch, `ends-${answered}`);
+    mkdirSync(dir, { recursive: true });
+    const script = path.join(dir, "ends.ts");
+    writeFileSync(
+      script,
+      `const real = Bun.spawn([${JSON.stringify(ty)}, "server"], { stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+async function* messages(stream) {
+  let held = Buffer.alloc(0);
+  for await (const chunk of stream) {
+    held = Buffer.concat([held, chunk]);
+    for (;;) {
+      const head = held.indexOf("\\r\\n\\r\\n");
+      if (head < 0) break;
+      const end = head + 4 + Number(/content-length: *(\\d+)/i.exec(held.subarray(0, head).toString())[1]);
+      if (held.length < end) break;
+      yield { whole: held.subarray(0, end), body: JSON.parse(held.subarray(head + 4, end).toString()) };
+      held = held.subarray(end);
+    }
+  }
+}
+const asked = new Set();
+(async () => {
+  for await (const { whole, body } of messages(Bun.stdin.stream())) {
+    if (body.method === "textDocument/definition" && body.params.textDocument.uri.endsWith("/main.py")) {
+      if (asked.size === ${answered}) continue;
+      asked.add(body.id);
+    }
+    real.stdin.write(whole);
+    real.stdin.flush();
+  }
+  real.kill();
+  process.exit(0);
+})();
+let left = ${answered};
+if (left === 0) setTimeout(end, 5000);
+function end() {
+  real.kill("SIGKILL");
+  process.exit(3);
+}
+for await (const { whole, body } of messages(real.stdout)) {
+  await Bun.write(Bun.stdout, whole);
+  if (body.method === undefined && asked.has(body.id) && --left === 0) end();
+}
+`,
+    );
+    const program = path.join(dir, "ty");
+    writeFileSync(program, `#!/bin/sh\n[ "$1" = server ] || exec '${ty}' "$@"\nexec '${process.execPath}' '${script}'\n`);
+    chmodSync(program, 0o755);
+    return dir;
+  }
+
+  function indexed(answered: number): { resolved: number; failed: number; note: string } {
+    const dir = path.join(scratch, `midway-${answered}`);
+    const commit = gitRepo(dir, FILES);
+    const { graph } = build(dir, commit, { CODE_GRAPH_PYTHON_TOOL: "ty" }, [endsAfter(answered), "/usr/bin", "/bin"].join(path.delimiter));
+    const db = openSqlite(graph, { readonly: true });
+    try {
+      const count = (where: string) => (db.query(`SELECT count(*) AS n FROM edges e JOIN symbols s ON s.id = e.src_id WHERE s.name = 'main' AND ${where}`).get() as { n: number }).n;
+      return { resolved: count("e.strategy = 'type-based' AND e.call_state = 'resolved'"), failed: count("e.call_state = 'unresolved'"), note: noteOf(graph) };
+    } finally {
+      db.close();
+    }
+  }
+
+  test("keeps the answers it had given, and the note counts the calls left", () => {
+    const { resolved, failed, note } = indexed(1000);
+    const [, left] = /(\d+) calls in 1 file got no answer and are stored unresolved, such as `go` at main\.py:\d+ \(ty stopped \(3\)\)/.exec(note) ?? [];
+    expect(Number(left)).toBe(failed);
+    expect(resolved).toBeGreaterThan(0);
+    expect(failed).toBeGreaterThan(0);
+    expect(resolved + failed).toBe(CALLS);
+    expect(note).toContain("so type-based resolution");
+  });
+
+  test("with no call answered, name-based resolution makes the edges", () => {
+    const { resolved, note } = indexed(0);
+    expect(resolved).toBe(0);
+    expect(note).toContain("failed (ty stopped (3))");
   });
 });
 

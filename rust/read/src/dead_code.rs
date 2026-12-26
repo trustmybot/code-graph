@@ -26,7 +26,7 @@ const DEAD_CODE_CATEGORIES: [&str; 4] = [UNUSED, TEST_ONLY, FILE_LOCAL, UNWRITTE
 
 /// Where the uses of a listed row come from: `DeadCodeReachability`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Reachability {
+pub(crate) enum Reachability {
     /// Nothing uses it.
     Unused,
     /// Nothing uses it, and some file re-exports it.
@@ -189,17 +189,17 @@ impl From<rusqlite::Error> for DeadCodeError {
 
 /// A reference into a symbol from the nearest named symbol around it: `RefInto`, and the may edges'
 /// `MayEdgeRef` as far as the listing reads it.
-struct RefInto {
-    id: i64,
-    qualified_name: String,
-    kind: String,
-    path: String,
-    target: i64,
+pub(crate) struct RefInto {
+    pub(crate) id: i64,
+    pub(crate) qualified_name: String,
+    pub(crate) kind: String,
+    pub(crate) path: String,
+    pub(crate) target: i64,
 }
 
 impl RefInto {
     /// The same reference, into `target`.
-    fn to(&self, target: i64) -> RefInto {
+    pub(crate) fn to(&self, target: i64) -> RefInto {
         RefInto {
             id: self.id,
             qualified_name: self.qualified_name.clone(),
@@ -307,8 +307,8 @@ fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result
 }
 
 /// `DeclaredSymbolRow`: a symbol with what its language's declaration says of it.
-struct DeclaredSymbol {
-    row: SymbolRow,
+pub(crate) struct DeclaredSymbol {
+    pub(crate) row: SymbolRow,
     makes_objects: i64,
     constructs: i64,
     parent_id: Option<i64>,
@@ -468,7 +468,7 @@ fn judged_symbols(
 /// The kinds of a symbol that hold the functions written as its value, as a table or map of them.
 const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
 /// The edges that read a holder: a call kind, a value reference among them, or a field read.
-const HOLDER_READ_EDGES: [&str; 6] = [
+pub(crate) const HOLDER_READ_EDGES: [&str; 6] = [
     CALL_EDGES[0],
     CALL_EDGES[1],
     CALL_EDGES[2],
@@ -799,7 +799,7 @@ fn string_length(text: &str, quote: char) -> Option<usize> {
 
 /// `classOf`: the class whose uses are the symbol's too: that of a constructor held by its class, or
 /// of a member under a computed name.
-fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
+pub(crate) fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
     if symbol.constructs == 1 || symbol.computed_member {
         symbol.parent_id
     } else {
@@ -917,7 +917,7 @@ fn refs_of_holder(
         .collect()
 }
 
-fn judged(r: &RefInto) -> Judged<'_> {
+pub(crate) fn judged(r: &RefInto) -> Judged<'_> {
     Judged {
         id: r.id,
         path: &r.path,
@@ -1060,15 +1060,15 @@ fn only_re_exporters(db: &Connection, ids: &[i64]) -> rusqlite::Result<HashSet<(
 }
 
 /// What the graph has of the uses of one judged symbol, with those of what it is used with.
-struct Uses<'a> {
-    symbol: &'a DeclaredSymbol,
-    calling: Vec<&'a RefInto>,
+pub(crate) struct Uses<'a> {
+    pub(crate) symbol: &'a DeclaredSymbol,
+    pub(crate) calling: Vec<&'a RefInto>,
     /// The imports from other files, each with whether its file only exports the symbol again.
-    importing: Vec<(&'a RefInto, bool)>,
+    pub(crate) importing: Vec<(&'a RefInto, bool)>,
     /// The may edges, and the calls and may edges of a method above its class.
-    mays: Vec<&'a RefInto>,
+    pub(crate) mays: Vec<&'a RefInto>,
     /// The unresolved uses of the name of a method it implements.
-    by_name: Vec<&'a RefInto>,
+    pub(crate) by_name: Vec<&'a RefInto>,
 }
 
 /// The unresolved uses that have a symbol's name: read, or ignored as if the code had none.
@@ -1077,6 +1077,9 @@ enum SameNameUses {
     Read,
     Ignored,
 }
+
+/// The list a symbol is in, by its name, and who reaches the symbol.
+type Placed = (&'static str, Reachability);
 
 /// The list each symbol of `uses` is in, in their order, with who reaches it, and the symbols that
 /// tests alone reach. A symbol of `from_outside` ends a test's chain, but is not taken out of its
@@ -1089,7 +1092,7 @@ fn classify(
     re_exported: &HashSet<i64>,
     same_name: SameNameUses,
     judge: &mut TestJudge,
-) -> rusqlite::Result<(Vec<Option<(&'static str, Reachability)>>, HashSet<i64>)> {
+) -> rusqlite::Result<(Vec<Option<Placed>>, HashSet<i64>)> {
     let mut direct = Vec::new();
     let mut users: HashMap<i64, Vec<User>> = HashMap::new();
     for of in uses {
@@ -1198,13 +1201,30 @@ struct SymbolRows {
     tested: HashSet<i64>,
 }
 
-/// The rows of the functions, methods and classes, and the symbols that tests alone reach.
-fn symbol_rows(
+/// Every use the graph has of the symbols the listing judges, by the symbol used.
+pub(crate) struct UseRead {
+    /// The production functions, methods and classes the graph can judge.
+    symbols: Vec<DeclaredSymbol>,
+    callers: HashMap<i64, Vec<RefInto>>,
+    importers: HashMap<i64, Vec<RefInto>>,
+    /// The variable or field each symbol written in the value of one is held by (`holders_of`).
+    pub(crate) holders: HashMap<i64, i64>,
+    holder_readers: HashMap<i64, Vec<RefInto>>,
+    holder_importers: HashMap<i64, Vec<RefInto>>,
+    mays: HashMap<i64, Vec<RefInto>>,
+    inherited: Inherited,
+    pairs: HashMap<i64, i64>,
+    only_re_exporters: HashSet<(i64, String)>,
+    pub(crate) re_exported: HashSet<i64>,
+    pub(crate) from_outside: HashSet<i64>,
+}
+
+/// Reads the uses of the functions, methods and classes of `layer`.
+pub(crate) fn read_uses(
     db: &Connection,
     layer: &str,
-    unresolved: &HashMap<String, i64>,
     judge: &mut TestJudge,
-) -> rusqlite::Result<SymbolRows> {
+) -> rusqlite::Result<UseRead> {
     let declared = declared_only(db, layer)?;
     let all = judged_symbols(db, layer, &declared)?;
     // Symbols in test code are never listed: the graph cannot judge what a test needs.
@@ -1218,12 +1238,13 @@ fn symbol_rows(
         })
         .collect();
     let lanes = judge.verdicts(db, layer, &refs)?;
-    let symbols: Vec<&DeclaredSymbol> = all
-        .iter()
+    let production: Vec<DeclaredSymbol> = all
+        .into_iter()
         .zip(lanes)
         .filter(|(_, test)| test.is_none())
         .map(|(s, _)| s)
         .collect();
+    let symbols: Vec<&DeclaredSymbol> = production.iter().collect();
     // The class of a constructor or of a member under a computed name is read too (`class_of`).
     let mut seen = HashSet::new();
     let ids: Vec<i64> = symbols
@@ -1258,27 +1279,51 @@ fn symbol_rows(
     let holder_readers = by_target(refs_into(db, &holder_ids, &HOLDER_READ_EDGES)?);
     let holder_importers = by_target(refs_into(db, &holder_ids, &["imports"])?);
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
-    let Inherited {
-        proven: inherited,
-        by_name,
-    } = inherited_callers(db, layer, &symbols, &declared)?;
+    let inherited = inherited_callers(db, layer, &symbols, &declared)?;
     let from_outside = called_from_outside(db, &symbols)?;
     let pairs = accessor_pairs(&symbols);
-    // Every user is judged in one read; the loop asks for the same verdicts.
-    let every_user: Vec<Judged> = [&callers, &holder_readers, &mays, &inherited, &by_name]
-        .into_iter()
-        .flat_map(HashMap::values)
-        .flatten()
-        .map(judged)
-        .collect();
+    // Every user is judged in one read; the loops ask for the same verdicts.
+    let every_user: Vec<Judged> = [
+        &callers,
+        &holder_readers,
+        &mays,
+        &inherited.proven,
+        &inherited.by_name,
+    ]
+    .into_iter()
+    .flat_map(HashMap::values)
+    .flatten()
+    .map(judged)
+    .collect();
     judge.verdicts(db, layer, &every_user)?;
-    let mut uses = Vec::new();
-    for symbol in symbols {
+    Ok(UseRead {
+        callers,
+        importers,
+        holders,
+        holder_readers,
+        holder_importers,
+        mays,
+        inherited,
+        pairs,
+        only_re_exporters,
+        re_exported,
+        from_outside,
+        symbols: production,
+    })
+}
+
+impl UseRead {
+    /// The uses of each symbol.
+    pub(crate) fn uses(&self) -> Vec<Uses<'_>> {
+        self.symbols.iter().map(|s| self.uses_of(s)).collect()
+    }
+
+    fn uses_of<'a>(&'a self, symbol: &'a DeclaredSymbol) -> Uses<'a> {
         let cls = class_of(symbol);
         // Its own references and those of the class it is used with, but none from the symbol
         // itself; for an accessor's half, the other's too, but none from either.
         let id = symbol.row.id;
-        let half = pairs.get(&id).copied();
+        let half = self.pairs.get(&id).copied();
         let into = |refs| {
             let mut found = refs_of(refs, id, cls);
             if let Some(half) = half {
@@ -1287,33 +1332,53 @@ fn symbol_rows(
             }
             found
         };
-        let holder = holders.get(&id).copied();
+        let holder = self.holders.get(&id).copied();
         let of_holder = |refs| refs_of_holder(refs, holder, id);
-        let mut calling = into(&callers);
-        calling.extend(of_holder(&holder_readers));
-        let importing = into(&importers)
+        let mut calling = into(&self.callers);
+        calling.extend(of_holder(&self.holder_readers));
+        let importing = into(&self.importers)
             .into_iter()
-            .chain(of_holder(&holder_importers))
+            .chain(of_holder(&self.holder_importers))
             .filter(|r| r.path != symbol.row.path)
-            .map(|r| (r, only_re_exporters.contains(&(r.target, r.path.clone()))))
+            .map(|r| {
+                let key = (r.target, r.path.clone());
+                (r, self.only_re_exporters.contains(&key))
+            })
             .collect();
-        let mut may_refs = into(&mays);
-        may_refs.extend(inherited.get(&id).into_iter().flatten());
-        uses.push(Uses {
+        let mut mays = into(&self.mays);
+        mays.extend(self.inherited.proven.get(&id).into_iter().flatten());
+        Uses {
             symbol,
             calling,
             importing,
-            mays: may_refs,
-            by_name: by_name.get(&id).into_iter().flatten().collect(),
-        });
+            mays,
+            by_name: self
+                .inherited
+                .by_name
+                .get(&id)
+                .into_iter()
+                .flatten()
+                .collect(),
+        }
     }
+}
+
+/// The rows of the functions, methods and classes, and the symbols that tests alone reach.
+fn symbol_rows(
+    db: &Connection,
+    layer: &str,
+    unresolved: &HashMap<String, i64>,
+    judge: &mut TestJudge,
+) -> rusqlite::Result<SymbolRows> {
+    let read = read_uses(db, layer, judge)?;
+    let uses = read.uses();
     let mut classified = |same_name| {
         classify(
             db,
             layer,
             &uses,
-            &from_outside,
-            &re_exported,
+            &read.from_outside,
+            &read.re_exported,
             same_name,
             judge,
         )
@@ -1323,7 +1388,8 @@ fn symbol_rows(
     let mut listed = Vec::new();
     for ((of, list), list_without) in uses.iter().zip(lists).zip(lists_without) {
         let symbol = of.symbol;
-        let held_back = |category| category != FILE_LOCAL && from_outside.contains(&symbol.row.id);
+        let held_back =
+            |category| category != FILE_LOCAL && read.from_outside.contains(&symbol.row.id);
         // A list has it; or none does, and one would if unresolved same-name uses were ignored.
         let ((category, reachability), left_out) = match (list, list_without) {
             (Some(list), _) if !held_back(list.0) => (list, None),
@@ -1515,7 +1581,7 @@ fn called_from_outside(
 /// The unresolved uses of each name of `named`, a method of an interface or a trait, or one an
 /// abstract class declares with no body: such a use may be one of that method, since name-based
 /// resolution proves no call on a value typed by the interface or the class.
-fn unresolved_uses_of(
+pub(crate) fn unresolved_uses_of(
     db: &Connection,
     layer: &str,
     named: &[(i64, String)],
@@ -1968,11 +2034,17 @@ fn table_rows(
 
 /// How many source lines `rows` take, a line two of them share, as a function's and one nested in it,
 /// counted once.
-fn distinct_lines(rows: &[DeadCodeRow]) -> i64 {
-    let mut spans: Vec<(&str, i64, i64)> = rows
-        .iter()
-        .filter_map(|r| Some((r.path.as_str(), r.line?, r.line? + r.line_count?)))
-        .collect();
+fn distinct_lines_of(rows: &[DeadCodeRow]) -> i64 {
+    distinct_lines(
+        rows.iter()
+            .filter_map(|r| Some((r.path.as_str(), r.line?, r.line? + r.line_count?)))
+            .collect(),
+    )
+}
+
+/// How many source lines `spans` take, each a file with its first line and the line past its last,
+/// one that two of them share counted once.
+pub(crate) fn distinct_lines(mut spans: Vec<(&str, i64, i64)>) -> i64 {
     spans.sort_unstable();
     let mut total = 0;
     let mut counted = ("", 0);
@@ -2004,7 +2076,10 @@ pub(crate) fn surest_first(a: &DeadCodeRow, b: &DeadCodeRow) -> Ordering {
 }
 
 /// Refuses a layer built by an older extractor, whose edges the listing would misread.
-fn refuse_older_extractor(db: &Connection, layer: &str) -> std::result::Result<(), DeadCodeError> {
+pub(crate) fn refuse_older_extractor(
+    db: &Connection,
+    layer: &str,
+) -> std::result::Result<(), DeadCodeError> {
     let extractor: Option<i64> = db
         .prepare_cached("SELECT extractor FROM layers WHERE layer = ?")?
         .query_row(params![layer], |row| row.get(0))
@@ -2100,7 +2175,7 @@ pub fn dead_code(
         of.sort_by(surest_first);
         rows.extend(of);
     }
-    let total_line_count = distinct_lines(&rows);
+    let total_line_count = distinct_lines_of(&rows);
     let (shown, more) = page(&rows, offset, limit);
     Ok(DeadCodeAnswer {
         totals,
@@ -2350,8 +2425,8 @@ mod tests {
             of("a", 20, 1),
             table,
         ];
-        assert_eq!(super::distinct_lines(&rows), 12 + 1 + 2);
-        assert_eq!(super::distinct_lines(&[]), 0);
+        assert_eq!(super::distinct_lines_of(&rows), 12 + 1 + 2);
+        assert_eq!(super::distinct_lines_of(&[]), 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // The standalone code-graph binary's MCP server (docs/RUST_MIGRATION.md, "Step 1: the read side"):
 // started over stdio on a graph, it answers `initialize`, `tools/list` and a `tools/call` of every
-// tool, each refusal and each listing rule with exactly the JSON text the deleted TypeScript server
+// tool and each refusal with exactly the JSON text the deleted TypeScript server
 // (`bun src/cli/main.ts mcp`) wrote on the same graph. Those lines are frozen in
 // tests/fixtures/expected/unit/native/mcp-parity.json (tests/lib/frozen.ts), with each repo's path,
 // commit and build time set to placeholders (frozen-repos.ts). Each case also asserts that the answer
@@ -134,15 +134,11 @@ describe("the binary lists the tools as the TypeScript server did", () => {
   test("a graph with areas and concepts lists every tool", async () => {
     expect(listed(await same("shop", "tools/list"))).toHaveLength(Object.keys(toolsNative()).length);
   });
-  test("a graph with neither lists the tools for every graph", async () => {
-    const tools = listed(await same("plain", "tools/list"));
-    expect(tools).not.toContain("code_graph_area_list");
-    expect(tools).toContain("code_graph_edges");
+  test("a graph with neither lists every tool too", async () => {
+    expect(listed(await same("plain", "tools/list"))).toHaveLength(Object.keys(toolsNative()).length);
   });
-  test("with no graph, the tools for every graph", async () => {
-    const tools = listed(await same("bare", "tools/list"));
-    expect(tools).not.toContain("code_graph_concept_list");
-    expect(tools).toContain("code_graph_edges");
+  test("with no graph, every tool", async () => {
+    expect(listed(await same("bare", "tools/list"))).toHaveLength(Object.keys(toolsNative()).length);
   });
 });
 
@@ -158,11 +154,8 @@ describe("the binary's tools answer as the TypeScript server's did", () => {
 });
 
 describe("rust/cli/src/tools.json is the TypeScript TOOLS", () => {
-  test("each tool's name, group, listing rule, description and schema, in order", () => {
-    const actual = JSON.parse(readFileSync(TOOLS_JSON, "utf8")) as { name: string; group: string; listedWhen: string | null; description: string; inputSchema: unknown }[];
-    frozen.expect(
-      "tools.json",
-      actual.map(({ listedWhen, ...rest }) => ({ ...rest, listed: listedWhen !== null }))
-    );
+  test("each tool's name, group, description and schema, in order", () => {
+    const actual = JSON.parse(readFileSync(TOOLS_JSON, "utf8")) as { name: string; group: string; description: string; inputSchema: unknown }[];
+    frozen.expect("tools.json", actual);
   });
 });

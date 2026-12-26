@@ -533,7 +533,7 @@ describe("the command line and the MCP tools", () => {
         expect(tool?.annotations).toEqual({ readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false });
         expect(tool?.inputSchema.additionalProperties).toBe(false);
       }
-      expect(Object.keys(tools.find((t) => t.name === "code_graph_impact")?.inputSchema.properties ?? {})).toEqual(["name", "path", "depth", "include_possible", "limit", "offset"]);
+      expect(Object.keys(tools.find((t) => t.name === "code_graph_impact")?.inputSchema.properties ?? {})).toEqual(["name", "path", "depth", "include_possible", "unreachable", "limit", "offset"]);
       const impactAnswer = JSON.parse(text((await client.callTool({ name: "code_graph_impact", arguments: { name: "leaf", include_possible: true } })) as CallToolResult)) as Found;
       expect(impactAnswer.callers).toEqual(withDb((db) => found(impact(db, MAIN_LAYER, "leaf"))).callers);
       expect(impactAnswer.possibleCallers?.map((c) => c.label)).toEqual(["possible, 1 of 2", "possible"]);

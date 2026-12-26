@@ -1227,7 +1227,7 @@ const CLASS_FILES: Record<string, string> = {
   "split.py": "import rates, tools.conf\nclass Split(rates.Shop, tools.conf.Shop):\n    def go(self): return self.make()\n",
   "outside.py": "import missing, rates\nclass Outside(rates.Shop, missing.Other):\n    def go(self): return self.make()\n",
   // What each case names is not proven, or is no class.
-  "twice.py": "class Pair:\n    def make(self): return 1\nclass Pair:\n    def make(self): return 2\ntry:\n    from rates import Shop\nexcept ImportError:\n    class Shop:\n        def make(self): return 3\nclass Outer:\n    class Inner: pass\n    def Named(self): return 1\nTOTAL = 1\ndef run(): return 1\n",
+  "twice.py": "if fast:\n    class Pair:\n        def make(self): return 1\nelse:\n    class Pair:\n        def make(self): return 2\ntry:\n    from rates import Shop\nexcept ImportError:\n    class Shop:\n        def make(self): return 3\nclass Outer:\n    class Inner: pass\n    def Named(self): return 1\nTOTAL = 1\ndef run(): return 1\n",
   "built.py": "from rates import *\nfrom unknown import *\n",
   "package/__init__.py": "class Part:\n    def make(self): return 1\n",
   "package/Part.py": "def make(): return 1\n",

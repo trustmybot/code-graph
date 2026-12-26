@@ -395,7 +395,7 @@ describe("Go's answers", () => {
     const input = toolInput(repo);
     const expected = frozen.expect("a module missing from the module cache", JSON.parse(addon().goAnswer(JSON.stringify(input), go(), sharedState)) as Answer | { unavailable: string });
     if ("unavailable" in expected) throw new Error(expected.unavailable);
-    expect(expected.readFrom).toEqual(["example.test/faraway@v1.0.0"]);
+    expect(expected.readFrom).toEqual(["example.test/faraway@v1.0.0", "vendored:."]);
     const pull = expected.answers[input.calls.findIndex((c) => c.name === "Pull")]!;
     expect(pull).toMatchObject({ state: "unresolved" });
     expect("reason" in pull && pull.reason).toBeTruthy();

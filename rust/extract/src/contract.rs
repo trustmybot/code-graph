@@ -228,6 +228,10 @@ pub struct ExtractedEdge {
     /// (`held`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held: Option<Box<HeldDefault>>,
+    /// In Python, on a use of a name the module binds to more than one thing, where no one of them is
+    /// proven to hold: each that may (`several`). The edge itself then proves nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub several: Option<Vec<Meaning>>,
     /// 1 on an `instantiates` edge that is no call expression where a class's body makes the object
     /// outside a method, such as a JSX element in a field initializer (`made`). It records a state as
     /// a call does, and no tool is asked about it. So a class's `extends` clause is its one
@@ -283,6 +287,20 @@ pub struct JavaUse {
     /// The rows of the types around it that name a supertype.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub within: Vec<usize>,
+}
+
+/// One thing a Python module binds a name to (`Meaning`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "lowercase")]
+pub enum Meaning {
+    /// The function or class of the file on that line.
+    Defined { line: u32 },
+    /// What `from module import name` gives.
+    Imported { name: String, module: String },
+    /// The module itself, as `import module` binds it.
+    Module { module: String },
+    /// A value assigned to it.
+    Value,
 }
 
 /// The default value of what a call calls (`HeldDefault`): a call that nothing resolves may run it,
@@ -353,6 +371,16 @@ pub enum ExtractedExport {
     Namespace { name: String, source: String },
     /// A Python module's `__all__`: its names, `None` when code builds it.
     All { names: Option<Vec<String>> },
+    /// A name a Python module's top binds to more than one thing, with the line of the function or
+    /// class it is once the module has run; no line when no one definition is proven to hold then,
+    /// with each thing that may hold in `may`.
+    Settled {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<u32>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        may: Vec<Meaning>,
+    },
     /// What a module of a Rust file has under `name`: one entry for its values, when one item is
     /// proven to give them, and one for each of its modules. `module` is the path of an inline
     /// module from the file's own, '' for that one. The name `self` is the file's own module, which each file
@@ -364,8 +392,25 @@ pub enum ExtractedExport {
     },
     /// A file a Rust `mod` line may make a module of at a place the lookup does not follow: `path`
     /// as a `#[path]` attribute writes it, or as the line of a macro's input implies it. `module`
-    /// as in `Item`, an inline module that a `#[path]` moves by that path.
-    Placed { module: String, path: String },
+    /// as in `Item`, an inline module that a `#[path]` moves by that path. `in_macro` when what
+    /// writes it is no `mod` line or `#[path]` of one, which `Loads` tells: a macro's input, or an
+    /// attribute with a `path` of its own.
+    Placed {
+        module: String,
+        path: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        in_macro: bool,
+    },
+    /// A line `mod a;` of a Rust file, one entry for each place some build may look for its file at.
+    /// `path` is the file, where a `#[path]` attribute names it (`by_path`), else the module's
+    /// place, `a` for `a.rs` and `a/mod.rs`. It starts at the folder of the file's child modules, or
+    /// with `beside` at the file's own folder. `in_test` when only a test build takes it from there.
+    Loads {
+        path: String,
+        by_path: bool,
+        beside: bool,
+        in_test: bool,
+    },
     /// A module of a Rust file calls a macro in an item's place, which may write a `mod` line of any
     /// name: `module` as in `Placed`, for the folder that line looks for its file in, and `by_path`
     /// when a `#[path]` moves it. The macro is `include!` of the file `includes`, a path from the
