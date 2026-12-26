@@ -332,18 +332,21 @@ fn find(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     )
 }
 
-/// The find answer of the command line and of code_graph_find: the hits, or with none, the nearest
-/// names and what the graph does not read.
+/// The find answer of the command line and of code_graph_find: the hits, with the query's common words
+/// when the hits match no other word of it, or with no hit, the nearest names and what the graph does not read.
 pub fn find_answer(
     read: &GraphRead,
     query: &str,
     k: Option<f64>,
     areas: Option<&read::AreaOptions>,
 ) -> Result<Value, Fail> {
-    let hits = read::find(&read.graph, &read.layer, query, k, areas)?;
+    let (hits, common) = read::search(&read.graph, &read.layer, query, k, areas)?;
     let mut answer = Map::new();
     let empty = hits.is_empty();
     answer.insert("hits".into(), value(hits)?);
+    if !common.is_empty() {
+        answer.insert("onlyCommonWords".into(), value(common)?);
+    }
     if !empty {
         return Ok(Value::Object(answer));
     }

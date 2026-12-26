@@ -177,6 +177,21 @@ test("full-text hits merge by reciprocal rank fusion, keeping a file and a folde
   expect(hits.filter((hit) => hit.kind === "file").length).toBeGreaterThan(1);
 });
 
+test("a half-typed word finds a name in any script, as the build indexes it", async () => {
+  const names = ["über", "处理订单", "обработатьЗаказ"];
+  const project = await indexed({ ".gitignore": ".code-graph/\n", "src/names.ts": names.map((name) => `export function ${name}(): void {}\n`).join("") });
+  try {
+    await withView((db, layer) => {
+      for (const [query, name] of [["üb", "über"], ["处理", "处理订单"], ["обраб", "обработатьЗаказ"], ["Зак", "обработатьЗаказ"]] as const) {
+        expect([query, find(db, layer, query)[0]]).toMatchObject([query, { kind: "symbol", name }]);
+      }
+    }, project);
+  } finally {
+    project.store.close();
+    rmSync(project.project, { recursive: true, force: true });
+  }
+});
+
 test("a query with no hit returns an empty list", async () => {
   const hits = await withView((db, layer) => find(db, layer, "zzqqxx"));
   expect(hits).toEqual([]);

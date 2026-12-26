@@ -345,7 +345,15 @@ pub fn find_lines(answer: &Value) -> Vec<String> {
         lines.extend(not_read_lines(answer));
         return lines;
     }
-    hits.iter().map(hit_line).collect()
+    let mut lines: Vec<String> = hits.iter().map(hit_line).collect();
+    let common = list(answer, "onlyCommonWords");
+    if !common.is_empty() {
+        lines.push(format!(
+            "These hits match only words that much of the repo holds ({}): search again with a name or a rarer word.",
+            join(common, ", ")
+        ));
+    }
+    lines
 }
 
 /// A row's lines, `12, 15, 20 (+30 more)`, or `?` when none is known.

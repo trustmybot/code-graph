@@ -461,6 +461,8 @@ export declare function indexedLine(ref: string, stats: BuildStats): string;
 export declare function mapLines(answer: MapResult): string[];
 export declare function findLines(answer: {
   hits: Hit[];
+  /** The query's common words, when the hits match no other word of it. */
+  onlyCommonWords?: string[];
 } & NotReadNote): string[];
 export declare function cardLines(card: SymbolCard): string[];
 export declare function symbolLines(answer: {
@@ -1503,8 +1505,10 @@ export declare function projectMap(db: Database, layer: string, options: {
  * Where X lives: exact matches first (symbols by name, settings keys and selectors after code of the
  * same name, then files, then directories whose path equals the query or ends with it at a folder
  * boundary, then files whose path does so without its extension, case ignored, each by path), then a full-text match
- * over symbols, files and directory summaries merged by reciprocal rank fusion: of every word, then,
- * when few match, of any word. A word also matches its other endings ("closing" finds "close"). In each
+ * over symbols, files and directory summaries merged by reciprocal rank fusion. One word, which may be
+ * half-typed: the names that start with it, then those that hold it, the shorter first, then docs, then
+ * matches on the path alone. Several words: matches of every word, then, when few match, of any word,
+ * those with a rare word first. A word also matches its other endings ("closing" finds "close"). In each
  * step product code comes before test code; settings keys and selectors that only their words match come
  * after the code of their step.
  */

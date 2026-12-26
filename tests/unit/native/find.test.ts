@@ -149,8 +149,8 @@ describe("find from the Rust addon", () => {
     // An exact match comes before every full-text hit; a full-text tie puts a symbol before a file.
     expect(findParity("CODE_GRAPH.md")[0]).toMatchObject({ kind: "file", path: "docs/CODE_GRAPH.md" });
     expect(findParity("docs/CODE_GRAPH.md")[0]).toMatchObject({ kind: "file", path: "docs/CODE_GRAPH.md" });
-    // Single letters are no search words, so `b.x` finds by path end alone, and `docs/ab.x` ends with it inside a name.
-    expect(findParity("b.x")).toEqual([]);
+    // Single letters are no search words, and `docs/ab.x` ends with `b.x` inside a name: it is found as a name that holds it.
+    expect(paths(findParity("b.x"), "file")).toEqual(["docs/ab.x"]);
     expect(findParity("AB.X")[0]).toMatchObject({ kind: "file", path: "docs/ab.x" });
   });
 

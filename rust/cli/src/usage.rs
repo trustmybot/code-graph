@@ -142,9 +142,13 @@ pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
   Exact matches come first: a symbol, settings key or selector by name, code before the
   others, then a file or folder whose name or path end equals the query, case ignored
   (CODE_GRAPH.md matches docs/CODE_GRAPH.md), then a file by its name without extension.
-  Word matches from symbols, files and folders follow, merged by rank: first those of
-  every word, then, when these are few, those of any word. A word finds what starts with
-  it and its other endings (closing, closed and close find each other).
+  Word matches from symbols, files and folders follow, merged by rank. A word finds what
+  starts with it and its other endings (closing, closed and close find each other).
+  One word, whole or half-typed, in any script: the names that start with it, then the
+  names that hold it, the shorter first, then docs, and last matches on the path alone.
+  Several words: the matches of every word, then, when these are few, those of any word,
+  those with a rare word first. When the hits match only words that much of the repo
+  holds, the answer says so: search again with a name or a rarer word.
   In each step product code comes before test code, and settings keys and selectors
   that only their words match come after both.
   --ref <ref>    the commit to compare the graph to; default HEAD

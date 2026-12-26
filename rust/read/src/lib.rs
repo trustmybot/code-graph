@@ -292,13 +292,25 @@ pub fn find(
     k: Option<f64>,
     areas: Option<&AreaOptions>,
 ) -> Result<Vec<Hit>, LookupError> {
+    Ok(search(graph, layer, query, k, areas)?.0)
+}
+
+/// `find`, with the query's common words when the hits match no other word of it, else none.
+pub fn search(
+    graph: &Graph,
+    layer: &str,
+    query: &str,
+    k: Option<f64>,
+    areas: Option<&AreaOptions>,
+) -> Result<(Vec<Hit>, Vec<String>), LookupError> {
     let k = whole_k(k, 10.0)?;
     let found = graph.read(|db| {
         let filter = area_filter(db, graph.file(), layer, areas)?;
         find::find(db, layer, query, k, filter.as_ref())
             .map_err(|error| LookupError::read(graph.file(), error))
     })?;
-    Ok(found
+    let hits = found
+        .hits
         .into_iter()
         .map(|hit| match hit {
             find::Found::Symbol { hit, areas, lane } => Hit::Symbol(SymbolHit {
@@ -331,7 +343,8 @@ pub fn find(
                 summary,
             }),
         })
-        .collect())
+        .collect();
+    Ok((hits, found.only_common_words))
 }
 
 /// Up to five symbols of `layer` whose names are nearest `query`, as `nearestNames(db, layer, query,
