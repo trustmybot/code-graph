@@ -31,7 +31,7 @@ A type's name in a type position gives a `uses_type` edge ([CODE_GRAPH.md](../..
 - `#include "x.h"` names the file at that path from the includer's folder, else the one file of the repo whose path ends so, as an include folder has it. A path several files end with proves nothing, and a name one of them declares differently has no edge. `<string.h>` and the other headers of the C and POSIX standard libraries are the system's.
 - `struct foo;` or `typedef struct foo foo_t;` with no body in reach names the one `struct foo` the repo defines (6.2.7 p1). With two, no edge.
 - What stands under a condition, `#if` or `#ifdef`, a declaration or an `#include`, is proof only for a use under the same condition, compared as text. An include guard is none, and `__cplusplus` is known from the language. For example, `struct wide` under `#ifdef FARM_WIDE` has an edge from code under `#ifdef FARM_WIDE` alone.
-- A name the file or a header it includes defines as a macro, and one in the arguments of a macro of the file, make no edge.
+- A name the file or a header it includes defines as a macro, and one in the arguments of a macro of the file, make no edge. Neither does one in what looks like a function's head with no return type, `TEST(Shop, Opens) { … }`: each function states its type (6.9.1), so that is a macro's call. In C++, a constructor's, a destructor's and a conversion's parameters are uses.
 
 ## Type-based resolution: clangd
 
