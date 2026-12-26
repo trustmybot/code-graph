@@ -32,6 +32,7 @@ import { git } from "../lib/git.ts";
 import { envChanged, restoreEnv, savedEnv, setEnv } from "../lib/env.ts";
 import { jdkDescribe } from "../lib/jdk.ts";
 import { openSqlite } from "../lib/graph-file.ts";
+import { pyrefly } from "./native/pyrefly-tool.ts";
 
 setDefaultTimeout(30_000);
 
@@ -208,10 +209,17 @@ describe("Python: the user's Pyrefly, and the repo's environment", () => {
   const CODE = { "shop/till.py": ["import inkwell", "", "", "def blotted():", "    return inkwell.blot(1)", ""].join("\n") };
   const environment = { [`${ENV}/pyvenv.cfg`]: "home = /usr/bin\ninclude-system-site-packages = false\nversion = 3.12.0\n", [`${SITE}/inkwell/__init__.py`]: "def blot(n):\n    return n\n" };
 
+  // Pyrefly by name and first on the PATH: with ty found beside it or alone, the rule for Python's tool may choose ty.
+  beforeEach(() => {
+    setEnv("CODE_GRAPH_PYTHON_TOOL", "pyrefly");
+    symlinkSync(pyrefly(), path.join(bin, "pyrefly"));
+    setEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+  });
+
   test("the layer records the Pyrefly it was built with: the version the user's `pyrefly` reports", async () => {
     commit(CODE, environment);
     const { builtWith } = await read();
-    expect(builtWith.Pyrefly?.tool).toBe(spawnSync("pyrefly", ["--version"], { encoding: "utf8" }).stdout.trim());
+    expect(builtWith.Pyrefly?.tool).toBe(spawnSync(pyrefly(), ["--version"], { encoding: "utf8" }).stdout.trim());
   });
 
   /** The state of the type-based answer for the call of `name`, read from the layer as built. */
@@ -273,8 +281,7 @@ describe("Python: the user's Pyrefly, and the repo's environment", () => {
   function pathOf(...folders: string[]): void {
     const toolsOnly = path.join(bin, "tools-only");
     mkdirSync(toolsOnly, { recursive: true });
-    for (const program of ["git", "pyrefly"]) {
-      const real = spawnSync("sh", ["-c", `command -v ${program}`], { encoding: "utf8", env: { ...process.env, PATH: (savedEnv("PATH") ?? process.env.PATH)! } }).stdout.trim();
+    for (const [program, real] of [["git", Bun.which("git", { PATH: savedEnv("PATH") })!], ["pyrefly", pyrefly()]] as const) {
       try {
         symlinkSync(real, path.join(toolsOnly, program));
       } catch {

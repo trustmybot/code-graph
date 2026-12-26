@@ -4,14 +4,14 @@
 // ty's adapter, each held to what Python itself runs (a bare decorator `@obj` runs the first
 // `__call__` of obj's class order; a call of a decorated name whose value ty does not know reaches
 // the def the name declares, through its decorator's wrapper); the build on ty and on the default;
-// ty's settings files, each held to what ty itself says of the repo; a ty that ends midway; and
-// code-graph's install of its pinned ty from PyPI. The ty is a real one: the user's own ty
+// ty's settings files, each held to what ty itself says of the repo; the environment ty reads;
+// a ty that ends midway; and code-graph's install of its pinned ty from PyPI. The ty is a real one: the user's own ty
 // 1.5.0 or later on the PATH, in a user install's or Homebrew's folder or in code-graph's tools
 // folder, else code-graph's pinned copy installed into the test's state folder. These tests fail,
 // never skip, without one. Each test asserts its case is present.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
@@ -395,6 +395,120 @@ describe("ty's settings files", () => {
     expect(other.note).toContain("the Python environment ty.toml names (envs/dev) is not read");
     expect(other.resolves).toBe(true);
     expect(indexed("environment-same", named(".venv"), environment(".venv")).note).not.toContain("is not read");
+  });
+});
+
+describe("the environment chosen for the repo is the one ty reads", () => {
+  /** A construction runs `Shelf.__init__`, proven only where ty answers Mapping's own bases, which typeshed declares. */
+  const SHELF = lines("from collections.abc import Mapping", "", "", "class Shelf(Mapping[str, str]):", "    def __init__(self):", "        self.kept = {}", "", "", "def stock():", "    Shelf()");
+  /** `run` resolves only where ty reads the installed `keeps`, whose `keep` gives back what it takes. */
+  const CODE = { ".gitignore": ".venv/\n", "app.py": lines("from keeps import keep", "", "", "class App:", "    def run(self):", "        return 1", "", "", "def main():", "    keep(App()).run()"), "shelf.py": SHELF };
+  const KEEPS = lines("from typing import TypeVar", "", "T = TypeVar('T')", "", "", "def keep(x: T) -> T:", "    return x");
+  const UNREAD = "ty could not read the Python environment it is given: ";
+
+  function program(file: string, text: string): void {
+    mkdirSync(path.dirname(file), { recursive: true });
+    writeFileSync(file, `#!/bin/sh\n${text}\n`);
+    chmodSync(file, 0o755);
+  }
+
+  /** A stand-in Python installation that holds `keeps`: its interpreter answers as Python does of its folders. */
+  function installation(name: string): { prefix: string; python: string } {
+    const prefix = path.join(scratch, name);
+    const site = path.join(prefix, "lib", "python3.12", "site-packages");
+    mkdirSync(path.join(site, "keeps"), { recursive: true });
+    writeFileSync(path.join(site, "keeps", "__init__.py"), KEEPS);
+    const python = path.join(prefix, "bin", "python3.12");
+    program(python, `echo '${JSON.stringify({ path: [site], prefix })}'`);
+    return { prefix, python };
+  }
+
+  /** A virtual environment made by the real Python, its interpreter a link to that Python, holding `keeps`. */
+  function virtual(dir: string): void {
+    const made = spawnSync("python3", ["-m", "venv", "--without-pip", "--symlinks", dir], { encoding: "utf8" });
+    if (made.status !== 0) throw new Error(`python3 -m venv failed: ${made.stderr}`);
+    const lib = path.join(dir, "lib");
+    const site = path.join(lib, readdirSync(lib)[0]!, "site-packages", "keeps");
+    mkdirSync(site, { recursive: true });
+    writeFileSync(path.join(site, "__init__.py"), KEEPS);
+  }
+
+  /** Whether the call the package types resolves, and the layer's note, with `pythons` first on the PATH; `made` adds to the repo's folder what git does not hold. */
+  function indexed(name: string, pythons: string, made: (repo: string) => void = () => {}): { graph: string; resolves: boolean; note: string } {
+    const dir = path.join(scratch, name);
+    const commit = gitRepo(dir, CODE);
+    made(dir);
+    const { graph } = build(dir, commit, { CODE_GRAPH_PYTHON_TOOL: "ty" }, [pythons, path.dirname(ty), "/usr/bin", "/bin"].join(path.delimiter));
+    return { graph, resolves: typedCalls(graph).includes("main -> run:5"), note: noteOf(graph) };
+  }
+
+  /** The `__init__` each construction in `stock` runs, as `name:line`. */
+  function constructed(graph: string): string[] {
+    const db = openSqlite(graph, { readonly: true });
+    try {
+      const rows = db.query("SELECT d.name AS name, d.start_line AS line FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE s.name = 'stock' AND d.name = '__init__'").all() as { name: string; line: number }[];
+      return rows.map((r) => `${r.name}:${r.line}`);
+    } finally {
+      db.close();
+    }
+  }
+
+  function expectRead(found: { resolves: boolean; note: string }): void {
+    expect(found.note).not.toContain("environment");
+    expect(found.resolves).toBe(true);
+  }
+
+  test("a Python on the PATH that is a link into its installation: a package installed there is read, with no note", () => {
+    const links = path.join(scratch, "links");
+    mkdirSync(links);
+    symlinkSync(installation("linked").python, path.join(links, "python3"));
+    expectRead(indexed("env-link", links));
+  });
+
+  test("a starter of another Python: the installation it reports is read, with no note", () => {
+    const starters = path.join(scratch, "starters");
+    program(path.join(starters, "python3"), `exec '${installation("started").python}' "$@"`);
+    expectRead(indexed("env-starter", starters));
+  });
+
+  test("a virtual environment whose Python is a link keeps its own packages, at the top of the repo and on the PATH", () => {
+    expectRead(indexed("env-top", path.join(scratch, "empty"), (repo) => virtual(path.join(repo, ".venv"))));
+    const active = path.join(scratch, "active");
+    virtual(active);
+    expectRead(indexed("env-active", path.join(active, "bin")));
+  });
+
+  test("an environment ty cannot read is named once in the note, with what to do", () => {
+    const gone = path.join(scratch, "gone");
+    program(path.join(gone, "python3"), `echo '{"path": [], "prefix": "${gone}"}'`);
+    const onPath = indexed("env-gone", gone);
+    expect(onPath.resolves).toBe(false);
+    expect(onPath.note.split("Python environment")).toHaveLength(2);
+    expect(onPath.note).toContain(UNREAD);
+    expect(onPath.note).toContain("make a virtual environment at the top of the repo (`python3 -m venv .venv`) and install them there");
+    const top = indexed("env-broken", gone, (repo) => {
+      mkdirSync(path.join(repo, ".venv"));
+      writeFileSync(path.join(repo, ".venv", "pyvenv.cfg"), "home = /usr/bin\n");
+    });
+    expect(top.note).toContain(UNREAD);
+    expect(top.note).toContain("make that environment again and install them there");
+  });
+
+  test("a class with a base of the standard library keeps its construction's `__init__`, as with no environment to read", () => {
+    const active = path.join(scratch, "standard");
+    virtual(active);
+    for (const [name, pythons] of [["standard-read", path.join(active, "bin")], ["standard-unread", path.join(scratch, "empty")]] as const) {
+      const { graph } = indexed(name, pythons);
+      expect(constructed(graph)).toEqual(["__init__:5"]);
+    }
+  });
+
+  test("a Python that does not say where its packages are: one note, which names it", () => {
+    const mute = path.join(scratch, "mute");
+    program(path.join(mute, "python3"), "exit 3");
+    const { note } = indexed("env-mute", mute);
+    expect(note.split("Python environment")).toHaveLength(2);
+    expect(note).toContain(`no Python environment found: the Python on the PATH (${path.join(mute, "python3")}) did not say where its packages are (it exited 3)`);
   });
 });
 

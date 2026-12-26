@@ -34,7 +34,7 @@ use crate::contract::{
 use crate::go::folders_of;
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::python_env::{
-    Environment, NO_ENVIRONMENT, PyreflySettings, ask_package_paths, environment_of,
+    Environment, NO_ENVIRONMENT, Packages, PyreflySettings, ask_packages, environment_of,
     lends_settings, pyproject_has_tool, pyproject_stub_path, pyright_stub_path,
 };
 use crate::python_init::Constructions;
@@ -1287,16 +1287,20 @@ pub struct Checked {
     pub settings_not_taken: Vec<String>,
 }
 
-/// The site-packages folders the environment gives a type checker, or why it gives none.
+/// The packages the environment gives a type checker, or why it gives none.
 pub(crate) fn packages_of(
     environment: &Environment,
     place: &ScratchPlace,
-) -> Result<Vec<String>, String> {
+) -> Result<Packages, String> {
     match environment {
-        Environment::Folder(dir) => Ok(crate::python_env::site_packages_of(Path::new(&absolute(
-            &dir.to_string_lossy(),
-        )))),
-        Environment::Interpreter(program) => ask_package_paths(program, place).map_err(|why| {
+        Environment::Folder(dir) => {
+            let prefix = absolute(&dir.to_string_lossy());
+            Ok(Packages {
+                folders: crate::python_env::site_packages_of(Path::new(&prefix)),
+                prefix,
+            })
+        }
+        Environment::Interpreter(program) => ask_packages(program, place).map_err(|why| {
             format!("the Python on the PATH ({program}) did not say where its packages are ({why})")
         }),
         Environment::None(why) => Err(why.clone()),
@@ -1725,7 +1729,7 @@ fn run_in(
         .map(|settings| (settings, own_packages(&own, settings)))
         .collect();
     let named = projects.iter().any(|(_, folders)| !folders.is_empty());
-    let packages = packages_of(environment, place);
+    let packages = packages_of(environment, place).map(|packages| packages.folders);
     let installed = packages.iter().flatten();
     // A file under no settings file reads the arguments alone, and an argument replaces the folders
     // of every settings file. Were it left without the environment's packages, its import of one

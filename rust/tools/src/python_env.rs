@@ -610,8 +610,19 @@ sys.path[:] = [p for p in sys.path if p != \"\" and normalize(p) != cwd]\n\
 import json\n\
 json.dump(dict(path=sys.path, prefix=sys.prefix), sys.stdout)";
 
-/// The folders the interpreter imports from, as it reports them, or why it gave none.
-pub fn ask_package_paths(program: &str, place: &ScratchPlace) -> Result<Vec<String>, String> {
+/// The packages of a Python environment, as a type checker is given them.
+#[derive(Debug, PartialEq)]
+pub struct Packages {
+    /// The folders its packages are imported from.
+    pub folders: Vec<String>,
+    /// The environment's own folder: a virtual environment's, or the installation's, wherever the
+    /// links to its interpreter are.
+    pub prefix: String,
+}
+
+/// The folders the interpreter imports from and its `sys.prefix`, as it reports them, or why it
+/// gave none.
+pub fn ask_packages(program: &str, place: &ScratchPlace) -> Result<Packages, String> {
     let empty = place.make()?;
     let stdout = run_for(program, empty.path())?;
     let value: serde_json::Value =
@@ -620,12 +631,19 @@ pub fn ask_package_paths(program: &str, place: &ScratchPlace) -> Result<Vec<Stri
         .get("path")
         .and_then(|v| v.as_array())
         .ok_or("its answer names no path")?;
-    Ok(paths
-        .iter()
-        .filter_map(|p| p.as_str())
-        .filter(|p| Path::new(p).is_dir())
-        .map(str::to_string)
-        .collect())
+    let prefix = value
+        .get("prefix")
+        .and_then(|v| v.as_str())
+        .ok_or("its answer names no prefix")?;
+    Ok(Packages {
+        folders: paths
+            .iter()
+            .filter_map(|p| p.as_str())
+            .filter(|p| Path::new(p).is_dir())
+            .map(str::to_string)
+            .collect(),
+        prefix: prefix.to_string(),
+    })
 }
 
 fn run_for(program: &str, cwd: &Path) -> Result<String, String> {

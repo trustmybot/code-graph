@@ -7,7 +7,7 @@
 //! - at each call's name, its definition and its type's definition;
 //! - at each base of each class of the repo, the same, for the class's method resolution order
 //!   (C3), which ty's LSP does not give; a base outside the repo is followed into its typeshed or
-//!   site-packages file, read there, and up its own bases by the definition at each;
+//!   site-packages file, read there, and up its own bases by the declaration at each;
 //! - at a call whose type is a class of the repo that its definition is not, the hover, which tells
 //!   a class object from an instance.
 //!
@@ -57,14 +57,15 @@ use crate::marked::{Lost, counted, failed_answer};
 use crate::pyrefly::{PROJECT_MARKER, held_in, in_repo, name_of, packages_of, write_repo};
 use crate::pytest_fixtures::answer_fixtures;
 use crate::python_env::{
-    Environment, NO_ENVIRONMENT, environment_of, pyproject_has_tool, ty_environment,
+    ENVIRONMENT_MARK, Environment, NO_ENVIRONMENT, environment_of, pyproject_has_tool,
+    ty_environment,
 };
 use crate::python_init::Constructions;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
 use crate::running::output_of;
 use crate::scratch::ScratchPlace;
-use crate::spawn::{absolute, command_in_own_folder};
+use crate::spawn::command_in_own_folder;
 
 /// The program: the user's own `ty`, else code-graph's copy.
 pub const TY: &str = "ty";
@@ -99,6 +100,9 @@ pub const MAX_IN_FLIGHT: usize = 64;
 pub const RETURN_TYPE_INFERENCE: &str = "always";
 
 const DEFINITION: &str = "textDocument/definition";
+/// As the definition, but of a name a stub declares, the stub's place: given an environment to read,
+/// ty's definition leads from typeshed on to Python's own source, whose `typing.Mapping` is no class.
+const DECLARATION: &str = "textDocument/declaration";
 const TYPE_DEFINITION: &str = "textDocument/typeDefinition";
 const HOVER: &str = "textDocument/hover";
 const INLAY_HINT: &str = "textDocument/inlayHint";
@@ -890,6 +894,14 @@ fn library_module(path: &str) -> Option<String> {
     Some(parts.join("."))
 }
 
+/// A library file, or the `.py` beside it when it is a stub, which may leave out what the code does.
+fn source_of(path: &str) -> String {
+    let source = path.strip_suffix(".pyi").map(|stem| format!("{stem}.py"));
+    source
+        .filter(|source| Path::new(source).is_file())
+        .unwrap_or_else(|| path.to_string())
+}
+
 /// Whether a library file is typeshed's standard library, whose modules have no source to read.
 fn is_standard_library(path: &str) -> bool {
     path.contains("/typeshed/") && path.contains("/stdlib/")
@@ -1399,7 +1411,7 @@ impl TyTypes {
             return None;
         }
         if !is_standard_library(&target.0) {
-            sources.insert(key.0.clone(), target.0.clone());
+            sources.insert(key.0.clone(), source_of(&target.0));
         }
         self.repo.library.push(LibraryClass {
             name: key,
@@ -1470,7 +1482,7 @@ impl TyTypes {
             for (i, path, bases) in &round {
                 let uri = file_uri(path);
                 for (name, (line, column)) in bases {
-                    requests.push(at_place(DEFINITION, &uri, *line, *column));
+                    requests.push(at_place(DECLARATION, &uri, *line, *column));
                     whose.push((*i, name));
                 }
             }
@@ -1993,13 +2005,13 @@ impl PythonTypes for TyTypes {
 /// script's `project-manager` settings may ask for, and which may install what they name.
 const SERVER_ENV: [(&str, &str); 1] = [("TY_UV", "off")];
 
-/// ty's settings: no diagnostics, return types inferred, and the environment chosen for the repo.
-fn settings_of(environment: &Environment) -> Value {
+/// ty's settings: no diagnostics, return types inferred, and the folder of the environment chosen
+/// for the repo. ty takes the folder above an interpreter's `bin` for its environment, which the one
+/// above a link to it, or above a starter of another Python, is not; so it is given no interpreter.
+fn settings_of(given: Option<&Path>) -> Value {
     let mut chosen = json!({});
-    match environment {
-        Environment::Interpreter(program) => chosen["python"] = json!(absolute(program)),
-        Environment::Folder(dir) => chosen["python"] = json!(absolute(&dir.to_string_lossy())),
-        Environment::None(_) => {}
+    if let Some(dir) = given {
+        chosen["python"] = json!(dir.to_string_lossy());
     }
     json!({
         "diagnosticMode": "off",
@@ -2011,11 +2023,11 @@ fn settings_of(environment: &Environment) -> Value {
 }
 
 /// ty's answers for the calls, then the modules' (python_types.rs) on ty's answers: one `ty server`
-/// on a scratch copy of the files.
+/// on a scratch copy of the files, given the chosen environment by its folder, `given`.
 pub fn answer_with_ty(
     input: &ToolInput,
     program: &str,
-    environment: &Environment,
+    (environment, given): (&Environment, Option<&Path>),
     place: &ScratchPlace,
     repo_dir: &Path,
     sink: &mut dyn ToolSink,
@@ -2026,7 +2038,7 @@ pub fn answer_with_ty(
         scratch.path(),
         input,
         program,
-        environment,
+        (environment, given),
         modules,
         repo_dir,
         sink,
@@ -2072,26 +2084,30 @@ fn folder_above(program: &Path) -> Option<PathBuf> {
 
 /// Whether ty's reason is about the environment it is given, which it then names whole, and not
 /// about a setting.
-fn is_of_environment(why: &str, environment: &Environment) -> bool {
-    let given = match environment {
-        Environment::Folder(dir) => PathBuf::from(absolute(&dir.to_string_lossy())),
-        Environment::Interpreter(program) => PathBuf::from(absolute(program)),
-        Environment::None(_) => return false,
-    };
-    let folder = folder_above(&given);
-    let mut named = std::iter::once(&given).chain(&folder);
-    named.any(|path| why.contains(&format!("`{}`", path.display())))
+fn is_of_environment(why: &str, given: &Path) -> bool {
+    why.contains(&format!("`{}`", given.display()))
 }
 
 /// The note for what ty could not take as it started: `why` is its own reason, `settings` the
-/// settings file at the root.
-fn not_taken_note(why: Option<&str>, settings: Option<&str>, environment: &Environment) -> String {
-    if let Some(why) = why.filter(|why| is_of_environment(why, environment)) {
+/// settings file at the root, `given` the folder of the environment chosen.
+fn not_taken_note(
+    why: Option<&str>,
+    settings: Option<&str>,
+    environment: &Environment,
+    given: Option<&Path>,
+) -> String {
+    if let Some(why) = why.filter(|why| given.is_some_and(|given| is_of_environment(why, given))) {
         // ty gives one reason only, so one of its settings may be left out for another.
         let hidden = settings.map_or(String::new(), |file| {
             format!("; ty gives no other reason, so not all of {file} may be in use")
         });
-        return format!("ty could not read the Python environment it is given: {why}{hidden}");
+        let fix = match environment {
+            Environment::Folder(_) => "make that environment again",
+            _ => "make a virtual environment at the top of the repo (`python3 -m venv .venv`)",
+        };
+        return format!(
+            "ty could not read the Python environment it is given: {why}{hidden}; to have its packages read, {fix} and install them there"
+        );
     }
     let named = why.is_some_and(|why| TY_CONFIG_FILES.iter().any(|name| why.contains(name)));
     let said: Vec<&str> = settings.filter(|_| !named).into_iter().chain(why).collect();
@@ -2102,29 +2118,24 @@ fn not_taken_note(why: Option<&str>, settings: Option<&str>, environment: &Envir
 }
 
 /// Whether the environment a settings file names, a folder or an interpreter relative to the repo's
-/// root, is the one chosen.
-fn is_chosen(named: &str, environment: &Environment, repo_dir: &Path) -> bool {
+/// root, is the one chosen, whose folder is `given`.
+fn is_chosen(named: &str, environment: &Environment, given: &Path, repo_dir: &Path) -> bool {
     let named = repo_dir.join(named);
-    // An interpreter stands for the folder of its environment; it is often a link out of it.
-    let is_one = |file: &Path| {
-        let real = |file: &Path| file.canonicalize().ok();
-        let file = real(file);
-        file.is_some()
-            && (real(&named) == file || folder_above(&named).and_then(|dir| real(&dir)) == file)
-    };
-    match environment {
-        Environment::Folder(dir) => is_one(dir),
-        Environment::Interpreter(program) => {
-            let program = Path::new(program);
-            let real = program.canonicalize().ok();
-            let folders = [
-                folder_above(program),
-                real.as_deref().and_then(folder_above),
-            ];
-            is_one(program) || folders.iter().flatten().any(|dir| is_one(dir))
-        }
-        Environment::None(_) => false,
+    if matches!(environment, Environment::Interpreter(program) if Path::new(program) == named) {
+        return true;
     }
+    let real = |file: &Path| file.canonicalize().ok();
+    // An interpreter stands for the folder of its environment: a virtual environment's is often a
+    // link out of it, and an installation's may be a link into it.
+    let above = folder_above(&named);
+    let is_virtual = |dir: &PathBuf| dir.join(ENVIRONMENT_MARK).is_file();
+    let installation = match &above {
+        Some(dir) if is_virtual(dir) => None,
+        _ => real(&named).as_deref().and_then(folder_above),
+    };
+    let folders = [Some(named), above, installation];
+    let given = real(given);
+    given.is_some() && folders.iter().flatten().any(|dir| real(dir) == given)
 }
 
 /// Asks one of the rules that ask ty on after its answers (python_types.rs), whose answers are whole
@@ -2150,7 +2161,7 @@ fn run_in(
     scratch: &Path,
     input: &ToolInput,
     program: &str,
-    environment: &Environment,
+    (environment, given): (&Environment, Option<&Path>),
     modules: PythonModules,
     repo_dir: &Path,
     sink: &mut dyn ToolSink,
@@ -2161,7 +2172,7 @@ fn run_in(
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
     let root = folder.to_string_lossy().into_owned();
     let uri = file_uri(&root);
-    let settings = settings_of(environment);
+    let settings = settings_of(given);
     // ty names a settings file it cannot take in its log alone.
     let log = scratch.join("ty.log");
     let start = {
@@ -2193,11 +2204,12 @@ fn run_in(
             why.as_deref(),
             of_ty.as_ref().map(|(name, _)| *name),
             environment,
+            given,
         ));
     } else if let Some((name, text)) = &of_ty
-        && !matches!(environment, Environment::None(_))
+        && let Some(given) = given
         && let Some(named) = ty_environment(name, text)
-        && !is_chosen(&named, environment, repo_dir)
+        && !is_chosen(&named, environment, given, repo_dir)
     {
         sink.note(&format!(
             "the Python environment {name} names ({named}) is not read, as ty is given the one chosen for the repo"
@@ -2330,6 +2342,7 @@ fn start_session(
                 "workspace": {"configuration": true},
                 "textDocument": {
                     "definition": {"linkSupport": true},
+                    "declaration": {"linkSupport": true},
                     "typeDefinition": {"linkSupport": true},
                     "inlayHint": {},
                 },
@@ -2362,16 +2375,18 @@ struct OpenedTy {
 
 impl OpenedTool for OpenedTy {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        match packages_of(&self.environment, &self.scratch) {
-            Ok(places) => sink.read_from(&places),
+        let packages = packages_of(&self.environment, &self.scratch);
+        match &packages {
+            Ok(packages) => sink.read_from(&packages.folders),
             Err(why) => sink.note(&format!(
                 "{NO_ENVIRONMENT}: {why}; calls into installed packages are left unresolved"
             )),
         }
+        let given = packages.ok().map(|packages| PathBuf::from(packages.prefix));
         answer_with_ty(
             input,
             &self.program,
-            &self.environment,
+            (&self.environment, given.as_deref()),
             &self.scratch,
             &self.repo_dir,
             sink,
@@ -2730,16 +2745,15 @@ class Own:
     }
 
     #[test]
-    fn ty_runs_with_return_types_inferred_and_the_chosen_interpreter() {
-        let settings = settings_of(&Environment::Interpreter("/env/bin/python".to_string()));
+    fn ty_runs_with_return_types_inferred_and_the_chosen_environments_folder() {
+        let settings = settings_of(Some(Path::new("/env")));
         assert_eq!(
             settings["configuration"]["analysis"]["return-type-inference"],
             "always"
         );
-        assert_eq!(
-            settings["configuration"]["environment"]["python"],
-            "/env/bin/python"
-        );
+        assert_eq!(settings["configuration"]["environment"]["python"], "/env");
+        let none = settings_of(None);
+        assert_eq!(none["configuration"]["environment"], json!({}));
         assert_eq!(settings["diagnosticMode"], "off");
     }
 
@@ -3254,29 +3268,42 @@ class Other:
         assert_eq!(why_not_loaded("", roots), None);
         let start = "ty could not take all its settings";
         let note = |why: Option<&str>| {
-            not_taken_note(why, Some("ty.toml"), &Environment::None(String::new()))
+            not_taken_note(
+                why,
+                Some("ty.toml"),
+                &Environment::None(String::new()),
+                None,
+            )
         };
         assert_eq!(note(Some(&broken)), format!("{start}: {broken}"));
         assert_eq!(note(Some(&folder)), format!("{start}: ty.toml: {folder}"));
         assert_eq!(note(None), format!("{start}: ty.toml"));
         assert_eq!(
-            not_taken_note(None, None, &Environment::None(String::new())),
+            not_taken_note(None, None, &Environment::None(String::new()), None),
             start
         );
         // The environment ty is given is no setting of the file's.
         let given = "Failed to iterate over the contents of the Python installation `/home/a`";
-        let interpreter = Environment::Interpreter("/home/a/bin/python3".to_string());
+        let interpreter = Environment::Interpreter("/usr/bin/python3".to_string());
+        let prefix = Some(Path::new("/home/a"));
         assert_eq!(
-            not_taken_note(Some(given), Some("ty.toml"), &interpreter),
+            not_taken_note(Some(given), Some("ty.toml"), &interpreter, prefix),
             format!(
-                "ty could not read the Python environment it is given: {given}; ty gives no other reason, so not all of ty.toml may be in use"
+                "ty could not read the Python environment it is given: {given}; ty gives no other reason, so not all of ty.toml may be in use; to have its packages read, make a virtual environment at the top of the repo (`python3 -m venv .venv`) and install them there"
             )
         );
         assert_eq!(
-            not_taken_note(Some(given), None, &interpreter),
-            format!("ty could not read the Python environment it is given: {given}")
+            not_taken_note(
+                Some(given),
+                None,
+                &Environment::Folder("/home/a".into()),
+                prefix
+            ),
+            format!(
+                "ty could not read the Python environment it is given: {given}; to have its packages read, make that environment again and install them there"
+            )
         );
-        let folder_note = not_taken_note(Some(&folder), Some("ty.toml"), &interpreter);
+        let folder_note = not_taken_note(Some(&folder), Some("ty.toml"), &interpreter, prefix);
         assert_eq!(folder_note, format!("{start}: ty.toml: {folder}"));
     }
 
@@ -3299,6 +3326,19 @@ class Other:
         assert!(!TY_TOOL.reads("pyrefly.toml"));
     }
 
+    #[test]
+    fn a_stub_stands_for_the_source_beside_it() {
+        let own = crate::scratch::testing::PrivateFolder::new("ty-stub");
+        let made = own.place().make().unwrap();
+        for name in ["both.py", "both.pyi", "alone.pyi"] {
+            std::fs::write(made.path().join(name), "").unwrap();
+        }
+        let of = |name: &str| source_of(&made.path().join(name).to_string_lossy());
+        assert!(of("both.pyi").ends_with("both.py"));
+        assert!(of("both.py").ends_with("both.py"));
+        assert!(of("alone.pyi").ends_with("alone.pyi"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_environment_named_by_its_folder_or_its_interpreter_is_the_one_chosen() {
@@ -3312,11 +3352,23 @@ class Other:
         for env in [".venv", "other"] {
             let link = repo.join(env).join("bin/python");
             std::os::unix::fs::symlink(repo.join("base/bin/python3"), link).unwrap();
+            std::fs::write(repo.join(env).join(ENVIRONMENT_MARK), "").unwrap();
         }
+        // A link into the installation, and a starter that says its prefix is the installation.
+        std::fs::create_dir_all(repo.join("links")).unwrap();
+        std::os::unix::fs::symlink(repo.join("base/bin/python3"), repo.join("links/python3"))
+            .unwrap();
+        std::fs::write(repo.join("links/starter"), "").unwrap();
         let folder = Environment::Folder(repo.join(".venv"));
         let base = repo.join("base/bin/python3").to_string_lossy().into_owned();
         let interpreter = Environment::Interpreter(base);
-        let chosen = |named: &str, environment: &Environment| is_chosen(named, environment, &repo);
+        let chosen = |named: &str, environment: &Environment| {
+            let given = match environment {
+                Environment::Folder(dir) => dir.clone(),
+                _ => repo.join("base"),
+            };
+            is_chosen(named, environment, &given, &repo)
+        };
         for named in [".venv", "./.venv/", ".venv/bin/python"] {
             assert!(chosen(named, &folder), "{named}");
         }
@@ -3325,9 +3377,13 @@ class Other:
         }
         assert!(chosen("base", &interpreter));
         assert!(chosen("base/bin/python3", &interpreter));
+        assert!(chosen("links/python3", &interpreter));
+        assert!(!chosen("links/starter", &interpreter));
+        let starter = repo.join("links/starter").to_string_lossy().into_owned();
+        assert!(chosen("links/starter", &Environment::Interpreter(starter)));
+        assert!(!chosen(".venv/bin/python", &interpreter));
         assert!(!chosen(".venv", &interpreter));
         assert!(!chosen("gone", &interpreter));
-        assert!(!chosen(".venv", &Environment::None(String::new())));
     }
 
     #[cfg(unix)]
@@ -3349,7 +3405,7 @@ class Other:
         let answered = answer_with_ty(
             &input,
             &ty.program,
-            &none,
+            (&none, None),
             &own.place(),
             nowhere,
             &mut NoSink,
