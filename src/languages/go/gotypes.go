@@ -16,6 +16,10 @@
 // package names, keeps the type checker's answers that hold and is otherwise unresolved; it is no
 // package the type checker could not check at all.
 //
+// A path of the repo's copy may have a file elsewhere on disk stand in for it, as each file of a
+// vendored package has: the variable CODE_GRAPH_GO_OVERLAY names the file that says so, in the form
+// of the go command's -overlay ("go help build"), which is given it. Such a file is outside the repo.
+//
 // Usage: gotypes <go> <repo dir> <mark>, where <go> is the `go` that lays the packages out: the one
 // that built the helper. It writes one JSON value a line on stdout, each line starting with <mark>,
 // so that nothing else printed there is taken for an answer:
@@ -176,6 +180,9 @@ type checked struct {
 type run struct {
 	// The go command that lays the packages out.
 	gocmd string
+	// The file of stand-ins, "" for none, and what it says: by path, the file on disk to read.
+	overlay  string
+	standIns map[string]string
 	// What each line of the output starts with.
 	mark       string
 	root       string
@@ -212,6 +219,18 @@ func main() {
 	}
 	out := &output{Go: runtime.Version(), Modules: []string{}, FirstErrors: []string{}, Loaded: []string{}}
 	r := &run{gocmd: os.Args[1], mark: os.Args[3], root: root, fset: token.NewFileSet(), out: out, incomplete: map[*types.Package]bool{}, seen: map[string]bool{}}
+	if r.overlay = os.Getenv("CODE_GRAPH_GO_OVERLAY"); r.overlay != "" {
+		var said struct{ Replace map[string]string }
+		text, err := os.ReadFile(r.overlay)
+		if err == nil {
+			err = json.Unmarshal(text, &said)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		r.standIns = said.Replace
+	}
 	for _, dir := range moduleDirs(root) {
 		rel, _ := filepath.Rel(root, dir)
 		out.Modules = append(out.Modules, filepath.ToSlash(rel))
@@ -291,23 +310,43 @@ func errorCode(e types.Error) int64 {
 	return f.Int()
 }
 
+// What `go list` prints in dir with the workspace file work, or "off", and what it says on stderr.
+func (r *run) goList(dir, work string, args ...string) ([]byte, string, error) {
+	list := func(flags ...string) ([]byte, string, error) {
+		cmd := exec.Command(r.gocmd, append(append([]string{"list"}, flags...), args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GOWORK="+work)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		text, err := cmd.Output()
+		return text, strings.TrimSpace(stderr.String()), err
+	}
+	if r.overlay == "" {
+		return list()
+	}
+	text, said, err := list("-overlay=" + r.overlay)
+	if err != nil && len(text) == 0 {
+		// The go command lists nothing when the vendored modules are not those go.mod requires, as
+		// after an update not vendored yet: the module cache may hold them.
+		if again, _, err := list("-mod=readonly"); err == nil {
+			return again, "", nil
+		}
+	}
+	return text, said, err
+}
+
 // Checks one module, or the workspace, as `go list` lays it out, and answers the calls of its files.
 func (r *run) module(dir string) {
-	cmd := exec.Command(r.gocmd, "list", "-e", "-json", "-deps", "-test", "./...")
-	cmd.Dir = dir
 	// The workspace is the repo's own go.work, or none: never one found above the repo.
 	work := filepath.Join(dir, "go.work")
 	if _, err := os.Stat(work); err != nil {
 		work = "off"
 	}
-	cmd.Env = append(os.Environ(), "GOWORK="+work)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	text, err := cmd.Output()
+	text, said, err := r.goList(dir, work, "-e", "-json", "-deps", "-test", "./...")
 	if err != nil && len(text) == 0 {
 		// `go list` laid out nothing, as for a module that needs a newer Go: no package of it is checked.
 		rel, _ := filepath.Rel(r.root, dir)
-		r.cannotCheck("the module at "+filepath.ToSlash(rel), strings.TrimSpace(stderr.String()))
+		r.cannotCheck("the module at "+filepath.ToSlash(rel), said)
 		return
 	}
 	r.answerListed(dir, text)
@@ -413,17 +452,12 @@ func (r *run) outside() {
 		if len(kept) == 0 {
 			continue
 		}
-		cmd := exec.Command(r.gocmd, append([]string{"list", "-e", "-json", "-deps", "-test"}, kept...)...)
-		cmd.Dir = dir
 		// Files no module holds are in no workspace either.
-		cmd.Env = append(os.Environ(), "GOWORK=off")
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		text, err := cmd.Output()
+		text, said, err := r.goList(dir, "off", append([]string{"-e", "-json", "-deps", "-test"}, kept...)...)
 		if err != nil && len(text) == 0 {
 			// Its calls are unresolved; the rest of the repo keeps its answers.
 			rel, _ := filepath.Rel(r.root, dir)
-			r.error(fmt.Sprintf("go list of the files in %s: %s", filepath.ToSlash(rel), strings.TrimSpace(stderr.String())))
+			r.error(fmt.Sprintf("go list of the files in %s: %s", filepath.ToSlash(rel), said))
 			continue
 		}
 		r.answerListed(dir, text)
@@ -455,15 +489,10 @@ func (r *run) buildContext(dir string) *build.Context {
 	const sep = "\x1f"
 	format := strings.Join([]string{"{{context.GOOS}}", "{{context.GOARCH}}", "{{context.CgoEnabled}}", "{{context.Compiler}}",
 		`{{join context.BuildTags ","}}`, `{{join context.ToolTags ","}}`, `{{join context.ReleaseTags ","}}`}, sep)
-	cmd := exec.Command(r.gocmd, "list", "-e", "-f", format, "unsafe")
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOWORK=off")
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	text, err := cmd.Output()
+	text, said, err := r.goList(dir, "off", "-e", "-f", format, "unsafe")
 	fields := strings.Split(strings.TrimSpace(string(text)), sep)
 	if err != nil || len(fields) != 7 {
-		r.error(fmt.Sprintf("go list gave no build context: %s", strings.TrimSpace(stderr.String())))
+		r.error(fmt.Sprintf("go list gave no build context: %s", said))
 		return nil
 	}
 	tags := func(s string) []string {
@@ -522,6 +551,9 @@ func (r *run) check(id string) *checked {
 		file := name
 		if !filepath.IsAbs(file) {
 			file = filepath.Join(p.Dir, name)
+		}
+		if other, ok := r.standIns[file]; ok {
+			file = other
 		}
 		f, err := parser.ParseFile(r.fset, file, nil, mode)
 		if err != nil {
