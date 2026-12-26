@@ -61,6 +61,7 @@ use crate::python_env::{
     ty_environment,
 };
 use crate::python_init::Constructions;
+use crate::python_scripts::answer_with_scripts;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
 use crate::running::output_of;
@@ -2427,6 +2428,13 @@ struct OpenedTy {
 
 impl OpenedTool for OpenedTy {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        answer_with_scripts(input, sink, |input, sink| self.answer_files(input, sink))
+    }
+}
+
+impl OpenedTy {
+    /// Answers for files whose names all end in `.py`.
+    fn answer_files(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
         let packages = packages_of(&self.environment, &self.scratch);
         match &packages {
             Ok(packages) => sink.read_from(&packages.folders),
@@ -2458,6 +2466,11 @@ impl LanguageTool for TyTool {
 
     fn reads(&self, path: &str) -> bool {
         TY_CONFIG_FILES.contains(&name_of(path))
+    }
+
+    /// Such a file is in the scratch copy under a name that ends in `.py` (python_scripts.rs).
+    fn reads_unnamed(&self) -> bool {
+        true
     }
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {

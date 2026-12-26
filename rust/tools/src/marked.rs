@@ -12,6 +12,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Command, Stdio};
 
 use crate::contract::{ToolAnswer, ToolCall, ToolInput, UnresolvedReason};
+use crate::quoted::cut;
 use crate::running::start;
 use crate::spawn::spawn_failure;
 
@@ -205,10 +206,10 @@ pub(crate) fn counted(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
 
-/// An error's first line, clipped.
+/// An error's first line, cut.
 pub(crate) fn clip(error: &str) -> String {
     let line = error.lines().next().unwrap_or_default();
-    line.chars().take(NOTE_ERROR_CHARS).collect()
+    cut(line, NOTE_ERROR_CHARS).to_string()
 }
 
 /// The line of a call, by its position in UTF-16 units of its file's text.

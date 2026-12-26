@@ -38,6 +38,7 @@ use crate::python_env::{
     lends_settings, pyproject_has_tool, pyproject_stub_path, pyright_stub_path,
 };
 use crate::python_init::Constructions;
+use crate::python_scripts::answer_with_scripts;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::running::output_of;
 use crate::scratch::ScratchPlace;
@@ -1930,6 +1931,13 @@ impl OpenedPyrefly {
 
 impl OpenedTool for OpenedPyrefly {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
+        answer_with_scripts(input, sink, |input, sink| self.answer_files(input, sink))
+    }
+}
+
+impl OpenedPyrefly {
+    /// Answers for files whose names all end in `.py`.
+    fn answer_files(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
         let modules = PythonModules::chosen(PythonTool::Pyrefly)?;
         let mut checked = self.run(&input.files, input.read)?;
         checked.report.aliases = modules.aliases;
@@ -2021,6 +2029,11 @@ impl LanguageTool for PyreflyTool {
 
     fn reads(&self, path: &str) -> bool {
         reads_file(path)
+    }
+
+    /// Such a file is in the scratch copy under a name that ends in `.py` (python_scripts.rs).
+    fn reads_unnamed(&self) -> bool {
+        true
     }
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {

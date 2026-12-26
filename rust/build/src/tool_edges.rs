@@ -14,13 +14,14 @@ use crate::layer::{Extraction, FilePlan, Planned, Symbol};
 use crate::{MAX_PARSE_BYTES, left_out_rule};
 use code_graph_extract::TOO_DEEP;
 use code_graph_extract::holds_no_code;
-use code_graph_linguist::{Attributes, linguist, utf16_prefix};
+use code_graph_linguist::{Attributes, linguist};
 use code_graph_read::js_text::locale_compare;
 use code_graph_resolve::{FIELD_EDGES, reads_member};
 use code_graph_tools::clangd::CLANGD_TOOL;
 use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
 use code_graph_tools::python_types::{python_tool, python_tool_in};
+use code_graph_tools::quoted::{ScratchFolders, cut};
 use code_graph_tools::rust::RUST_ANALYZER_TOOL;
 use code_graph_tools::scratch::ScratchPlace;
 use code_graph_tools::typescript::{TYPESCRIPT_COMPILER, TypeScriptCompiler};
@@ -38,7 +39,8 @@ use std::path::Path;
 /// because their tool gave none: `NAME_BASED_FALLBACK`.
 pub const NAME_BASED_FALLBACK: &str = ", so name-based resolution";
 
-/// The longest error message of a failed tool kept in the note, in UTF-16 code units.
+/// The longest error message of a failed tool kept in the note, in UTF-16 code units, a long path in
+/// it counted as a short one.
 const MAX_ERROR_CHARS: usize = 200;
 
 /// The node labels no tool is asked to land a call on, as `isToolNode` names them.
@@ -369,15 +371,26 @@ pub fn still_built_with(
 struct Heard<'a> {
     notes: &'a mut Vec<(NoteKind, String)>,
     prefix: String,
+    /// The scratch folders, whose paths no note shows.
+    scratch: &'a ScratchFolders,
     places: Vec<String>,
     made: Vec<MadeNode>,
     accesses: Vec<AccessAnswer>,
 }
 
+impl Heard<'_> {
+    fn push(&mut self, kind: NoteKind, text: &str) {
+        let text = self.scratch.leave_out(text);
+        self.notes.push((kind, format!("{}{text}", self.prefix)));
+    }
+}
+
 impl ToolSink for Heard<'_> {
     fn note(&mut self, text: &str) {
-        self.notes
-            .push((NoteKind::Actionable, format!("{}{text}", self.prefix)));
+        self.push(NoteKind::Actionable, text);
+    }
+    fn inform(&mut self, text: &str) {
+        self.push(NoteKind::Informational, text);
     }
     fn read_from(&mut self, places: &[String]) {
         self.places.extend_from_slice(places);
@@ -557,6 +570,7 @@ pub(crate) fn tool_edges(
         .map(|p| p.entry.path.as_str())
         .collect();
     let no_attributes = Attributes::default();
+    let scratch = ScratchFolders::of(places);
     let python = python_tool_in(places, Some(Path::new(repo_dir)));
     for (tool, langs) in language_tools(typescript, python.tool) {
         if !langs.iter().any(|lang| present.contains(lang)) {
@@ -594,9 +608,10 @@ pub(crate) fn tool_edges(
         let opened = match tool.open(Path::new(repo_dir), &copy, places) {
             Opened::Tool(opened) => opened,
             Opened::Unavailable(why) => {
+                let said = scratch.leave_out(&why);
                 notes.push((
                     NoteKind::Actionable,
-                    format!("{who}: {chosen} cannot run ({why}){NAME_BASED_FALLBACK}"),
+                    format!("{who}: {chosen} cannot run ({said}){NAME_BASED_FALLBACK}"),
                 ));
                 // Recorded with why: once it can be opened, the layer is stale.
                 built_with.push((
@@ -619,7 +634,8 @@ pub(crate) fn tool_edges(
             })
             .collect();
         // A file Linguist could put in one of the tool's languages by its name is read, and kept
-        // when its text puts it there.
+        // when its text puts it there; so is one the build found by its text alone, for a tool that
+        // can be given it.
         let names: HashSet<&str> = langs
             .iter()
             .flat_map(|lang| {
@@ -629,13 +645,20 @@ pub(crate) fn tool_edges(
                     .flat_map(|m| m.linguist.iter().copied())
             })
             .collect();
+        let by_text: HashSet<&str> = plans
+            .iter()
+            .filter(|p| tool.reads_unnamed() && p.extraction.is_some())
+            .filter(|p| p.lang.is_some_and(|lang| langs.contains(&lang)))
+            .map(|p| p.entry.path.as_str())
+            .collect();
         let entries: Vec<_> = parsed
             .iter()
             .filter(|e| {
                 !tool.reads(&e.path)
-                    && file_languages(table, &e.path, None, &planned.attributes.of(&e.path))
-                        .iter()
-                        .any(|name| names.contains(name.as_str()))
+                    && (by_text.contains(e.path.as_str())
+                        || file_languages(table, &e.path, None, &planned.attributes.of(&e.path))
+                            .iter()
+                            .any(|name| names.contains(name.as_str())))
             })
             .collect();
         // The other files the tool reads, such as its settings files, beside the project's.
@@ -762,6 +785,7 @@ pub(crate) fn tool_edges(
         let mut heard = Heard {
             notes: &mut notes,
             prefix: format!("{who}: {name}: "),
+            scratch: &scratch,
             places: Vec::new(),
             made: Vec::new(),
             accesses: Vec::new(),
@@ -817,12 +841,13 @@ pub(crate) fn tool_edges(
                     NoteKind::Actionable,
                     format!(
                         "{who}: {chosen} failed ({}){NAME_BASED_FALLBACK}",
-                        utf16_prefix(&message, MAX_ERROR_CHARS)
+                        cut(&scratch.leave_out(&message), MAX_ERROR_CHARS)
                     ),
                 ));
                 continue;
             }
             Ok(Answered::Unavailable(why)) => {
+                let why = scratch.leave_out(&why);
                 notes.push((
                     NoteKind::Actionable,
                     format!("{who}: {chosen} cannot run ({why}){NAME_BASED_FALLBACK}"),

@@ -35,8 +35,17 @@ const FAILED_RULE_QUESTIONS = 5;
 /** The longest error kept in the note. */
 const ERROR_MAX = 160;
 
+/** How much of ERROR_MAX one path uses at most, so a long folder never pushes the reason out (as PATH_UNITS in rust/tools/src/quoted.rs). */
+const PATH_UNITS = 20;
+/** A path in quotes, which may hold spaces, or a word that holds a separator. */
+const WRITTEN_PATH = /(['"`])[^'"`]*[\\/][^'"`]*\1|[^\s'"`]*[\\/][^\s'"`]*/g;
+
 /** An error as the note gives it: its kind and its message, on one line. */
-export const errorText = (error: unknown): string => clip(oneLine(error instanceof Error ? `${error.name}: ${error.message}` : String(error)), ERROR_MAX);
+export function errorText(error: unknown): string {
+  const text = oneLine(error instanceof Error ? `${error.name}: ${error.message}` : String(error));
+  const uncounted = [...text.matchAll(WRITTEN_PATH)].reduce((sum, [found]) => sum + Math.max(0, found.length - PATH_UNITS), 0);
+  return clip(text, ERROR_MAX + uncounted);
+}
 
 /** "1 file", "3 files". */
 const counted = (n: number, one: string, many: string): string => `${n} ${n === 1 ? one : many}`;

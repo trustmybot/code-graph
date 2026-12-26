@@ -68,6 +68,19 @@ impl ScratchPlace {
         })
     }
 
+    /// The folder scratch folders are made in for `places`, as its state folder is named and by its
+    /// real path; none when no state folder is set. It makes nothing.
+    pub fn bases(places: &CopyPlaces) -> Vec<PathBuf> {
+        let Ok(place) = ScratchPlace::of(places, None) else {
+            return Vec::new();
+        };
+        let mut bases = vec![place.state_dir.join(SCRATCH_FOLDER)];
+        if let Ok(state) = real_of(&place.state_dir) {
+            bases.push(state.join(SCRATCH_FOLDER));
+        }
+        bases
+    }
+
     /// A new, empty scratch folder. Those that ended runs left behind are removed first.
     pub fn make(&self) -> Result<Scratch, String> {
         let base = self.base()?;

@@ -13,7 +13,7 @@ import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
-const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool"];
+const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
 const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
@@ -38,7 +38,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
   "rust/build/src/selector_links": ["selector-links"],
-  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files", "python-holder-defaults", "rust-macro-calls"],
+  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "tool-error-notes", "deep-files", "python-holder-defaults", "rust-macro-calls"],
 
   "rust/cli": ["cli/cli", "native/cli-parity"],
   "rust/cli/src/build": ["cli/cli", "native/cli-build-parity"],
@@ -148,10 +148,11 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
   "rust/tools/src/python": PYTHON_TOOL,
   "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
+  "rust/tools/src/quoted": ["tool-error-notes"],
   "rust/tools/src/room": ["cli/diff"],
   "rust/tools/src/running": ["cli/diff-interrupt", "helper-failures", "native/typescript-tools", "native/go-tools", "native/java-tools", "native/rust-tools", "pyrefly-tool"],
   "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates", "rust-vendored-crates"],
-  "rust/tools/src/ty": ["native/ty-tool"],
+  "rust/tools/src/ty": ["native/ty-tool", "python-scripts"],
   "rust/tools/src/typescript": ["native/typescript-tools", "typescript/compiler-failures"],
 
   "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],

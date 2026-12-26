@@ -195,10 +195,11 @@ pub struct ToolInput<'a> {
 }
 
 /// What a tool tells the build beside its answers, as OpenedTool's callbacks: a note the user can
-/// act on, the places it read installed packages from, the nodes it made and its access answers.
-/// A tool that tells none of them calls none.
+/// act on, one that only informs them, the places it read installed packages from, the nodes it made
+/// and its access answers. A tool that tells none of them calls none.
 pub trait ToolSink {
     fn note(&mut self, _text: &str) {}
+    fn inform(&mut self, _text: &str) {}
     fn read_from(&mut self, _places: &[String]) {}
     fn made(&mut self, _nodes: Vec<MadeNode>) {}
     fn accessed(&mut self, _answers: Vec<AccessAnswer>) {}
@@ -254,6 +255,11 @@ pub trait LanguageTool: Sync {
     fn copy(&self) -> &ToolCopy;
     /// Whether it reads a file of the commit besides its languages' own.
     fn reads(&self, _path: &str) -> bool {
+        false
+    }
+    /// Whether it can be given a file of its languages whose name does not tell the language, such as
+    /// a script found by its `#!` line.
+    fn reads_unnamed(&self) -> bool {
         false
     }
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened;
