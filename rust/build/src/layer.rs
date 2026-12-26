@@ -493,6 +493,7 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
     let mut parsed = 0;
     let mut readmes: HashMap<String, String> = HashMap::new();
     for plan in &mut plans {
+        refuse_when_stopped()?;
         let text = texts.get(&plan.entry.blob);
         if let Some(lang) = plan.lang
             && plan.extraction.is_none()
@@ -1520,7 +1521,9 @@ pub fn build_layer(
     layer: &str,
     options: &BuildOptions,
 ) -> Result<BuildStats, GraphError> {
-    on_deep_stack(|| build_on_this_stack(db, repo_dir, commit, layer, options))?
+    on_deep_stack(running::carried(|| {
+        build_on_this_stack(db, repo_dir, commit, layer, options)
+    }))?
 }
 
 fn build_on_this_stack(
@@ -1553,7 +1556,9 @@ pub fn build_two_layers(
     options: &BuildOptions,
     room: fn([u64; 2]) -> bool,
 ) -> Result<(), GraphError> {
-    on_deep_stack(|| build_two_on_this_stack(db, repo_dir, sides, options, room))?
+    on_deep_stack(running::carried(|| {
+        build_two_on_this_stack(db, repo_dir, sides, options, room)
+    }))?
 }
 
 fn build_two_on_this_stack(
@@ -1612,7 +1617,7 @@ fn ask_tools_at_once(
     planned: [Planned; 2],
     recipe: &Recipe,
 ) -> (Result<Prepared, Unready>, Result<Prepared, Unready>) {
-    let runs = [Arc::new(ToolRun::default()), Arc::new(ToolRun::default())];
+    let runs = [ToolRun::part(), ToolRun::part()];
     let side = |planned: Planned, own: &Arc<ToolRun>, other: &Arc<ToolRun>| {
         let asked = on_deep_stack(|| {
             own.within(|| {
@@ -1691,6 +1696,14 @@ fn plan(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, GraphE
     Ok(planned)
 }
 
+/// Fails when this thread's run was stopped.
+fn refuse_when_stopped() -> Result<(), GraphError> {
+    if running::stopped() {
+        return Err(running::STOPPED.to_string().into());
+    }
+    Ok(())
+}
+
 /// The second part of a build, which reads and writes no graph: asks the language tools, when the
 /// strategy is type-based. Refused when the tools were stopped: what they answered is not whole.
 fn ask_tools(
@@ -1708,9 +1721,7 @@ fn ask_tools(
     } else {
         ToolEdges::default()
     };
-    if running::stopped() {
-        return Err(running::STOPPED.to_string().into());
-    }
+    refuse_when_stopped()?;
     if let Some(part) = too_deep_note(&planned.plans) {
         let mut parts = layer_note_parts(by_tool.note.as_deref());
         parts.push(part);
@@ -1758,6 +1769,7 @@ fn write_prepared(
             recheck(&transaction)?;
         }
         let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
+        refuse_when_stopped()?;
         transaction.commit()?;
         return Ok(BuildStats {
             layer: layer.to_string(),
@@ -1785,6 +1797,8 @@ fn write_prepared(
         recheck(&transaction)?;
     }
     let (unresolved_calls, calls) = calls_and_reasons(&transaction)?;
+    // git tells a stopped run nothing, so a re-check may have found every file missing.
+    refuse_when_stopped()?;
     transaction.commit()?;
     Ok(BuildStats {
         layer: layer.to_string(),

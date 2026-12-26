@@ -3,6 +3,11 @@
 //! ([`stop_all`]). They are the language tools, the questions put to a program, such as its version,
 //! and git. One that is stopped takes the programs it started with it.
 //!
+//! In a program that asks for it ([`use_own_groups`]) each starts in a process group of its own, so
+//! what it left running is found by the group once it has ended, when no parent leads to it any
+//! more. What is left in the group ends with the tool: at its end, when it is stopped or when its
+//! adapter drops it.
+//!
 //! Every program this crate and the build crate run is started here, with [`start`], [`output_of`],
 //! [`output_within`] or [`output_given`]: one started otherwise would outlive an interrupt. A build
 //! that may be stopped runs its tools within a [`ToolRun`], which belongs to its thread, so the
@@ -25,9 +30,80 @@ pub const STOPPED: &str = "stopped, as the program was interrupted or the build 
 /// The longest wait between two looks at whether a process has ended.
 const LONGEST_PAUSE: Duration = Duration::from_millis(10);
 
+/// A process this program started.
+struct Started {
+    child: Child,
+    /// Whether it leads a process group of its own.
+    own_group: bool,
+    /// Whether its end was collected: from then on the system may give its number to another.
+    collected: bool,
+}
+
+impl Started {
+    /// How the process ended, `None` while it runs. What it left in its group is ended first, while
+    /// its number, which is the group's too, is still its own.
+    fn ended(&mut self) -> std::io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        if self.own_group && !self.collected {
+            if !has_ended(self.child.id())? {
+                return Ok(None);
+            }
+            send_kill(-(self.child.id() as libc::pid_t));
+        }
+        let status = self.child.try_wait()?;
+        self.collected |= status.is_some();
+        Ok(status)
+    }
+
+    /// Kills the process, those it started and what is left in its group: they would run on
+    /// without it.
+    fn kill(&mut self) {
+        if self.collected {
+            return;
+        }
+        let started = descendants(self.child.id());
+        let _ = self.child.kill();
+        #[cfg(unix)]
+        {
+            if self.own_group {
+                send_kill(-(self.child.id() as libc::pid_t));
+            }
+            for process in started {
+                send_kill(process as libc::pid_t);
+            }
+        }
+        #[cfg(not(unix))]
+        drop(started);
+    }
+}
+
+/// Sends SIGKILL to a process, or to a group by its number made negative.
+#[cfg(unix)]
+fn send_kill(process: libc::pid_t) {
+    // SAFETY: kill takes two numbers and touches no memory of this process.
+    unsafe { libc::kill(process, libc::SIGKILL) };
+}
+
+/// Whether a child of this program has ended, its end left to be collected.
+#[cfg(unix)]
+fn has_ended(process: u32) -> std::io::Result<bool> {
+    // SAFETY: the call writes only to the struct it is given, for which all zeros is a value.
+    let (answer, about) = unsafe {
+        let mut about: libc::siginfo_t = std::mem::zeroed();
+        let options = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        let answer = libc::waitid(libc::P_PID, process as libc::id_t, &mut about, options);
+        (answer, about)
+    };
+    if answer == 0 {
+        Ok(about.si_signo != 0)
+    } else {
+        Err(Error::last_os_error())
+    }
+}
+
 /// A process being run, and the run it belongs to.
 struct Running {
-    child: Arc<Mutex<Child>>,
+    started: Arc<Mutex<Started>>,
     run: Option<Arc<ToolRun>>,
 }
 
@@ -36,6 +112,17 @@ static RUNNING: Mutex<Vec<Running>> = Mutex::new(Vec::new());
 
 /// Whether [`stop_all`] was called: no tool starts any more.
 static ALL_STOPPED: AtomicBool = AtomicBool::new(false);
+
+/// Whether each process starts in a group of its own.
+static OWN_GROUPS: AtomicBool = AtomicBool::new(false);
+
+/// Starts each process from now on in a process group of its own. Only for a program that calls
+/// [`stop_all`] on every signal a terminal sends to its group: the signal no longer reaches the
+/// tools. A host that runs code-graph in its own process may not, so its tools stay in its group.
+/// Windows has no such groups.
+pub fn use_own_groups() {
+    OWN_GROUPS.store(true, Ordering::SeqCst);
+}
 
 thread_local! {
     /// The run the tools started on this thread belong to.
@@ -46,14 +133,43 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The tools of one build.
+/// The tools of one build, or of a caller's work that holds builds.
 #[derive(Default)]
 pub struct ToolRun {
     stopped: AtomicBool,
     ran_short: AtomicBool,
+    /// The run this one is part of: a stop of it stops this one too.
+    whole: Option<Arc<ToolRun>>,
+}
+
+/// `run`, for another thread: the tools it starts there belong to this thread's run.
+pub fn carried<T>(run: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let current = CURRENT.with_borrow(Clone::clone);
+    move || match current {
+        Some(current) => current.within(run),
+        None => run(),
+    }
 }
 
 impl ToolRun {
+    /// A run that is part of this thread's run, when there is one.
+    pub fn part() -> Arc<Self> {
+        Arc::new(ToolRun {
+            whole: CURRENT.with_borrow(Clone::clone),
+            ..ToolRun::default()
+        })
+    }
+
+    /// This run and those it is part of, from the inside out.
+    fn with_wholes(&self) -> impl Iterator<Item = &ToolRun> {
+        std::iter::successors(Some(self), |run| run.whole.as_deref())
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.with_wholes()
+            .any(|run| run.stopped.load(Ordering::SeqCst))
+    }
+
     /// What `run` gives; the tools it starts on this thread belong to this run.
     pub fn within<T>(self: &Arc<Self>, run: impl FnOnce() -> T) -> T {
         struct Restored(Option<Arc<ToolRun>>);
@@ -73,9 +189,9 @@ impl ToolRun {
             if running
                 .run
                 .as_ref()
-                .is_some_and(|run| Arc::ptr_eq(run, self))
+                .is_some_and(|run| run.with_wholes().any(|run| std::ptr::eq(run, &**self)))
             {
-                kill(&running.child);
+                locked(&running.started).kill();
             }
         }
     }
@@ -92,7 +208,7 @@ impl ToolRun {
 pub fn stop_all() {
     ALL_STOPPED.store(true, Ordering::SeqCst);
     for running in locked(&RUNNING).iter() {
-        kill(&running.child);
+        locked(&running.started).kill();
     }
 }
 
@@ -109,28 +225,7 @@ pub fn mark_short() {
 /// Whether the tools of this thread's build were stopped, so its answers are none.
 pub fn stopped() -> bool {
     ALL_STOPPED.load(Ordering::SeqCst)
-        || CURRENT.with_borrow(|run| {
-            run.as_ref()
-                .is_some_and(|run| run.stopped.load(Ordering::SeqCst))
-        })
-}
-
-/// Kills a process that has not ended, then those it started: they would run on without it.
-fn kill(child: &Mutex<Child>) {
-    let mut child = locked(child);
-    // An ended process may have given its number to another.
-    if !matches!(child.try_wait(), Ok(None)) {
-        return;
-    }
-    let started = descendants(child.id());
-    let _ = child.kill();
-    #[cfg(unix)]
-    for process in started {
-        // SAFETY: kill takes two numbers and touches no memory of this process.
-        unsafe { libc::kill(process as libc::pid_t, libc::SIGKILL) };
-    }
-    #[cfg(not(unix))]
-    drop(started);
+        || CURRENT.with_borrow(|run| run.as_ref().is_some_and(|run| run.is_stopped()))
 }
 
 /// The processes that `process` started and those they did, by number.
@@ -189,7 +284,7 @@ fn children(_process: u32) -> Vec<u32> {
 
 /// A tool's process, which a stop of its run ends.
 pub struct RunningTool {
-    child: Arc<Mutex<Child>>,
+    started: Arc<Mutex<Started>>,
     run: Option<Arc<ToolRun>>,
     pub stdin: Option<ChildStdin>,
     pub stdout: Option<ChildStdout>,
@@ -210,20 +305,29 @@ fn start_now(command: &mut Command) -> std::io::Result<RunningTool> {
     if stopped() {
         return Err(Error::new(ErrorKind::Interrupted, STOPPED));
     }
+    let own_group = OWN_GROUPS.load(Ordering::SeqCst);
+    #[cfg(unix)]
+    if own_group {
+        std::os::unix::process::CommandExt::process_group(command, 0);
+    }
     let mut child = command.spawn().inspect_err(|error| {
         if matches!(error.kind(), ErrorKind::OutOfMemory | ErrorKind::WouldBlock) {
             mark_short();
         }
     })?;
     let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
-    let child = Arc::new(Mutex::new(child));
+    let started = Arc::new(Mutex::new(Started {
+        child,
+        own_group,
+        collected: false,
+    }));
     let run = CURRENT.with_borrow(Clone::clone);
     running.push(Running {
-        child: child.clone(),
+        started: started.clone(),
         run: run.clone(),
     });
     Ok(RunningTool {
-        child,
+        started,
         run,
         stdin,
         stdout,
@@ -248,10 +352,10 @@ impl RunningTool {
         let began = Instant::now();
         let mut pause = Duration::from_millis(1);
         loop {
-            if let Some(status) = locked(&self.child).try_wait()? {
+            if let Some(status) = locked(&self.started).ended()? {
                 if let Some(run) = &self.run
                     && !self.ended_by_adapter
-                    && !run.stopped.load(Ordering::SeqCst)
+                    && !run.is_stopped()
                     && by_signal(status)
                 {
                     run.ran_short.store(true, Ordering::SeqCst);
@@ -269,14 +373,21 @@ impl RunningTool {
     /// Kills the process and those it started, and waits for its end.
     pub fn kill(&mut self) {
         self.ended_by_adapter = true;
-        kill(&self.child);
+        locked(&self.started).kill();
         let _ = self.wait();
     }
 }
 
 impl Drop for RunningTool {
     fn drop(&mut self) {
-        locked(&RUNNING).retain(|running| !Arc::ptr_eq(&running.child, &self.child));
+        locked(&RUNNING).retain(|running| !Arc::ptr_eq(&running.started, &self.started));
+        // From here no stop finds it, so nothing of it may be left.
+        let mut started = locked(&self.started);
+        if !started.collected {
+            started.kill();
+            let _ = started.child.wait();
+            started.collected = true;
+        }
     }
 }
 
@@ -410,14 +521,68 @@ mod tests {
         let refused = one.within(|| start(&mut sh("true")).err().unwrap());
         assert_eq!(refused.to_string(), STOPPED);
         assert!(one.within(stopped) && !other.within(stopped) && !stopped());
-        let mut last = kept.child.lock().unwrap();
-        assert!(
-            last.try_wait().unwrap().is_none(),
-            "the other run's goes on"
-        );
+        let mut last = kept.started.lock().unwrap();
+        assert!(last.ended().unwrap().is_none(), "the other run's goes on");
         drop(last);
         kept.kill();
         assert!(!other.ran_short(), "its adapter killed it");
+    }
+
+    fn until(what: &str, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(5), "never: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Starts a program that ends at once and leaves another running, whose number it gives.
+    fn start_one_that_leaves_another() -> (RunningTool, u32) {
+        let mut tool =
+            start(sh("sleep 30 >/dev/null 2>&1 & echo $!").stdout(Stdio::piped())).unwrap();
+        let mut line = String::new();
+        BufReader::new(tool.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let ended = tool.started.lock().unwrap().child.id();
+        until("it ends", || has_ended(ended).unwrap());
+        (tool, line.trim().parse().unwrap())
+    }
+
+    #[test]
+    fn what_an_ended_program_left_running_ends_with_a_stop_a_wait_or_the_tool_dropped() {
+        use_own_groups();
+        let run = Arc::new(ToolRun::default());
+        let (mut tool, left) = run.within(start_one_that_leaves_another);
+        assert!(runs(left));
+        run.stop();
+        until("the stop ends it", || !runs(left));
+        assert!(tool.wait().unwrap().success(), "its own end is kept");
+        let (mut tool, left) = start_one_that_leaves_another();
+        assert!(tool.wait().unwrap().success());
+        until("the wait ends it", || !runs(left));
+        let (tool, left) = start_one_that_leaves_another();
+        drop(tool);
+        until("the drop ends it", || !runs(left));
+    }
+
+    #[test]
+    fn a_stop_of_a_whole_run_ends_the_tools_of_its_parts_on_other_threads() {
+        let whole = Arc::new(ToolRun::default());
+        whole.within(|| {
+            let carry = carried(|| {
+                let part = ToolRun::part();
+                let mut tool = part.within(|| start(&mut sh("sleep 30")).unwrap());
+                whole.stop();
+                assert!(by_signal(tool.wait().unwrap()));
+                assert!(!part.ran_short() && part.within(stopped));
+            });
+            std::thread::scope(|scope| scope.spawn(carry).join().unwrap());
+        });
+        assert!(!stopped());
+        let whole = Arc::new(ToolRun::default());
+        whole.within(ToolRun::part).stop();
+        assert!(!whole.within(stopped), "a part's stop leaves the whole");
     }
 
     #[test]

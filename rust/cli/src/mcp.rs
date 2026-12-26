@@ -26,9 +26,11 @@ use code_graph_read::{
     GraphError, ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list,
     dead_code, duplicates, js_json, text as lines, unresolved,
 };
+use code_graph_tools::running::{self, ToolRun};
 use serde_json::{Map, Value, json};
-use std::io::{BufRead, Write};
-use std::sync::{LazyLock, Mutex};
+use std::io::{BufRead, BufReader, Write};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, LazyLock, Mutex};
 
 /// The server's name and version: the package's.
 pub const SERVER_NAME: &str = "code-graph";
@@ -43,6 +45,9 @@ const PROTOCOL_VERSIONS: [&str; 5] = [
     "2024-11-05",
     "2024-10-07",
 ];
+
+/// The answer to a diff that ran, or waited, when the client closed the server's input.
+const DIFF_STOPPED: &str = "the diff was stopped, as the client closed the server's standard input; keep it open until the answer is read";
 
 /// The tools' groups in the order they are listed.
 const TOOL_GROUPS: [&str; 3] = ["planning", "coding", "debugging-review"];
@@ -554,6 +559,8 @@ pub struct Session {
     pub repo: String,
     pub source: Source,
     graphs: Mutex<GraphCache>,
+    /// What the session's diffs start, stopped when the client is gone (`serve_on`).
+    diffs: Arc<ToolRun>,
 }
 
 fn text_result(texts: Vec<String>, is_error: bool) -> Value {
@@ -577,6 +584,7 @@ impl Session {
             repo,
             source,
             graphs: Mutex::new(GraphCache::new(1)),
+            diffs: Arc::default(),
         }
     }
 
@@ -675,6 +683,17 @@ impl Session {
     /// form the input names, a pathspec read from the repo's top, its layers built in the graph
     /// database the session's source names, the one every other tool reads.
     fn diff(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
+        self.diffs.within(|| {
+            let answer = self.diff_answer(tool, input);
+            // What a stopped diff says, a failure included, comes of the stop.
+            if running::stopped() {
+                return Err(DIFF_STOPPED.to_string());
+            }
+            answer
+        })
+    }
+
+    fn diff_answer(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
         let form = diff_input_form(input)?;
         for reference in named_refs(&form) {
             if resolve_commit(&self.repo, reference).is_none() {
@@ -843,16 +862,33 @@ pub fn handle_line(session: &Session, text: &str) -> Option<String> {
 }
 
 /// Serves the session's tools on `input` and `output`, one JSON-RPC message a line, until `input`
-/// ends.
+/// ends. The lines are read on a thread of their own, so the end of `input` is seen during a call:
+/// the client is gone, or asks no more, and the diff that runs is stopped with its language tools.
+/// The lookups still waiting are answered, as they are short; a diff still waiting is refused.
 pub fn serve_on(
     session: &Session,
-    mut input: impl BufRead,
+    mut input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> std::io::Result<()> {
-    let mut line = Vec::new();
+    let (sender, lines) = channel();
+    let diffs = session.diffs.clone();
+    std::thread::spawn(move || {
+        loop {
+            let mut line = Vec::new();
+            let read = input.read_until(b'\n', &mut line);
+            let ended = !matches!(read, Ok(1..));
+            if ended {
+                diffs.stop();
+            }
+            // Nobody takes the lines once the output is closed.
+            if sender.send(read.map(|_| line)).is_err() || ended {
+                return;
+            }
+        }
+    });
     loop {
-        line.clear();
-        if input.read_until(b'\n', &mut line)? == 0 {
+        let line = lines.recv().unwrap_or_else(|_| Ok(Vec::new()))?;
+        if line.is_empty() {
             return Ok(());
         }
         let text = String::from_utf8_lossy(&line);
@@ -868,7 +904,11 @@ pub fn serve_on(
 /// Serves the repo's tools on stdin and stdout until stdin ends.
 pub fn serve(repo: String) -> std::io::Result<()> {
     let session = Session::new(repo, Source::default());
-    serve_on(&session, std::io::stdin().lock(), std::io::stdout())
+    serve_on(
+        &session,
+        BufReader::new(std::io::stdin()),
+        std::io::stdout(),
+    )
 }
 
 /// Each group's lead tool and the pointer to it the group's other tools end their description

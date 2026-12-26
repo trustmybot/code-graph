@@ -4,7 +4,7 @@
 // Bun. The binary is a local build first (rust/target/release, in a checkout), then the one in this
 // platform's package, an optional dependency (npm/<target>). src/native/platform.ts picks the same
 // package by the same rule; tests/unit/native/packaging.test.ts holds the two together.
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -59,6 +59,9 @@ export function findBinary(root = path.resolve(path.dirname(fileURLToPath(import
   }
 }
 
+/** The signals that ask a program to end, which the launcher passes on. */
+const PASSED_ON = ["SIGINT", "SIGTERM", "SIGHUP"];
+
 /** Runs the binary with this process's arguments and streams, and ends as it ended. */
 function main() {
   const binary = findBinary();
@@ -71,13 +74,23 @@ function main() {
     );
     process.exit(1);
   }
-  const run = spawnSync(binary, process.argv.slice(2), { stdio: "inherit" });
-  if (run.error !== undefined) {
-    console.error(`code-graph: ${binary} did not run: ${run.error.message}`);
+  const run = spawn(binary, process.argv.slice(2), { stdio: "inherit" });
+  // The binary stops its language tools, then ends by the signal, and only then does the launcher.
+  // A signal from the terminal reaches the binary twice, which acts on the first alone. On Windows
+  // Ctrl+C reaches every program of the console by itself, and to pass it on would kill the binary.
+  if (process.platform !== "win32") for (const signal of PASSED_ON) process.on(signal, () => run.kill(signal));
+  run.on("error", (error) => {
+    console.error(`code-graph: ${binary} did not run: ${error.message}`);
     process.exit(1);
-  }
-  if (run.signal !== null) process.kill(process.pid, run.signal);
-  process.exit(run.status ?? 1);
+  });
+  run.on("exit", (code, signal) => {
+    if (signal !== null) {
+      // With no listener left the signal ends this process, as it ended the binary.
+      process.removeAllListeners(signal);
+      process.kill(process.pid, signal);
+    }
+    process.exit(code ?? 1);
+  });
 }
 
 // Run as the command (npm's bin link resolves to this file), not when a test imports it.

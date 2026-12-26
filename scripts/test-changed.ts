@@ -45,7 +45,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/diff": ["cli/diff", "cli/diff-interrupt"],
   "rust/cli/src/knowledge": ["knowledge-transfer"],
   "rust/cli/src/main": ["cli/cli", "native/cli-parity", "cli/diff-interrupt"],
-  "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity"],
+  "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity", "cli/diff-interrupt"],
   "rust/cli/src/old_names": ["old-names"],
   "rust/cli/src/tools.json": ["mcp/server", "native/mcp-parity"],
 
@@ -183,7 +183,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   ".github/actions": ["release/workflows"],
   ".github/labels.toml": ["release/labels"],
   ".github/workflows": ["release/workflows"],
-  bin: ["release/package", "native/packaging"],
+  bin: ["release/package", "native/packaging", "cli/diff-interrupt"],
   install: ["release/install-sh"],
   npm: ["release/package", "release/set-version"],
 
