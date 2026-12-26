@@ -332,7 +332,7 @@ describe("the modules on ty's answers", () => {
 
 describe("ty's settings files", () => {
   const LIBS = '[environment]\nextra-paths = ["libs"]\n';
-  const TABLE = LIBS.replace("[", "[tool.ty.");
+  const TABLE = '[tool.ty.environment]\nextra-paths = ["libs"]\n';
   const BROKEN = "[environment\n";
   const NOT_TAKEN = "ty could not take all its settings: ";
   /** Calls `reqs.go`, of a module only `libs` holds. */
