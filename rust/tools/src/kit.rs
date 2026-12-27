@@ -55,7 +55,11 @@ pub fn normalize(path: &str) -> String {
             _ => parts.push(part),
         }
     }
-    let joined = parts.join("/");
+    let mut joined = parts.join("/");
+    if cfg!(windows) && path.starts_with("//") {
+        // A network path, `//server/share`, keeps both.
+        joined.insert(0, '/');
+    }
     match (absolute, joined.is_empty()) {
         (true, _) => format!("/{joined}"),
         (false, true) => ".".to_string(),
@@ -74,7 +78,7 @@ pub fn join(parts: &[&str]) -> String {
 
 /// The path made absolute against the working folder and normalised, as Node's `path.resolve`.
 pub fn resolve(base: &str, path: &str) -> String {
-    if path.starts_with('/') {
+    if path.starts_with('/') || Path::new(path).is_absolute() {
         return normalize(path);
     }
     normalize(&format!("{base}/{path}"))

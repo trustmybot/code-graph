@@ -29,7 +29,7 @@ use crate::contract::{
 };
 use crate::js_json;
 use crate::kit::{CopyPlaces, at_least, cwd, join, normalize, resolve, version_numbers};
-use crate::lsp::{LanguageServer, file_uri, uri_path};
+use crate::lsp::{LanguageServer, file_uri, standard_path, uri_path};
 use crate::marked::{Lost, failed_answer};
 
 /// Where clangd looks for the project's compile database beside the code: the folder, then its `build/`.
@@ -274,11 +274,11 @@ pub struct Database {
     pub files: HashMap<String, Dialect>,
 }
 
-/// A path's real path, or None when it is not there.
+/// A path's real path, in the form a URI's path has, or None when it is not there.
 fn real_path(path: &str) -> Option<String> {
     std::fs::canonicalize(path)
         .ok()
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| standard_path(&p.to_string_lossy()))
 }
 
 /// The path from `from` to `to`, both absolute, as `path.relative`.
@@ -315,7 +315,7 @@ pub fn find_database(repo_dir: &Path) -> Result<Database, String> {
             DATABASE_PLACES.join(" or ")
         ));
     };
-    let file = join(&[&root, place]);
+    let file = format!("{root}/{place}");
     let partial = |why: String| format!("the compile database {place} is partial: {why}");
     // As Node reads it as UTF-8: a byte that is not UTF-8 becomes U+FFFD.
     let entries = std::fs::read(&file)
@@ -742,11 +742,9 @@ fn at_json(uri: &str, position: Position) -> Value {
     json!({ "textDocument": { "uri": uri }, "position": position })
 }
 
-fn place_key(loc: &Location) -> String {
-    format!(
-        "{}:{}:{}",
-        loc.uri, loc.range.start.line, loc.range.start.character
-    )
+/// What an answer about a place is kept under: its file's path, as a URI has more than one spelling.
+fn place_key(uri: &str, position: Position) -> String {
+    format!("{}:{}:{}", uri_path(uri), position.line, position.character)
 }
 
 /// The symbol id of a type hierarchy item's class.
@@ -812,16 +810,20 @@ impl Dispatch {
         while !level.is_empty() {
             let fresh: Vec<Location> = level
                 .into_iter()
-                .filter(|loc| !seen.contains(&place_key(loc)))
+                .filter(|loc| !seen.contains(&place_key(&loc.uri, loc.range.start)))
                 .collect();
             for loc in &fresh {
-                seen.insert(place_key(loc));
+                seen.insert(place_key(&loc.uri, loc.range.start));
             }
             found.extend(fresh.iter().cloned());
             level = Vec::new();
             for loc in &fresh {
                 let at = at_json(&loc.uri, loc.range.start);
-                level.extend(self.implementations(server, &place_key(loc), at));
+                level.extend(self.implementations(
+                    server,
+                    &place_key(&loc.uri, loc.range.start),
+                    at,
+                ));
             }
         }
         self.overriders.insert(usr.to_string(), found.clone());
@@ -830,7 +832,7 @@ impl Dispatch {
 
     /// The class a method at `loc` is a member of, with every class above it, by symbol ids.
     fn line_of(&mut self, server: &mut LanguageServer, loc: &Location) -> Option<HashSet<String>> {
-        let key = place_key(loc);
+        let key = place_key(&loc.uri, loc.range.start);
         if let Some(line) = self.lines.get(&key) {
             return line.clone();
         }
@@ -874,7 +876,7 @@ impl Dispatch {
         uri: &str,
         position: Position,
     ) -> Option<Value> {
-        let key = format!("{uri}:{}:{}", position.line, position.character);
+        let key = place_key(uri, position);
         if let Some(class) = self.classes.get(&key) {
             return class.clone();
         }
@@ -1053,7 +1055,7 @@ fn files_to_ask(
     let mut queue: VecDeque<String> = first.into();
     let mut order = Vec::new();
     while let Some(file) = queue.pop_front() {
-        let path = join(&[root, &file]);
+        let path = format!("{root}/{file}");
         let uri = file_uri(&path);
         let language = match database.files.get(&file) {
             Some(Dialect::Cpp) => "cpp",
@@ -1216,7 +1218,7 @@ fn ask_all(
     }
     let mut untagged = false;
     for file in &asked {
-        let uri = file_uri(&join(&[root, file]));
+        let uri = file_uri(&format!("{root}/{file}"));
         let outline_answer = server.request(
             "textDocument/documentSymbol",
             json!({ "textDocument": { "uri": uri } }),
@@ -1554,6 +1556,17 @@ mod tests {
         assert_eq!(inside("/r", "/s/a.h"), None);
         assert_eq!(last_part(Some("a::b::")), "b");
         assert_eq!(last_part(None), "");
+    }
+
+    #[test]
+    fn a_place_is_kept_under_one_key_however_its_uri_is_written() {
+        let at = Position {
+            line: 3,
+            character: 5,
+        };
+        let key = place_key("file:///r/a+b.cc", at);
+        assert_eq!(place_key("file:///r/a%2Bb.cc", at), key);
+        assert_ne!(place_key("file:///r/a+c.cc", at), key);
     }
 
     #[test]

@@ -419,30 +419,102 @@ impl LanguageServer {
     }
 }
 
-/// The `file://` URI of an absolute path, as Node's `pathToFileURL(…).href`: each byte that is not
-/// unreserved, a separator or one of the characters a URL's path keeps is percent-encoded.
-pub fn file_uri(path: &str) -> String {
-    let mut out = String::from("file://");
-    for byte in path.bytes() {
-        let keep = byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte);
-        if keep {
-            out.push(byte as char);
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    out
+/// How a system writes its absolute paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathStyle {
+    /// `/a/b`.
+    Posix,
+    /// `C:\a\b` or `\\server\share\a`, with either slash.
+    Windows,
 }
 
-/// The path of a `file://` URI, as Node's `fileURLToPath`: its percent-escapes decoded.
-pub fn uri_path(uri: &str) -> String {
-    let rest = uri.strip_prefix("file://").unwrap_or(uri);
-    // A host before the path, as `file://localhost/…`, names this machine.
-    let rest = match rest.find('/') {
-        Some(at) => &rest[at..],
-        None => rest,
-    };
-    let bytes = rest.as_bytes();
+/// The style of the running system's paths.
+const HERE: PathStyle = if cfg!(windows) {
+    PathStyle::Windows
+} else {
+    PathStyle::Posix
+};
+
+/// Whether a text starts with a drive, as `C:`, and nothing else before the next separator.
+fn starts_with_drive(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+        && matches!(bytes.get(2), None | Some(b'/'))
+}
+
+impl PathStyle {
+    /// An absolute path in the one form code-graph compares paths in. A Windows path has forward
+    /// slashes, its drive in upper case or its server in lower case, and no `\\?\` before it.
+    fn standard(self, path: &str) -> String {
+        if self == PathStyle::Posix {
+            return path.to_string();
+        }
+        let mut path = path.replace('\\', "/");
+        if let Some(share) = path.strip_prefix("//?/UNC/") {
+            path = format!("//{share}");
+        } else if let Some(rest) = path.strip_prefix("//?/")
+            && starts_with_drive(rest)
+        {
+            path = rest.to_string();
+        }
+        if starts_with_drive(&path) {
+            path[..1].make_ascii_uppercase();
+        } else if let Some(share) = path.strip_prefix("//") {
+            let end = 2 + share.find('/').unwrap_or(share.len());
+            path[..end].make_ascii_lowercase();
+        }
+        path
+    }
+
+    /// The `file://` URI of an absolute path (RFC 8089): `file:///a/b`, `file:///C:/a/b`, or
+    /// `file://server/share/a`. Each byte that is not unreserved, a separator or one of the
+    /// characters a URL's path keeps is percent-encoded.
+    fn uri(self, path: &str) -> String {
+        let path = self.standard(path);
+        let (start, rest) = match self {
+            PathStyle::Windows if starts_with_drive(&path) => ("file:///", path.as_str()),
+            PathStyle::Windows => match path.strip_prefix("//") {
+                Some(share) => ("file://", share),
+                None => ("file://", path.as_str()),
+            },
+            PathStyle::Posix => ("file://", path.as_str()),
+        };
+        let mut out = String::from(start);
+        for byte in rest.bytes() {
+            let keep = byte.is_ascii_alphanumeric() || b"/-._~!$&'()*+,;=:@".contains(&byte);
+            if keep {
+                out.push(byte as char);
+            } else {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        out
+    }
+
+    /// The path of a `file://` URI, its percent-escapes decoded, in the form of
+    /// [`PathStyle::standard`].
+    fn path(self, uri: &str) -> String {
+        let rest = uri.strip_prefix("file://").unwrap_or(uri);
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(0));
+        let path = percent_decoded(path);
+        if self == PathStyle::Posix {
+            // A host before the path, as `file://localhost/…`, names this machine.
+            return path;
+        }
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
+            return self.standard(&format!("//{}{path}", percent_decoded(host)));
+        }
+        match path.strip_prefix('/') {
+            Some(drive) if starts_with_drive(&drive.replace('\\', "/")) => self.standard(drive),
+            _ => self.standard(&path),
+        }
+    }
+}
+
+/// A text with its percent-escapes decoded.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -460,6 +532,21 @@ pub fn uri_path(uri: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// The `file://` URI of an absolute path of this system.
+pub fn file_uri(path: &str) -> String {
+    HERE.uri(path)
+}
+
+/// The path of a `file://` URI, in the form of [`standard_path`].
+pub fn uri_path(uri: &str) -> String {
+    HERE.path(uri)
+}
+
+/// An absolute path of this system in the form [`uri_path`] gives, to compare the two.
+pub fn standard_path(path: &str) -> String {
+    HERE.standard(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +558,68 @@ mod tests {
         }
         assert_eq!(file_uri("/a b/c.h"), "file:///a%20b/c.h");
         assert_eq!(uri_path("file://localhost/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn a_posix_path_keeps_every_character_as_its_own() {
+        let posix = PathStyle::Posix;
+        for path in ["/a/b.c", "/a b/#c%d/é.h", "/C:/x.c", r"/a\b/c.c", "/c:"] {
+            assert_eq!(posix.path(&posix.uri(path)), path);
+        }
+        assert_eq!(posix.uri(r"/a\b"), "file:///a%5Cb");
+        assert_eq!(posix.path("file://localhost/a/b"), "/a/b");
+    }
+
+    #[test]
+    fn a_windows_path_is_a_standard_uri_and_reads_back_to_one_form() {
+        let windows = PathStyle::Windows;
+        for (path, uri, back) in [
+            (r"C:\r\a.c", "file:///C:/r/a.c", "C:/r/a.c"),
+            ("C:/r/a.c", "file:///C:/r/a.c", "C:/r/a.c"),
+            (
+                r"c:\r/a b\é+.c",
+                "file:///C:/r/a%20b/%C3%A9+.c",
+                "C:/r/a b/é+.c",
+            ),
+            (r"C:\", "file:///C:/", "C:/"),
+            (r"\\?\C:\r\a.c", "file:///C:/r/a.c", "C:/r/a.c"),
+            (
+                r"\\Server\Share\a.c",
+                "file://server/Share/a.c",
+                "//server/Share/a.c",
+            ),
+            (
+                "//server/share/a.c",
+                "file://server/share/a.c",
+                "//server/share/a.c",
+            ),
+            (
+                r"\\?\UNC\server\share\a.c",
+                "file://server/share/a.c",
+                "//server/share/a.c",
+            ),
+        ] {
+            assert_eq!(windows.uri(path), uri, "{path}");
+            assert_eq!(windows.path(uri), back, "{path}");
+            assert_eq!(windows.standard(path), back, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_windows_uri_is_read_however_its_drive_is_written() {
+        for uri in [
+            "file:///C:/r/a.c",
+            "file:///c:/r/a.c",
+            "file:///c%3A/r/a.c",
+            "file:///C%3a/r/a.c",
+            "file://localhost/C:/r/a.c",
+        ] {
+            assert_eq!(PathStyle::Windows.path(uri), "C:/r/a.c", "{uri}");
+        }
+        assert_eq!(
+            PathStyle::Windows.path("file:////server/share/a.c"),
+            "//server/share/a.c"
+        );
     }
 
     #[test]

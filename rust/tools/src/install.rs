@@ -70,7 +70,10 @@ fn digest_of(bytes: &[u8], asset: &ReleaseAsset) -> (String, String) {
 /// Writes one file of the release under the tool's folder; a path that would leave it is refused.
 fn write_inside(folder: &str, relative: &str, data: &[u8]) -> Result<(), String> {
     let file = crate::kit::resolve(folder, relative);
-    if !file.starts_with(&format!("{folder}{SEP}")) {
+    // On Windows either slash separates, and `resolve` takes back only a `..` between forward ones.
+    let below = file.strip_prefix(folder).unwrap_or_default();
+    let climbs = cfg!(windows) && relative.split(['/', '\\']).any(|part| part == "..");
+    if climbs || !(below.starts_with('/') || below.starts_with(SEP)) {
         return Err(format!(
             "the release names {relative}, outside the tool's folder"
         ));

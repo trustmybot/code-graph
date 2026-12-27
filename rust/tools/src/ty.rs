@@ -52,7 +52,7 @@ use crate::contract::{
     UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, version_numbers};
-use crate::lsp::{LanguageServer, file_uri, uri_path};
+use crate::lsp::{LanguageServer, file_uri, standard_path, uri_path};
 use crate::marked::{Lost, counted, failed_answer};
 use crate::pyrefly::{PROJECT_MARKER, held_in, in_repo, name_of, packages_of, write_repo};
 use crate::pytest_fixtures::answer_fixtures;
@@ -2216,7 +2216,7 @@ fn run_in(
     let files = write_repo(&folder, &input.files, &TY_CONFIG_FILES, input.read)?;
     let rels: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
-    let root = folder.to_string_lossy().into_owned();
+    let root = standard_path(&folder.to_string_lossy());
     let uri = file_uri(&root);
     let empty = make_empty_environment(scratch)?;
     let settings = settings_of(given.unwrap_or(&empty));
