@@ -159,6 +159,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/pyrefly": PYTHON_TOOL,
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
   "rust/tools/src/python": PYTHON_TOOL,
+  "rust/tools/src/python_ignored": ["python-ignored-packages", "native/ty-tool"],
   "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
   "rust/tools/src/quoted": ["tool-error-notes"],
   "rust/tools/src/room": ["cli/diff"],

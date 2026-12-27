@@ -2216,6 +2216,17 @@ fn run_in(
 ) -> Result<Vec<ToolAnswer>, String> {
     let folder = scratch.join("repo");
     let files = write_repo(&folder, &input.files, &TY_CONFIG_FILES, input.read)?;
+    let of_ty = settings_at_root(input.read);
+    let configs: Vec<(String, String)> = of_ty
+        .iter()
+        .map(|(name, text)| (name.to_string(), text.clone()))
+        .collect();
+    let installed: Vec<String> = given
+        .into_iter()
+        .flat_map(crate::python_env::site_packages_of)
+        .collect();
+    let ignored = crate::python_ignored::lay_out(repo_dir, &folder, &configs, &installed)?;
+    sink.read_from(&ignored.places);
     let rels: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
     let root = standard_path(&folder.to_string_lossy());
@@ -2247,7 +2258,6 @@ fn run_in(
         }
     };
     let lsp = start()?;
-    let of_ty = settings_at_root(input.read);
     if !lsp.shown_errors().is_empty() {
         let own = folder.canonicalize().map_or_else(|_| folder.clone(), plain);
         let said = std::fs::read_to_string(&log).unwrap_or_default();

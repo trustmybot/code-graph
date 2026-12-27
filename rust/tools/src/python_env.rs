@@ -202,7 +202,12 @@ impl PyreflySettings {
 
     /// The folders `site-package-path` names, as written.
     pub fn site_packages(&self) -> Vec<String> {
-        self.of(&SITE_PACKAGES_KEYS)
+        self.texts(&SITE_PACKAGES_KEYS)
+    }
+
+    /// The texts of the settings with one of these keys, in order.
+    fn texts(&self, keys: &[&str]) -> Vec<String> {
+        self.of(keys)
             .flat_map(|setting| setting.texts.iter().cloned())
             .collect()
     }
@@ -295,10 +300,69 @@ pub fn ty_environment(file: &str, text: &str) -> Option<String> {
     PyreflySettings::below(above, text)?.text(&["python"])
 }
 
-/// The interpreter a `mypy.ini` names in `python_executable`, relative to the file's folder: the last
-/// one its `[mypy]` section sets, a comment after it left out. None when Pyrefly 1.5.3 takes nothing
-/// of the file, as it cannot read a section left open or a key with no name.
+/// The keys of the settings that name folders of packages: Pyrefly's `search-path`, ty's, pyright's.
+const SEARCH_KEYS: [&str; 2] = ["search-path", "search_path"];
+const TY_FOLDER_KEYS: [&str; 2] = ["extra-paths", "root"];
+const PYRIGHT_FOLDER_KEYS: [&str; 2] = ["stubPath", "extraPaths"];
+/// mypy's.
+const MYPY_FOLDERS: &str = "mypy_path";
+
+/// The folders the settings in a file of Pyrefly's, ty's, mypy's or pyright's name for packages and
+/// stub files, as written, each relative to the file's folder.
+pub(crate) fn package_folders(file: &str, text: &str) -> Vec<String> {
+    let of_mypy = |written: String| -> Vec<String> {
+        let parts = written.split([',', ':']).map(str::trim);
+        parts.filter_map(of_config_folder).collect()
+    };
+    let below = |above: &[&str], keys: &[&str]| -> Vec<String> {
+        PyreflySettings::below(above, text).map_or(Vec::new(), |found| found.texts(keys))
+    };
+    let of_pyrefly = |above: &[&str]| {
+        [
+            below(above, &SITE_PACKAGES_KEYS),
+            below(above, &SEARCH_KEYS),
+        ]
+        .concat()
+    };
+    let folders = match file.rsplit('/').next().unwrap_or(file) {
+        "mypy.ini" => mypy_setting(text, MYPY_FOLDERS).map_or(Vec::new(), of_mypy),
+        "pyrightconfig.json" => {
+            let Some(settings) = parse_jsonc(text) else {
+                return Vec::new();
+            };
+            let extra = settings.get("extraPaths").and_then(|v| v.as_array());
+            let extra = extra.into_iter().flatten().filter_map(|v| v.as_str());
+            let stubs = settings.get("stubPath").and_then(|v| v.as_str());
+            stubs.into_iter().chain(extra).map(str::to_string).collect()
+        }
+        "ty.toml" => below(&["environment"], &TY_FOLDER_KEYS),
+        "pyproject.toml" => {
+            let mypy = below(&["tool", "mypy"], &[MYPY_FOLDERS]);
+            let pyright = ["pyright", "basedpyright"]
+                .map(|tool| below(&["tool", tool], &PYRIGHT_FOLDER_KEYS))
+                .concat();
+            [
+                of_pyrefly(&PYPROJECT_TABLE),
+                below(&["tool", "ty", "environment"], &TY_FOLDER_KEYS),
+                mypy.into_iter().flat_map(of_mypy).collect(),
+                pyright,
+            ]
+            .concat()
+        }
+        _ => of_pyrefly(&[]),
+    };
+    folders.into_iter().filter(|f| !f.is_empty()).collect()
+}
+
+/// The interpreter a `mypy.ini` names in `python_executable`, relative to the file's folder.
 fn mypy_interpreter(text: &str) -> Option<String> {
+    of_config_folder(&mypy_setting(text, "python_executable")?)
+}
+
+/// What a `mypy.ini` sets a key to: the last value its `[mypy]` section gives it, a comment after it
+/// left out. None when Pyrefly 1.5.3 takes nothing of the file, as it cannot read a section left open
+/// or a key with no name.
+fn mypy_setting(text: &str, name: &str) -> Option<String> {
     let ini = read_ini(text);
     if ini.sections.iter().any(|s| s.name.is_none()) || ini.keys.iter().any(|k| k.key.is_empty()) {
         return None;
@@ -306,10 +370,11 @@ fn mypy_interpreter(text: &str) -> Option<String> {
     let is_mypys = |key: &&IniKey| {
         let section = key.section.and_then(|at| ini.sections[at].name.as_deref());
         section.is_some_and(|name| name.trim().eq_ignore_ascii_case("mypy"))
-            && key.key.eq_ignore_ascii_case("python_executable")
+            && key.key.eq_ignore_ascii_case(name)
     };
     let value = &ini.keys.iter().rev().find(is_mypys)?.value;
-    of_config_folder(value.split(['#', ';']).next().unwrap_or("").trim())
+    let value = value.split(['#', ';']).next().unwrap_or("");
+    Some(value.trim().to_string())
 }
 
 /// Whether a settings file is a `pyproject.toml`, which other tools' settings share.

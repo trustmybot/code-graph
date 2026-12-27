@@ -168,6 +168,23 @@ fn write(file: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(file, text)
 }
 
+/// Each file at `path`, a file, a folder or a link to one: its path below it, empty for a file, and
+/// where it is with its links followed. `repo` is a real path, and nothing outside it is given.
+pub(crate) fn files_inside(repo: &Path, path: &Path) -> Vec<(String, String)> {
+    let folder = Folder {
+        repo: repo.to_path_buf(),
+        path: PathBuf::new(),
+        modules: String::new(),
+    };
+    match folder.inside(path) {
+        Some(file) if file.is_file() => {
+            vec![(String::new(), file.to_string_lossy().into_owned())]
+        }
+        Some(path) => Folder { path, ..folder }.files(),
+        None => Vec::new(),
+    }
+}
+
 /// A `vendor` folder on disk, inside the repo, with its list of modules.
 struct Folder {
     /// The repo's folder and this one, their links followed.

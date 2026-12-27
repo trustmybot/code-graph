@@ -37,6 +37,7 @@ use crate::python_env::{
     Environment, NO_ENVIRONMENT, Packages, PyreflySettings, ask_packages, environment_of,
     lends_settings, pyproject_has_tool, pyproject_stub_path, pyright_stub_path,
 };
+use crate::python_ignored::lay_out;
 use crate::python_init::Constructions;
 use crate::python_scripts::answer_with_scripts;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
@@ -1731,6 +1732,7 @@ fn run_in(
     program: &str,
     environment: &Environment,
     place: &ScratchPlace,
+    repo_dir: &Path,
 ) -> Result<Checked, String> {
     let repo = scratch.join("repo");
     let out = scratch.join("pysa");
@@ -1740,6 +1742,18 @@ fn run_in(
         .collect::<Result<_, _>>()?;
     let given = |rel: &str| Some(configs.iter().find(|f| f.rel == rel)?.text.clone());
     let python = write_repo(&repo, files, &CONFIG_FILES, &given)?;
+    let packages = packages_of(environment, place).map(|packages| packages.folders);
+    let installed = packages.iter().flatten();
+    let texts: Vec<(String, String)> = configs
+        .iter()
+        .map(|f| (f.rel.clone(), f.text.clone()))
+        .collect();
+    let ignored = lay_out(
+        repo_dir,
+        &repo,
+        &texts,
+        packages.as_deref().unwrap_or_default(),
+    )?;
     // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
     // file in one is a second module, outside the repo.
     let own = repo.canonicalize().map_or_else(|_| repo.clone(), plain);
@@ -1749,8 +1763,6 @@ fn run_in(
         .map(|settings| (settings, own_packages(&own, settings)))
         .collect();
     let named = projects.iter().any(|(_, folders)| !folders.is_empty());
-    let packages = packages_of(environment, place).map(|packages| packages.folders);
-    let installed = packages.iter().flatten();
     // A file under no settings file reads the arguments alone, and an argument replaces the folders
     // of every settings file. Were it left without the environment's packages, its import of one
     // could find a folder of the repo instead, also for the code that imports it. A settings file
@@ -1811,7 +1823,16 @@ fn run_in(
         return Err(format!("Pyrefly could not read its settings in {said}"));
     }
     let stub_places = stub_places(&own, &python, &configs);
-    let report = Report::read(HERE, &out, &repo, files, named || !stubs.is_empty())?;
+    let mut report = Report::read(HERE, &out, &repo, files, named || !stubs.is_empty())?;
+    // A file read from disk is named by its place there, as the copy goes.
+    for source in report.sources.values_mut().flatten() {
+        let in_copy = Path::new(source.as_str());
+        let below = in_copy.strip_prefix(&own).or(in_copy.strip_prefix(&repo));
+        let file = below.ok().and_then(|rel| ignored.files.get(rel.to_str()?));
+        if let Some(file) = file {
+            *source = file.to_string_lossy().into_owned();
+        }
+    }
     let folders = projects.iter().flat_map(|(_, folders)| folders);
     let read = folders.filter(|_| folders_not_read_for.is_none());
     Ok(Checked {
@@ -1819,6 +1840,7 @@ fn run_in(
         site_packages: each_once(read.chain(&stub_places).chain(installed).cloned())
             .into_iter()
             .filter(|place| !Path::new(place).starts_with(&own))
+            .chain(ignored.places)
             .collect(),
         settings_name_packages: named,
         folders_not_read_for,
@@ -1828,16 +1850,25 @@ fn run_in(
 }
 
 /// Runs Pyrefly on the repo's Python files, written to a scratch folder with the settings files
-/// above them, with the environment chosen for the repo, and reads its report.
+/// above them, with the environment chosen for the repo at `repo_dir`, and reads its report.
 pub fn run_pyrefly(
     files: &[(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
     environment: &Environment,
     place: &ScratchPlace,
+    repo_dir: &Path,
 ) -> Result<Checked, String> {
     let scratch = place.make()?;
-    run_in(scratch.path(), files, read, program, environment, place)
+    run_in(
+        scratch.path(),
+        files,
+        read,
+        program,
+        environment,
+        place,
+        repo_dir,
+    )
 }
 
 /// The settings file Pyrefly reads at the repo's root, as it chooses: the first of [`CONFIG_FILES`]
@@ -1936,6 +1967,7 @@ struct OpenedPyrefly {
     program: String,
     environment: Environment,
     scratch: ScratchPlace,
+    repo_dir: PathBuf,
 }
 
 impl OpenedPyrefly {
@@ -1944,7 +1976,14 @@ impl OpenedPyrefly {
         files: &[(String, String)],
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Checked, String> {
-        run_pyrefly(files, read, &self.program, &self.environment, &self.scratch)
+        run_pyrefly(
+            files,
+            read,
+            &self.program,
+            &self.environment,
+            &self.scratch,
+            &self.repo_dir,
+        )
     }
 }
 
@@ -2064,6 +2103,7 @@ impl LanguageTool for PyreflyTool {
             program: found.path.clone(),
             environment: environment_of(repo_dir, &places.search_path),
             scratch,
+            repo_dir: repo_dir.to_path_buf(),
         }))
     }
 
