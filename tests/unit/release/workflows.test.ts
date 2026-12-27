@@ -324,6 +324,12 @@ describe("windows-tests.yml", () => {
     const pyrefly = runs(native).find((run) => run.includes("pyrefly=="))!;
     expect(stepRunning(job, pyrefly)).toBeGreaterThanOrEqual(0);
   });
+
+  test("unpacks the pinned clangd with Windows' own tar: the runner's Git Bash has no unzip, and its tar reads no zip file", () => {
+    const install = job.steps[stepContaining(job, "clangd.zip")]!.run!.split("\n");
+    expect(install).toContain('"$SYSTEMROOT/System32/tar.exe" -xf clangd.zip');
+    for (const step of job.steps) expect(step.run ?? "").not.toMatch(/^\s*(unzip|tar)\b/m);
+  });
 });
 
 describe("every workflow", () => {

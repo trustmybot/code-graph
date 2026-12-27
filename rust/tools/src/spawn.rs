@@ -19,6 +19,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crate::kit::{PATH_DELIMITER, SEP, on_path};
+use crate::lsp::{HERE, PathStyle};
 
 /// The variable that names one settings file for Pyrefly to read instead of all those beside the
 /// code. The repo's own files decide, whoever runs the command. No other tool reads it, so it is
@@ -136,31 +137,65 @@ pub fn command_in_own_folder(program: &str) -> Command {
     command_on(program, &process_search_path(), None)
 }
 
-/// The code and description Bun gives a system error at a start, by its number.
-fn code_of(error: &std::io::Error) -> Option<(&'static str, &'static str)> {
-    match error.raw_os_error()? {
-        2 => Some(("ENOENT", "no such file or directory")),
-        7 => Some(("E2BIG", "argument list too long")),
-        8 => Some(("ENOEXEC", "unknown error")),
-        12 => Some(("ENOMEM", "not enough memory")),
-        13 => Some(("EACCES", "permission denied")),
-        20 => Some(("ENOTDIR", "not a directory")),
-        26 => Some(("ETXTBSY", "text file is busy")),
-        _ => None,
+/// The code and description Bun gives a failed start, by the error's kind and the system's number.
+/// Each system numbers its errors its own way, so a number is read only as `system` means it.
+fn code_of(
+    system: PathStyle,
+    program: &str,
+    kind: ErrorKind,
+    number: Option<i32>,
+) -> Option<(&'static str, &'static str)> {
+    let missing = ("ENOENT", "no such file or directory");
+    let refused = ("EACCES", "permission denied");
+    let no_memory = ("ENOMEM", "not enough memory");
+    match system {
+        PathStyle::Posix => match number? {
+            2 => Some(missing),
+            7 => Some(("E2BIG", "argument list too long")),
+            8 => Some(("ENOEXEC", "unknown error")),
+            12 => Some(no_memory),
+            13 => Some(refused),
+            20 => Some(("ENOTDIR", "not a directory")),
+            26 => Some(("ETXTBSY", "text file is busy")),
+            _ => None,
+        },
+        PathStyle::Windows => match kind {
+            // ERROR_DIRECTORY, a working folder that is not there, is NotADirectory.
+            ErrorKind::NotFound | ErrorKind::NotADirectory => Some(missing),
+            ErrorKind::PermissionDenied => Some(refused),
+            ErrorKind::OutOfMemory => Some(no_memory),
+            // Rust itself, with no number, refuses a path that ends in a separator: it names a folder.
+            ErrorKind::InvalidInput
+                if number.is_none() && program.ends_with(|c| system.separates(c)) =>
+            {
+                Some(refused)
+            }
+            _ => None,
+        },
     }
 }
 
 /// Bun's message for a program that could not be started: a bare name not on the PATH is
 /// "Executable not found in $PATH"; any other failure names the code, its description and the
-/// program, as `posix_spawn` reports it.
+/// program, as `posix_spawn` reports it. An error with no such code is told in the system's words.
 pub fn spawn_failure(program: &str, error: &std::io::Error) -> String {
-    if error.kind() == ErrorKind::NotFound && !program.contains('/') {
-        return format!("Executable not found in $PATH: \"{program}\"");
+    worded(HERE, program, error.kind(), error.raw_os_error()).unwrap_or_else(|| error.to_string())
+}
+
+/// [`spawn_failure`] for an error of this kind and number on `system`; nothing without a code.
+fn worded(
+    system: PathStyle,
+    program: &str,
+    kind: ErrorKind,
+    number: Option<i32>,
+) -> Option<String> {
+    let code = code_of(system, program, kind, number);
+    let missing = kind == ErrorKind::NotFound || code.is_some_and(|(code, _)| code == "ENOENT");
+    if missing && !program.contains(|c| system.separates(c)) {
+        return Some(format!("Executable not found in $PATH: \"{program}\""));
     }
-    match code_of(error) {
-        Some((code, description)) => format!("{code}: {description}, posix_spawn '{program}'"),
-        None => error.to_string(),
-    }
+    let (code, description) = code?;
+    Some(format!("{code}: {description}, posix_spawn '{program}'"))
 }
 
 /// Programs that stand in for a tool and record the folder each start of them runs in.
@@ -228,6 +263,46 @@ mod tests {
             failure("code-graph-no-such-program"),
             "Executable not found in $PATH: \"code-graph-no-such-program\""
         );
+    }
+
+    #[test]
+    fn a_failed_start_is_worded_alike_by_each_systems_own_errors() {
+        use ErrorKind::*;
+        use PathStyle::{Posix, Windows};
+        let missing = "ENOENT: no such file or directory";
+        let refused = "EACCES: permission denied";
+        let no_memory = "ENOMEM: not enough memory";
+        // The numbers are WinError.h's and errno.h's.
+        for (system, program, kind, number, words) in [
+            (Posix, "/gone/tool", NotFound, Some(2), missing),
+            (Windows, r"C:\gone\tool", NotFound, Some(2), missing),
+            (Windows, r"C:\gone\tool", NotFound, Some(3), missing),
+            (Windows, "/gone/tool", NotFound, Some(3), missing),
+            (Windows, r"C:\gone\tool", NotADirectory, Some(267), missing),
+            (Posix, "/a/folder/", PermissionDenied, Some(13), refused),
+            (Windows, r"C:\a\folder", PermissionDenied, Some(5), refused),
+            (Windows, r"C:\a\folder\", InvalidInput, None, refused),
+            (Posix, "/bin/tool", OutOfMemory, Some(12), no_memory),
+            (Windows, r"C:\bin\tool", OutOfMemory, Some(8), no_memory),
+        ] {
+            let expected = format!("{words}, posix_spawn '{program}'");
+            assert_eq!(worded(system, program, kind, number), Some(expected));
+            if let Some(number) = number.filter(|_| system == HERE) {
+                assert_eq!(std::io::Error::from_raw_os_error(number).kind(), kind);
+            }
+        }
+        let not_found = Some("Executable not found in $PATH: \"tool\"".to_string());
+        assert_eq!(worded(Posix, "tool", NotFound, Some(2)), not_found);
+        assert_eq!(worded(Windows, "tool", NotFound, None), not_found);
+        // A number of one system says nothing on the other, and other bad input is not a folder.
+        for (system, program, kind, number) in [
+            (Posix, "/bin/tool", Other, Some(267)),
+            (Windows, r"C:\bin\tool", Other, Some(26)),
+            (Windows, r"C:\bin\tool", InvalidInput, None),
+            (Windows, r"C:\a\folder\", InvalidInput, Some(87)),
+        ] {
+            assert_eq!(worded(system, program, kind, number), None);
+        }
     }
 
     // Unix only: `/bin/tool` has no drive, and Windows separates a search path's folders with `;`.
