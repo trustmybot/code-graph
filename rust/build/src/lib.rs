@@ -14,6 +14,7 @@ use code_graph_linguist::{
     AttributeValue, Attributes, GITATTRIBUTES, GitAttributes, HEURISTICS_CONSIDER, attribute_flag,
     linguist, utf16_prefix,
 };
+use code_graph_tools::ProcessEnv;
 use git_source::{TreeEntry, has_no_commit, list_tree, read_blobs, resolve_commit};
 use languages::{file_languages, module_of_languages, reading_module, unread_language};
 use regex::Regex;
@@ -153,6 +154,7 @@ fn reason_of(
 
 /// `commitAttributes`: the Linguist attributes the `.gitattributes` files of a commit's tree give.
 pub(crate) fn commit_attributes(
+    env: &ProcessEnv,
     repo_dir: &str,
     tree: &[TreeEntry],
 ) -> Result<GitAttributes, String> {
@@ -164,7 +166,7 @@ pub(crate) fn commit_attributes(
         return GitAttributes::new(&[]);
     }
     let blobs: Vec<&str> = files.iter().map(|e| e.blob.as_str()).collect();
-    let texts = read_blobs(repo_dir, &blobs)?;
+    let texts = read_blobs(env, repo_dir, &blobs)?;
     let found: Vec<(String, String)> = files
         .iter()
         .filter_map(|e| texts.get(&e.blob).map(|t| (e.path.clone(), t.clone())))
@@ -174,12 +176,16 @@ pub(crate) fn commit_attributes(
 
 /// The files of `reference` (HEAD when `None`) in the repository at `repo_dir`, in the tree's
 /// order, as the build chooses them. Refused when the ref names no commit, except for HEAD in a
-/// repository with no commit yet, which has no files.
-pub fn file_choice(repo_dir: &str, reference: Option<&str>) -> Result<CommitChoice, String> {
+/// repository with no commit yet, which has no files. git runs with the environment `env`.
+pub fn file_choice(
+    env: &ProcessEnv,
+    repo_dir: &str,
+    reference: Option<&str>,
+) -> Result<CommitChoice, String> {
     let table = linguist()?;
-    let commit = match resolve_commit(repo_dir, reference.unwrap_or("HEAD")) {
+    let commit = match resolve_commit(env, repo_dir, reference.unwrap_or("HEAD")) {
         Some(commit) => commit,
-        None if reference.is_none() && has_no_commit(repo_dir) => {
+        None if reference.is_none() && has_no_commit(env, repo_dir) => {
             return Ok(CommitChoice {
                 commit: None,
                 files: Vec::new(),
@@ -192,8 +198,8 @@ pub fn file_choice(repo_dir: &str, reference: Option<&str>) -> Result<CommitChoi
             ));
         }
     };
-    let tree = list_tree(repo_dir, &commit)?;
-    let attributes = commit_attributes(repo_dir, &tree)?;
+    let tree = list_tree(env, repo_dir, &commit)?;
+    let attributes = commit_attributes(env, repo_dir, &tree)?;
 
     // A file whose name does not decide its language waits for its text, read for all at once.
     let mut waiting: HashSet<&str> = HashSet::new();
@@ -218,7 +224,7 @@ pub fn file_choice(repo_dir: &str, reference: Option<&str>) -> Result<CommitChoi
         }
     }
     let blobs: Vec<&str> = waiting.iter().copied().collect();
-    let texts = read_blobs(repo_dir, &blobs)?;
+    let texts = read_blobs(env, repo_dir, &blobs)?;
 
     let mut files = Vec::new();
     for (entry, known) in tree.iter().zip(first) {
@@ -279,7 +285,7 @@ pub fn file_choice(repo_dir: &str, reference: Option<&str>) -> Result<CommitChoi
 
 #[cfg(test)]
 mod tests {
-    use super::{file_choice, left_out_rule};
+    use super::{ProcessEnv, file_choice, left_out_rule};
     use code_graph_linguist::{AttributeValue, Attributes};
     use std::process::Command;
 
@@ -325,13 +331,13 @@ mod tests {
         std::fs::create_dir_all(dir.join("src")).unwrap();
         git(&dir, &["init", "-q"]);
         let repo = dir.to_str().unwrap();
-        let empty = file_choice(repo, None).unwrap();
+        let empty = file_choice(&ProcessEnv::now(), repo, None).unwrap();
         assert_eq!(empty.commit, None);
         std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
         std::fs::write(dir.join("run"), "#!/usr/bin/env python3\nprint(1)\n").unwrap();
         git(&dir, &["add", "."]);
         git(&dir, &["commit", "-q", "-m", "c"]);
-        let choice = file_choice(repo, None).unwrap();
+        let choice = file_choice(&ProcessEnv::now(), repo, None).unwrap();
         let modules: Vec<_> = choice
             .files
             .iter()
@@ -341,7 +347,9 @@ mod tests {
             modules,
             [("run", Some("python")), ("src/main.rs", Some("rust"))]
         );
-        let error = file_choice(repo, Some("nope")).err().unwrap();
+        let error = file_choice(&ProcessEnv::now(), repo, Some("nope"))
+            .err()
+            .unwrap();
         assert_eq!(error, format!("nope names no commit in {repo}"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

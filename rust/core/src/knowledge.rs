@@ -7,6 +7,7 @@ use crate::handle::GraphRef;
 use code_graph_build::git_source::lazy_commit_reader;
 use code_graph_knowledge as knowledge;
 use code_graph_read::areas::{SymbolAreas, SymbolAt};
+use code_graph_tools::ProcessEnv;
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
@@ -59,7 +60,7 @@ pub fn recheck_areas(db: GraphRef, commit: String, program: Option<String>) -> R
 /// `recheckConcepts(db, { repoDir, commit })` on the graph `db`.
 #[napi(js_name = "recheckConcepts")]
 pub fn recheck_concepts(db: GraphRef, repo_dir: String, commit: String) -> Result<()> {
-    let mut read = lazy_commit_reader(&repo_dir, &commit);
+    let mut read = lazy_commit_reader(&ProcessEnv::now(), &repo_dir, &commit);
     in_transaction(&db, |db| {
         let layer = knowledge::checked_layer(db)?;
         knowledge::recheck_concepts(db, &layer, &commit, &mut read)
@@ -246,7 +247,7 @@ pub fn upsert_concept(
 ) -> Result<String> {
     let input: knowledge::concepts::ConceptInput =
         input_of(&input, "{ name, kind, body, anchors, designPage? }")?;
-    let mut read = lazy_commit_reader(&repo_dir, &commit);
+    let mut read = lazy_commit_reader(&ProcessEnv::now(), &repo_dir, &commit);
     let answer = db.write(open, |db| {
         knowledge::concepts::upsert_concept(db, &actor, &input, &commit, &mut read).map_err(failure)
     })?;
@@ -276,10 +277,11 @@ pub fn import_knowledge(
     repo_dir: String,
 ) -> Result<String> {
     use knowledge::transfer::{ImportAnswer, import_knowledge, parse_knowledge};
+    let env = ProcessEnv::now();
     let answer = match parse_knowledge(&text) {
         Ok(declared) => db.write(open, |db| {
             import_knowledge(db, &actor, &declared, |commit: &str| {
-                lazy_commit_reader(&repo_dir, commit)
+                lazy_commit_reader(&env, &repo_dir, commit)
             })
             .map_err(failure)
         })?,

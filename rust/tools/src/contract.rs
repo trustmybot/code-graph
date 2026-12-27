@@ -285,7 +285,7 @@ pub trait LanguageTool: Sync {
     ) -> BuiltWith;
     /// The program code-graph builds to run the tool with the copy found; None for a tool that
     /// needs none, or a copy that does not say what it would build. It builds nothing.
-    fn helper(&self, _found: &FoundCopy, _state_dir: &str) -> Option<BuiltHelper> {
+    fn helper(&self, _found: &FoundCopy, _places: &CopyPlaces) -> Option<BuiltHelper> {
         None
     }
 }

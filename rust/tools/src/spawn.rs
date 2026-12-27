@@ -4,7 +4,8 @@
 //! settings from the folder they start in, and the caller's is usually the repo being indexed. With
 //! no folder of its own to work in, such as a scratch copy, a program starts in the folder that
 //! holds it. A relative path is read against the caller's folder first, so it names the same file.
-//! Nor does a tool get the variable by which the caller's environment would choose its settings file.
+//! Nor does a tool get the variable by which the caller's environment would choose its settings file:
+//! the rest of the environment its call began with (environment.rs) is all it gets.
 //!
 //! A failed start is told in the words of the runtime the TypeScript half runs on: Bun's message for
 //! a failed `spawn` or `spawnSync`, which names the system's error code, its description and the
@@ -18,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use crate::environment::ProcessEnv;
 use crate::kit::{PATH_DELIMITER, SEP, on_path};
 use crate::lsp::{HERE, PathStyle};
 
@@ -75,16 +77,9 @@ fn absolute_search_path(search_path: &str) -> String {
         .join(&PATH_DELIMITER.to_string())
 }
 
-/// The process's search path.
-fn process_search_path() -> String {
-    std::env::var_os("PATH")
-        .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_default()
-}
-
 /// The file a start of `program` runs, absolute: a bare name is the first of that name on the
 /// search path, and stays bare when there is none.
-fn program_file(program: &str, search_path: &str) -> String {
+pub(crate) fn program_file(program: &str, search_path: &str) -> String {
     if program.contains(std::path::is_separator) {
         return absolute(program);
     }
@@ -95,9 +90,9 @@ fn program_file(program: &str, search_path: &str) -> String {
     on_path(program, &folders).map_or_else(|| program.to_string(), |file| absolute(&file))
 }
 
-/// The file a start of `program` runs, found on the process's search path when it is a bare name.
-pub fn program_path(program: &str) -> String {
-    program_file(program, &process_search_path())
+/// The file a start of `program` runs, found on `env`'s search path when it is a bare name.
+pub fn program_path(env: &ProcessEnv, program: &str) -> String {
+    program_file(program, env.search_path())
 }
 
 /// The folder that holds a file named by its absolute path; the root for a bare name.
@@ -117,24 +112,26 @@ pub fn set_search_path(command: &mut Command, search_path: &str) {
     }
 }
 
-/// A command that runs `program`, found on `search_path`, in `folder`, or in the program's own.
-pub fn command_on(program: &str, search_path: &str, folder: Option<&Path>) -> Command {
-    let file = program_file(program, search_path);
-    let mut command = Command::new(&file);
-    command.current_dir(folder.map_or_else(|| folder_of(&file), Path::to_path_buf));
+/// A command that runs `program` with the environment `env`, on whose PATH it is found, in
+/// `folder`, or in the program's own.
+pub fn command_on(env: &ProcessEnv, program: &str, folder: Option<&Path>) -> Command {
+    let mut command = env.command(program);
+    let own = || folder_of(&command.get_program().to_string_lossy());
+    let folder = folder.map_or_else(own, Path::to_path_buf);
+    command.current_dir(folder);
     command.env_remove(PYREFLY_CONFIG_VARIABLE);
-    set_search_path(&mut command, search_path);
+    set_search_path(&mut command, env.search_path());
     command
 }
 
-/// A command that runs `program` in `folder`.
-pub fn command_in(program: &str, folder: &Path) -> Command {
-    command_on(program, &process_search_path(), Some(folder))
+/// A command that runs `program` with the environment `env` in `folder`.
+pub fn command_in(env: &ProcessEnv, program: &str, folder: &Path) -> Command {
+    command_on(env, program, Some(folder))
 }
 
-/// A command that runs `program` in the folder that holds it.
-pub fn command_in_own_folder(program: &str) -> Command {
-    command_on(program, &process_search_path(), None)
+/// A command that runs `program` with the environment `env` in the folder that holds it.
+pub fn command_in_own_folder(env: &ProcessEnv, program: &str) -> Command {
+    command_on(env, program, None)
 }
 
 /// The code and description Bun gives a failed start, by the error's kind and the system's number.
@@ -327,32 +324,35 @@ mod tests {
         assert_eq!(program_file("no-such-program", "/bin"), "no-such-program");
         assert_eq!(folder_of("/bin/sh"), Path::new("/bin"));
         assert_eq!(folder_of("no-such-program"), Path::new("/"));
-        let command = command_on("sh", "/bin", None);
+        let env = ProcessEnv::from([("PATH".to_string(), "/bin".to_string())]);
+        let command = command_on(&env, "sh", None);
         assert_eq!(command.get_program(), "/bin/sh");
         assert_eq!(command.get_current_dir(), Some(Path::new("/bin")));
-        let command = command_on("sh", "/bin", Some(Path::new("/usr")));
+        let command = command_on(&env, "sh", Some(Path::new("/usr")));
         assert_eq!(command.get_current_dir(), Some(Path::new("/usr")));
     }
 
     #[test]
     fn every_way_to_start_a_tool_removes_the_variable_that_names_pyreflys_settings_file() {
         let folder = Path::new("/usr");
+        let env = ProcessEnv::from([
+            (PYREFLY_CONFIG_VARIABLE.to_string(), "/a.toml".to_string()),
+            ("OTHER".to_string(), "1".to_string()),
+        ]);
         for command in [
-            command_on("sh", "/bin", None),
-            command_in("sh", folder),
-            command_in_own_folder("sh"),
+            command_on(&env, "sh", None),
+            command_in(&env, "sh", folder),
+            command_in_own_folder(&env, "sh"),
         ] {
-            let removed = command
-                .get_envs()
-                .any(|(name, value)| name == PYREFLY_CONFIG_VARIABLE && value.is_none());
-            assert!(removed, "{command:?}");
+            let given: Vec<_> = command.get_envs().collect();
+            assert_eq!(given, [("OTHER".as_ref(), Some("1".as_ref()))]);
         }
     }
 
     #[test]
     fn a_start_in_its_own_folder_that_fails_is_worded_alike() {
         let words = |program: &str| {
-            let error = command_in_own_folder(program)
+            let error = command_in_own_folder(&ProcessEnv::now(), program)
                 .output()
                 .expect_err("the program does not start");
             spawn_failure(program, &error)
@@ -420,7 +420,12 @@ mod tests {
             let mut open = std::fs::OpenOptions::new();
             open.append(true).open(&tool.program).unwrap()
         };
-        let start = || output_of(&mut command_in_own_folder(&tool.program));
+        let start = || {
+            output_of(&mut command_in_own_folder(
+                &ProcessEnv::now(),
+                &tool.program,
+            ))
+        };
         let held = hold();
         let Err(error) = start() else {
             eprintln!("skipped: this system starts a program that is open for writing");

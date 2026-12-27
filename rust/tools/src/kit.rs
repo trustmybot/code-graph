@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::environment::ProcessEnv;
 use crate::lsp::{HERE, PathStyle};
 
 /// The name of the code-graph command, as its messages name it.
@@ -31,6 +32,10 @@ pub struct CopyPlaces {
     /// on PATH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
+    /// The environment of the call these places are for, which its programs start with; no part of
+    /// their JSON. Places made without one take the process's as it is then.
+    #[serde(skip)]
+    pub env: ProcessEnv,
 }
 
 /// The separator of a search path's folders, as Node's `path.delimiter`.
@@ -138,8 +143,11 @@ pub fn tools_folder(state_dir: &str) -> String {
 /// Where a program keeps its machine-wide state: for the code-graph command, the folder
 /// STATE_DIR_ENV names when set; else one folder per program under XDG_STATE_HOME (or
 /// ~/.local/state), or under LOCALAPPDATA on Windows.
-pub fn program_state_dir(name: &str, env: &HashMap<String, String>, platform: &str) -> String {
-    let set = |key: &str| env.get(key).filter(|value| !value.is_empty()).cloned();
+pub fn program_state_dir(name: &str, env: &ProcessEnv, platform: &str) -> String {
+    let set = |key: &str| {
+        let value = env.named().get(key);
+        value.filter(|value| !value.is_empty()).cloned()
+    };
     if name == PROGRAM_NAME
         && let Some(named) = set(STATE_DIR_ENV)
     {
@@ -148,7 +156,7 @@ pub fn program_state_dir(name: &str, env: &HashMap<String, String>, platform: &s
     let home = set("HOME")
         .or_else(|| set("USERPROFILE"))
         .unwrap_or_else(|| {
-            std::env::home_dir()
+            env.home_dir()
                 .map(|dir| dir.to_string_lossy().into_owned())
                 .unwrap_or_default()
         });
@@ -202,13 +210,14 @@ fn home_folder(style: PathStyle, env: &HashMap<String, String>) -> Option<&Strin
     named.find(|home| !home.is_empty())
 }
 
-/// The machine's places now: its PATH and the state folder of the program `program`.
-pub fn machine_places(env: &HashMap<String, String>, program: &str) -> CopyPlaces {
+/// The machine's places as `env` names them: its PATH and the state folder of the program `program`.
+pub fn machine_places(env: &ProcessEnv, program: &str) -> CopyPlaces {
     CopyPlaces {
-        search_path: variable(HERE, env, "PATH").cloned().unwrap_or_default(),
+        search_path: env.search_path().to_string(),
         state_dir: program_state_dir(program, env, platform()),
         program: Some(program.to_string()),
-        home: home_folder(HERE, env).cloned(),
+        home: home_folder(HERE, env.named()).cloned(),
+        env: env.clone(),
     }
 }
 
@@ -369,11 +378,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn state_dir_follows_the_variable_only_for_code_graph() {
-        let env: HashMap<String, String> = [
+        let env = ProcessEnv::from([
             (STATE_DIR_ENV.to_string(), "/moved".to_string()),
             ("HOME".to_string(), "/home/u".to_string()),
-        ]
-        .into();
+        ]);
         assert_eq!(program_state_dir(PROGRAM_NAME, &env, "linux"), "/moved");
         assert_eq!(
             program_state_dir("acme", &env, "linux"),

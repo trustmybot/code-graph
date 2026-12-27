@@ -9,6 +9,7 @@
 //!
 //! No language tool works in a state folder that is inside the repo being indexed, or that another
 //! user can write to; `ScratchPlace::open` says why, and the build uses name-based resolution.
+use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, PROGRAM_NAME, STATE_DIR_ENV};
 use crate::lsp::HERE;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
@@ -29,6 +30,7 @@ pub struct ScratchPlace {
     repo_dir: Option<PathBuf>,
     /// What a note calls the way to move the state folder; empty for a host, which sets its own.
     moved_with: String,
+    env: ProcessEnv,
 }
 
 impl ScratchPlace {
@@ -51,6 +53,11 @@ impl ScratchPlace {
             .err()
     }
 
+    /// The environment of the places' call, for the programs run in the scratch folders.
+    pub fn env(&self) -> &ProcessEnv {
+        &self.env
+    }
+
     /// The place in the state folder of `places`, not checked yet.
     fn of(places: &CopyPlaces, repo_dir: Option<&Path>) -> Result<ScratchPlace, String> {
         let state_dir = &places.state_dir;
@@ -66,6 +73,7 @@ impl ScratchPlace {
                 None | Some(PROGRAM_NAME) => format!(" with {STATE_DIR_ENV}"),
                 Some(_) => String::new(),
             },
+            env: places.env.clone(),
         })
     }
 

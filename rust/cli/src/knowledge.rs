@@ -4,7 +4,7 @@ use crate::args::{self, Parsed, text};
 use crate::build_setup::ignore_graph_folder;
 use crate::commands::{Fail, Out};
 use crate::declare::actor;
-use crate::repo::{self, OnDamage};
+use crate::repo::{self, Here, OnDamage};
 use crate::usage;
 use code_graph_build::database::open_graph_db;
 use code_graph_build::git_source::lazy_commit_reader;
@@ -13,6 +13,7 @@ use code_graph_knowledge::transfer::{
     parse_knowledge, refusal_in_new_graph,
 };
 use code_graph_read::{Graph, GraphError, js_json};
+use code_graph_tools::ProcessEnv;
 use rusqlite::TransactionBehavior;
 use serde::Serialize;
 use serde_json::json;
@@ -22,15 +23,15 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// `code-graph knowledge export` and `code-graph knowledge import`.
-pub fn knowledge(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+pub fn knowledge(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = args::parse(args, &[text("out")]).map_err(Fail::Usage)?;
     if values.flag("help") {
         return Ok(vec![usage::KNOWLEDGE_USAGE.to_string()]);
     }
     let words: Vec<&str> = values.positionals.iter().map(String::as_str).collect();
     match words.as_slice() {
-        ["export"] => export(&values, cwd),
-        ["import", file] if values.text("out").is_none() => import(file, &values, cwd),
+        ["export"] => export(&values, here),
+        ["import", file] if values.text("out").is_none() => import(file, &values, here),
         ["import", _] => Err(Fail::Usage("import takes no --out".into())),
         ["import", ..] => Err(Fail::Usage("import takes one file".into())),
         ["export", ..] => Err(Fail::Usage(
@@ -45,10 +46,10 @@ fn json_text(value: &impl Serialize) -> Result<String, Fail> {
     Ok(js_json::stringify_indented(&value, "  "))
 }
 
-fn export(values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
+fn export(values: &Parsed, here: &Here) -> Result<Out, Fail> {
     let name_repo = values.text("repo").is_some();
-    let top = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
-    let file = repo::graph_file(&top);
+    let top = repo::repo_top(here, values.text("repo")).map_err(Fail::Failure)?;
+    let file = repo::graph_file(&here.env, &top);
     if !Path::new(&file).exists() {
         return Err(Fail::Failure(format!(
             "no code graph of {top} yet, so nothing is declared in one; {} builds it",
@@ -58,7 +59,7 @@ fn export(values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
     // Standard output under a file's name takes the text alone, as with no `--out`.
     let out = values
         .text("out")
-        .map(|out| repo::resolve(cwd, out))
+        .map(|out| repo::resolve(&here.cwd, out))
         .filter(|out| descriptor(Path::new(out)).as_deref() != Some("1"));
     if let Some(out) = &out
         && is_graph_file(Path::new(out), Path::new(&file))
@@ -281,23 +282,23 @@ fn permissions_like(there: &fs::Metadata, _file: &File) -> io::Result<fs::Permis
     Ok(there.permissions())
 }
 
-fn import(file: &str, values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
+fn import(file: &str, values: &Parsed, here: &Here) -> Result<Out, Fail> {
     let name_repo = values.text("repo").is_some();
-    let top = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
-    let from = repo::resolve(cwd, file);
+    let top = repo::repo_top(here, values.text("repo")).map_err(Fail::Failure)?;
+    let from = repo::resolve(&here.cwd, file);
     let text = fs::read_to_string(&from)
         .map_err(|error| Fail::Failure(format!("could not read {from}: {error}")))?;
     let refused =
         |reason: String| Fail::Failure(format!("nothing was imported from {from}: {reason}"));
     // Before the graph is opened, which makes one where there is none.
     let knowledge = parse_knowledge(&text).map_err(refused)?;
-    let graph = repo::graph_file(&top);
+    let graph = repo::graph_file(&here.env, &top);
     if !Path::new(&graph).exists()
         && let Some(reason) = refusal_in_new_graph(&knowledge)
     {
         return Err(refused(reason));
     }
-    let imported = import_into(&graph, &top, &knowledge, &from)
+    let imported = import_into(&here.env, &graph, &top, &knowledge, &from)
         .map_err(|fail| fail.with_damage_advice(OnDamage::Export, &graph, &top, name_repo))?;
     if values.flag("json") {
         return Ok(vec![json_text(&imported)?]);
@@ -309,6 +310,7 @@ fn import(file: &str, values: &Parsed, cwd: &Path) -> Result<Out, Fail> {
 /// Writes `knowledge` into the graph file `graph` of the repo `top`, made when there is none, in one
 /// transaction; a failure, after which nothing was written, names the file `from` they were read from.
 fn import_into(
+    env: &ProcessEnv,
     graph: &str,
     top: &str,
     knowledge: &Knowledge,
@@ -326,7 +328,7 @@ fn import_into(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(failure)?;
     let answer = import_knowledge(&writing, &actor(), knowledge, |commit: &str| {
-        lazy_commit_reader(top, commit)
+        lazy_commit_reader(env, top, commit)
     })
     .map_err(|error| failed(error.into()))?;
     let imported = match answer {

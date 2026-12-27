@@ -12,6 +12,7 @@ use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
+use crate::environment::ProcessEnv;
 use crate::running::{RunningTool, mark_short, start};
 use crate::spawn::{command_in, spawn_failure};
 
@@ -110,20 +111,21 @@ fn read_message(reader: &mut impl BufRead) -> Option<Value> {
 }
 
 impl LanguageServer {
-    /// Starts the server `program` with `args` in the folder `cwd`, with the variables `env` over the
-    /// process's; its standard error is dropped.
+    /// Starts the server `program` with `args` in the folder `cwd`, with the variables `more` over
+    /// the environment `env`; its standard error is dropped.
     /// A program that does not start is an error in the words of the TypeScript half's runtime.
     pub fn start(
         name: &str,
         program: &str,
         args: &[String],
         cwd: &Path,
-        env: &[(&str, &str)],
+        env: &ProcessEnv,
+        more: &[(&str, &str)],
     ) -> Result<Self, String> {
-        let mut command = command_in(program, cwd);
+        let mut command = command_in(env, program, cwd);
         command
             .args(args)
-            .envs(env.iter().copied())
+            .envs(more.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -779,7 +781,15 @@ mod tests {
             body.len()
         );
         let args = ["-c".to_string(), script];
-        let mut server = LanguageServer::start("x", "/bin/sh", &args, Path::new("/"), &[]).unwrap();
+        let mut server = LanguageServer::start(
+            "x",
+            "/bin/sh",
+            &args,
+            Path::new("/"),
+            &ProcessEnv::now(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(server.request("first", json!({})), Ok(json!(7)));
         let why = server.request("second", json!({})).unwrap_err();
         assert!(why.starts_with("x stopped ("), "{why}");
@@ -801,7 +811,17 @@ mod tests {
         );
         let args = ["-c".to_string(), script];
         let requests: Vec<(&str, Value)> = (0..500).map(|_| ("ask", json!({}))).collect();
-        let start = || LanguageServer::start("x", "/bin/sh", &args, Path::new("/"), &[]).unwrap();
+        let start = || {
+            LanguageServer::start(
+                "x",
+                "/bin/sh",
+                &args,
+                Path::new("/"),
+                &ProcessEnv::now(),
+                &[],
+            )
+            .unwrap()
+        };
         let mut server = start();
         let answers = server.request_each(&requests, 64);
         assert_eq!(answers[1], Some(Ok(json!(7))));
@@ -840,8 +860,15 @@ mod tests {
                 body.len()
             );
             let args = ["-c".to_string(), script];
-            let mut server =
-                LanguageServer::start("x", "/bin/sh", &args, Path::new("/"), &[]).unwrap();
+            let mut server = LanguageServer::start(
+                "x",
+                "/bin/sh",
+                &args,
+                Path::new("/"),
+                &ProcessEnv::now(),
+                &[],
+            )
+            .unwrap();
             let limit = Duration::from_secs(5);
             let told = server.open(&file_uri(path), "cpp", "", limit, path);
             assert_eq!(told, Ok(vec![json!(7)]), "{uri}");
@@ -851,8 +878,14 @@ mod tests {
 
     #[test]
     fn a_server_that_does_not_start_is_worded_as_bun_words_it() {
-        let Err(why) = LanguageServer::start("x", "/nowhere/server", &[], Path::new("/"), &[])
-        else {
+        let Err(why) = LanguageServer::start(
+            "x",
+            "/nowhere/server",
+            &[],
+            Path::new("/"),
+            &ProcessEnv::now(),
+            &[],
+        ) else {
             panic!("no server starts");
         };
         assert_eq!(

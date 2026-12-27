@@ -10,6 +10,7 @@ use crate::git_source::lazy_commit_reader;
 use crate::id::new_id;
 use code_graph_knowledge::{RecheckError, checked_layer, recheck_areas, recheck_concepts};
 use code_graph_read::{GraphError, PROGRAM_NAME, newer_graph_refusal, open_read_only};
+use code_graph_tools::ProcessEnv;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::collections::HashSet;
@@ -144,11 +145,11 @@ pub fn open_graph_db(file: &Path, program: &str) -> Result<Connection, GraphErro
 ///
 /// Any program but code-graph is a host: its open marks the file as a host's (`host_mark`), and
 /// does the re-check a first mark leaves due, reading `base`'s commit from the git repo at
-/// `repo_dir`. As code-graph, an older schema in a marked file is refused with the file untouched.
+/// `repo`, git run with the environment beside it. As code-graph, an older schema in a marked file is refused with the file untouched.
 pub fn open_graph_db_at(
     file: &Path,
     program: &str,
-    repo_dir: Option<&str>,
+    repo: Option<(&ProcessEnv, &str)>,
 ) -> Result<Connection, GraphError> {
     let shown = file.display().to_string();
     let failure = |error: rusqlite::Error| GraphError::of(format!("{shown}: {error}"), &error);
@@ -210,7 +211,7 @@ pub fn open_graph_db_at(
     db.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS.into()))
         .map_err(failure)?;
     if is_host {
-        recheck_if_due(&mut db, program, repo_dir).map_err(failure)?;
+        recheck_if_due(&mut db, program, repo).map_err(failure)?;
     }
     Ok(db)
 }
@@ -274,18 +275,18 @@ fn seen_unwritten(file: &Path) -> rusqlite::Result<Option<(i64, bool)>> {
 }
 
 /// Does the re-check a first mark left due, if it still is, as `program`. It stays due, with every
-/// row as it was, when `base`'s commit cannot be read from `repo_dir` or another connection is
+/// row as it was, when `base`'s commit cannot be read from `repo` or another connection is
 /// writing the file: the host's next open or build of `base` does it then, and this open never waits.
 fn recheck_if_due(
     db: &mut Connection,
     program: &str,
-    repo_dir: Option<&str>,
+    repo: Option<(&ProcessEnv, &str)>,
 ) -> rusqlite::Result<()> {
     if !host_mark::recheck_is_due(db)? {
         return Ok(());
     }
     db.busy_timeout(Duration::ZERO)?;
-    let rechecked = recheck_against_base(db, program, repo_dir);
+    let rechecked = recheck_against_base(db, program, repo);
     db.busy_timeout(Duration::from_millis(BUSY_TIMEOUT_MS.into()))?;
     match rechecked {
         Ok(()) | Err(RecheckError::Git(_)) => Ok(()),
@@ -302,7 +303,7 @@ fn recheck_if_due(
 fn recheck_against_base(
     db: &mut Connection,
     program: &str,
-    repo_dir: Option<&str>,
+    repo: Option<(&ProcessEnv, &str)>,
 ) -> Result<(), RecheckError> {
     let checking = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     // Read again under the write lock: another open or build may have done it meanwhile.
@@ -310,7 +311,7 @@ fn recheck_against_base(
         return Ok(());
     }
     if let Some(base) = layer_row(&checking, BASE_LAYER)? {
-        let mut commit_file = repo_dir.map(|dir| lazy_commit_reader(dir, &base.commit_sha));
+        let mut commit_file = repo.map(|(env, dir)| lazy_commit_reader(env, dir, &base.commit_sha));
         let mut read = |path: &str| match &mut commit_file {
             Some(read) => read(path),
             None => Err("no repo was given to read the commit from".to_string()),
@@ -331,7 +332,7 @@ fn recheck_against_base(
 pub fn recheck_against_current(
     db: &mut Connection,
     program: &str,
-    repo_dir: &str,
+    (env, repo_dir): (&ProcessEnv, &str),
     layer: &str,
     commit: &str,
 ) -> Result<(), GraphError> {
@@ -346,7 +347,7 @@ pub fn recheck_against_current(
     }
     let checking = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if due(&checking)? {
-        let mut read = lazy_commit_reader(repo_dir, commit);
+        let mut read = lazy_commit_reader(env, repo_dir, commit);
         recheck_concepts(&checking, layer, commit, &mut read)?;
         recheck_areas(&checking, layer, commit, Some(program))?;
         refresh_built_at(&checking, layer)?;
@@ -1223,8 +1224,9 @@ mod tests {
         .unwrap();
         drop(db);
         let nowhere = file.with_file_name("no-repo");
-        for repo_dir in [None, nowhere.to_str()] {
-            let db = open_graph_db_at(&file, HOST, repo_dir).unwrap();
+        let env = ProcessEnv::now();
+        for repo in [None, nowhere.to_str().map(|dir| (&env, dir))] {
+            let db = open_graph_db_at(&file, HOST, repo).unwrap();
             assert!(host_mark::recheck_is_due(&db).unwrap());
             // The anchor's mark, written before the page is read, is undone with the rest.
             let present: i64 = db

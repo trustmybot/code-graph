@@ -27,6 +27,7 @@ use crate::contract::{
     ProgramCopy, ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput,
     ToolRelease, ToolSink,
 };
+use crate::environment::ProcessEnv;
 use crate::js_json;
 use crate::kit::{CopyPlaces, at_least, cwd, join, normalize, resolve, version_numbers};
 use crate::lsp::{HERE, LanguageServer, PathStyle, file_uri, standard_path, uri_path};
@@ -1122,6 +1123,7 @@ pub fn answer_calls(
     database: &Database,
     input: &ToolInput,
     program: &str,
+    env: &ProcessEnv,
     sink: &mut dyn ToolSink,
 ) -> Result<Vec<ToolAnswer>, String> {
     let dir = repo_dir.to_string_lossy();
@@ -1148,7 +1150,7 @@ pub fn answer_calls(
     let mut external = BTreeSet::new();
     let mut args = vec![format!("--compile-commands-dir={}", database.folder)];
     args.extend(CLANGD_FLAGS.iter().map(|f| (*f).to_string()));
-    let mut server = LanguageServer::start(CLANGD, program, &args, Path::new(&root), &[])?;
+    let mut server = LanguageServer::start(CLANGD, program, &args, Path::new(&root), env, &[])?;
     let mut progress = Progress::default();
     let asked = ask_all(
         &mut server,
@@ -1354,12 +1356,20 @@ struct OpenedClangd {
     repo_dir: std::path::PathBuf,
     database: Database,
     program: String,
+    env: ProcessEnv,
 }
 
 impl OpenedTool for OpenedClangd {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        answer_calls(&self.repo_dir, &self.database, input, &self.program, sink)
-            .map(Answered::Answers)
+        let answers = answer_calls(
+            &self.repo_dir,
+            &self.database,
+            input,
+            &self.program,
+            &self.env,
+            sink,
+        )?;
+        Ok(Answered::Answers(answers))
     }
 }
 
@@ -1372,12 +1382,13 @@ impl LanguageTool for ClangdTool {
         &self.copy
     }
 
-    fn open(&self, repo_dir: &Path, found: &FoundCopy, _places: &CopyPlaces) -> Opened {
+    fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
         match find_database(repo_dir) {
             Ok(database) => Opened::Tool(Box::new(OpenedClangd {
                 repo_dir: repo_dir.to_path_buf(),
                 database,
                 program: found.path.clone(),
+                env: places.env.clone(),
             })),
             Err(why) => Opened::Unavailable(why),
         }

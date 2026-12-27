@@ -29,13 +29,12 @@ use crate::contract::{
     Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
 };
+use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
 use crate::marked::{Lost, clip, failed_answer, run_marked};
 use crate::running;
 use crate::scratch::ScratchPlace;
-use crate::spawn::{
-    absolute, command_in, command_in_own_folder, program_path, set_search_path, spawn_failure,
-};
+use crate::spawn::{absolute, command_in, command_in_own_folder, program_path, spawn_failure};
 
 /// The helper's source, the very file the TypeScript adapter builds.
 pub const GOTYPES: &str = include_str!("../../../src/languages/go/gotypes.go");
@@ -242,9 +241,9 @@ fn dirname(path: &str) -> String {
 type GoEnv = HashMap<String, String>;
 
 /// The `go`'s environment as it reports it, or why it does not say.
-fn go_env(program: &str) -> Result<GoEnv, String> {
+fn go_env(process: &ProcessEnv, program: &str) -> Result<GoEnv, String> {
     let output = running::output_of(
-        command_in_own_folder(program)
+        command_in_own_folder(process, program)
             .args(["env", "-json"])
             .envs(HELPER_ENV),
     )
@@ -289,8 +288,9 @@ fn helper_of(env: &GoEnv, state_dir: &str) -> BuiltHelper {
 }
 
 /// The helper the `go` builds, and whether it is built; None when the `go` does not say what it is.
-pub fn go_helper(program: &str, state_dir: &str) -> Option<BuiltHelper> {
-    go_env(program).ok().map(|env| helper_of(&env, state_dir))
+pub fn go_helper(program: &str, places: &CopyPlaces) -> Option<BuiltHelper> {
+    let env = go_env(&places.env, program).ok()?;
+    Some(helper_of(&env, &places.state_dir))
 }
 
 /// Whether a folder, or the nearest folder above it that exists, takes a new folder.
@@ -325,31 +325,34 @@ pub(crate) fn new_folder(base: &Path, prefix: &str) -> Result<std::path::PathBuf
     ))
 }
 
-/// Builds the helper in `work` and moves it to `helper_path`.
-fn build_in(work: &Path, program: &str, env: &GoEnv, helper_path: &str) -> Result<(), String> {
+/// Builds the helper in `work` with the environment `process`, `env` being the `go`'s own report, and
+/// moves it to `helper_path`.
+fn build_in(
+    work: &Path,
+    program: &str,
+    process: &ProcessEnv,
+    env: &GoEnv,
+    helper_path: &str,
+) -> Result<(), String> {
     let io = |error: std::io::Error| error.to_string();
     std::fs::write(work.join(format!("{HELPER}.go")), GOTYPES).map_err(io)?;
     std::fs::write(work.join("go.mod"), BUILD_GO_MOD).map_err(io)?;
     // None of the user's Go settings; the user's build cache, and the `go`'s own root.
-    let user = std::env::vars_os()
-        .filter(|(name, _)| name.to_str().is_none_or(|name| !env.contains_key(name)));
     let out = work.join(file_name(HELPER));
     let get = |name: &str| env.get(name).cloned().unwrap_or_default();
-    let mut build = command_in(program, work);
+    let mut build = command_in(process, program, work);
+    for name in env.keys() {
+        build.env_remove(name);
+    }
     build
         .arg("build")
         .args(BUILD_FLAGS)
         .arg("-o")
         .arg(absolute(&out.to_string_lossy()))
         .arg(".")
-        .env_clear()
-        .envs(user)
         .envs(BUILD_ENV)
         .env("GOCACHE", get("GOCACHE"))
         .env("GOROOT", get("GOROOT"));
-    if let Some(path) = std::env::var_os("PATH") {
-        set_search_path(&mut build, &path.to_string_lossy());
-    }
     let run = running::output_of(&mut build);
     let failed = |why: String| format!("the Go helper could not be built: {why}");
     match run {
@@ -372,10 +375,11 @@ static BUILDING: Mutex<()> = Mutex::new(());
 
 /// The helper the `go` builds: built once, the first time it is asked for, in a folder of its own
 /// under a temporary name and moved into place; then each helper of another key is removed.
-pub fn built_helper(program: &str, state_dir: &str) -> Result<String, String> {
-    let env = go_env(program).map_err(|why| format!("the Go helper could not be built: {why}"))?;
+pub fn built_helper(program: &str, places: &CopyPlaces) -> Result<String, String> {
+    let env = go_env(&places.env, program)
+        .map_err(|why| format!("the Go helper could not be built: {why}"))?;
     let _building = BUILDING.lock().unwrap_or_else(PoisonError::into_inner);
-    let helper = helper_of(&env, state_dir);
+    let helper = helper_of(&env, &places.state_dir);
     if helper.built {
         return Ok(helper.path);
     }
@@ -383,7 +387,7 @@ pub fn built_helper(program: &str, state_dir: &str) -> Result<String, String> {
     let folder = path.parent().expect("the helper sits in its key's folder");
     std::fs::create_dir_all(folder).map_err(|error| error.to_string())?;
     let work = new_folder(folder, ".build-")?;
-    let built = build_in(&work, program, &env, &helper.path);
+    let built = build_in(&work, program, &places.env, &env, &helper.path);
     let _ = std::fs::remove_dir_all(&work);
     built?;
     let all = folder
@@ -544,8 +548,8 @@ fn run_in(
     scratch: &Path,
     repo_dir: &Path,
     input: &ToolInput,
-    program: &str,
-    helper: &str,
+    (program, helper): (&str, &str),
+    process: &ProcessEnv,
 ) -> Result<HelperOutput, String> {
     let (files, read) = (&input.files, input.read);
     let io = |error: std::io::Error| error.to_string();
@@ -575,9 +579,9 @@ fn run_in(
             }
         }
     }
-    let mut command = command_in(helper, scratch);
+    let mut command = command_in(process, helper, scratch);
     command
-        .arg(program_path(program))
+        .arg(program_path(process, program))
         .arg(&repo)
         .envs(HELPER_ENV);
     command.env_remove(OVERLAY_ENV);
@@ -603,7 +607,13 @@ pub fn run_helper(
     place: &ScratchPlace,
 ) -> Result<HelperOutput, String> {
     let scratch = place.make()?;
-    run_in(scratch.path(), repo_dir, input, program, helper)
+    run_in(
+        scratch.path(),
+        repo_dir,
+        input,
+        (program, helper),
+        place.env(),
+    )
 }
 
 /// A node of one file, by its index among all the input's nodes.
@@ -764,9 +774,9 @@ fn sums_of(folders: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<Str
 }
 
 /// Where the go command keeps the module cache, as `go env` reports it; None when it does not say.
-fn module_cache(program: &str) -> Option<String> {
+fn module_cache(process: &ProcessEnv, program: &str) -> Option<String> {
     let output = running::output_of(
-        command_in_own_folder(program)
+        command_in_own_folder(process, program)
             .args(["env", "GOMODCACHE"])
             .envs(HELPER_ENV),
     )
@@ -882,7 +892,7 @@ impl LanguageTool for GoTypeChecker {
             Ok(scratch) => scratch,
             Err(why) => return Opened::Unavailable(why),
         };
-        match built_helper(&found.path, &places.state_dir) {
+        match built_helper(&found.path, places) {
             Ok(helper) => Opened::Tool(Box::new(OpenedGo {
                 program: found.path.clone(),
                 helper,
@@ -906,7 +916,7 @@ impl LanguageTool for GoTypeChecker {
         if let Some(why) = ScratchPlace::inside_repo(places, repo_dir) {
             return Some(format!("scratch folders: {why}"));
         }
-        let env = match go_env(&found.path) {
+        let env = match go_env(&places.env, &found.path) {
             Ok(env) => env,
             Err(_) => return Some("go env: none".to_string()),
         };
@@ -951,7 +961,7 @@ impl LanguageTool for GoTypeChecker {
             return BuiltWith { packages: why };
         }
         let program = &found.path;
-        let cache = module_cache(program);
+        let cache = module_cache(&copy_places.env, program);
         let mut lines = vec![format!(
             "module cache: {}",
             cache.as_deref().unwrap_or("none")
@@ -971,7 +981,7 @@ impl LanguageTool for GoTypeChecker {
                 if held { "held" } else { "not held" }
             ));
         }
-        match go_env(program) {
+        match go_env(&copy_places.env, program) {
             Ok(env) => lines.extend(go_settings(&env)),
             Err(_) => lines.push("go env: none".to_string()),
         }
@@ -980,8 +990,8 @@ impl LanguageTool for GoTypeChecker {
         }
     }
 
-    fn helper(&self, found: &FoundCopy, state_dir: &str) -> Option<BuiltHelper> {
-        go_helper(&found.path, state_dir)
+    fn helper(&self, found: &FoundCopy, places: &CopyPlaces) -> Option<BuiltHelper> {
+        go_helper(&found.path, places)
     }
 }
 
@@ -1364,8 +1374,14 @@ mod tests {
             "go",
             r#"[ "$2" = -json ] && echo '{"GOROOT":"/go"}' || echo /cache"#,
         );
-        assert_eq!(go_env(&go.program).unwrap()["GOROOT"], "/go");
-        assert_eq!(module_cache(&go.program).as_deref(), Some("/cache"));
+        assert_eq!(
+            go_env(&ProcessEnv::now(), &go.program).unwrap()["GOROOT"],
+            "/go"
+        );
+        assert_eq!(
+            module_cache(&ProcessEnv::now(), &go.program).as_deref(),
+            Some("/cache")
+        );
         go.assert_started_in_own_folder(2);
     }
 }

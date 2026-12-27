@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::environment::ProcessEnv;
 use crate::go::files_inside;
 use crate::kit::normalize;
 use crate::python_env::package_folders;
@@ -54,8 +55,8 @@ fn folders_named(configs: &[(String, String)]) -> Vec<String> {
 
 /// The files git ignores in a folder of the repo, by their paths in the repo, links and repos inside it
 /// as one path each; none when git does not say.
-fn ignored_in(repo_dir: &Path, folder: &str) -> Vec<String> {
-    let mut git = command_in("git", repo_dir);
+fn ignored_in(env: &ProcessEnv, repo_dir: &Path, folder: &str) -> Vec<String> {
+    let mut git = command_in(env, "git", repo_dir);
     git.args(["--literal-pathspecs", "ls-files", "-z", "--others"])
         .args(["--ignored", "--exclude-standard", "--", folder]);
     let Some(said) = output_of(&mut git).ok().filter(|o| o.status.success()) else {
@@ -73,6 +74,7 @@ fn ignored_in(repo_dir: &Path, folder: &str) -> Vec<String> {
 /// settings files name that git ignores. `installed` are the environment's packages, which a tool is
 /// given where they are.
 pub(crate) fn lay_out(
+    env: &ProcessEnv,
     repo_dir: &Path,
     copy: &Path,
     configs: &[(String, String)],
@@ -101,7 +103,7 @@ pub(crate) fn lay_out(
             continue;
         }
         let mut files: Vec<(String, PathBuf)> = Vec::new();
-        for rel in ignored_in(&repo, &folder) {
+        for rel in ignored_in(env, &repo, &folder) {
             let path = repo.join(&rel);
             let is_plain = std::fs::symlink_metadata(&path).is_ok_and(|facts| facts.is_file());
             if is_plain {
@@ -229,15 +231,16 @@ mod tests {
         link("outside/far", "repo/libs/far");
         link("outside/far/__init__.py", "repo/libs/far.py");
         link("repo/libs", "repo/libs/round");
+        let env = ProcessEnv::now();
         let git = |args: &[&str]| {
-            let done = output_of(command_in("git", &at("repo")).args(args)).unwrap();
+            let done = output_of(command_in(&env, "git", &at("repo")).args(args)).unwrap();
             assert!(done.status.success(), "{done:?}");
         };
         git(&["init", "-q", "--template="]);
         file("copy/kept/of_commit.py");
         let settings = "site-package-path = [\"libs\", \"kept\", \"made\", \"gone\"]\n";
         let configs = [("pyrefly.toml".to_string(), settings.to_string())];
-        let laid = lay_out(&at("repo"), &at("copy"), &configs, &[]).unwrap();
+        let laid = lay_out(&env, &at("repo"), &at("copy"), &configs, &[]).unwrap();
         let mut found: Vec<&str> = laid.files.keys().map(String::as_str).collect();
         found.sort_unstable();
         let expected = [
@@ -256,7 +259,7 @@ mod tests {
         assert_eq!(laid.places, [on_disk("repo/libs"), on_disk("repo/gone")]);
         // The environment's own folder is given to a tool where it is.
         let installed = [on_disk("repo/libs")];
-        let again = lay_out(&at("repo"), &at("other"), &configs[..], &installed).unwrap();
+        let again = lay_out(&env, &at("repo"), &at("other"), &configs[..], &installed).unwrap();
         assert!(again.files.keys().all(|rel| rel.starts_with("kept/")));
     }
 }

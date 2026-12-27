@@ -255,8 +255,9 @@ let environmentGiven: string | null = null;
 /**
  * Gives the addon JavaScript's environment when it changed since the last call. On Bun,
  * `process.env` is a copy the C environment never sees, so the Rust code would read the
- * environment the process started with; on Node, `process.env` writes through by itself, and at once,
- * so a write made while an async build runs is not held back until it ends, as it is on Bun.
+ * environment the process started with; on Node, `process.env` writes through by itself. On both, a
+ * call copies the environment as it starts, so a write made while an async build runs reaches the
+ * next call and not the build.
  */
 function syncEnvironment(loaded: NativeAddon): void {
   if (process.versions.bun === undefined) return;

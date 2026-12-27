@@ -3,6 +3,7 @@
 //! TypeScript's. Each answer is JSON text in the key order of the TypeScript one.
 use code_graph_build::languages::{LANGUAGES, file_languages};
 use code_graph_linguist::{Attributes, GitAttributes, Linguist, LinguistTexts, linguist};
+use code_graph_tools::ProcessEnv;
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
 use serde::Serialize;
@@ -19,7 +20,8 @@ fn json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
 /// them: `{ commit, files: [{ path, size, languages, module, reason, vendored, generated, leftOut }] }`.
 #[napi(js_name = "fileChoice")]
 pub fn file_choice(repo: String, reference: Option<String>) -> Result<String> {
-    let choice = code_graph_build::file_choice(&repo, reference.as_deref()).map_err(failure)?;
+    let choice = code_graph_build::file_choice(&ProcessEnv::now(), &repo, reference.as_deref())
+        .map_err(failure)?;
     json(&choice)
 }
 

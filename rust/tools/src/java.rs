@@ -21,6 +21,7 @@ use crate::contract::{
     ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolField, ToolInput, ToolNode, ToolSink,
     UnresolvedReason,
 };
+use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::marked::{Lost, failed_answer, run_marked};
 use crate::scratch::ScratchPlace;
@@ -203,6 +204,7 @@ fn run_in(
     scratch: &Path,
     files: &[(String, String)],
     program: &str,
+    env: &ProcessEnv,
 ) -> Result<AdapterOutput, String> {
     let io = |error: std::io::Error| error.to_string();
     let repo = scratch.join("repo");
@@ -224,7 +226,7 @@ fn run_in(
     let adapter = scratch.join("adapter");
     std::fs::create_dir(&adapter).map_err(io)?;
     std::fs::write(adapter.join(ADAPTER_FILE), ADAPTER).map_err(io)?;
-    let mut command = command_in(program, &adapter);
+    let mut command = command_in(env, program, &adapter);
     command
         .arg(adapter.join(ADAPTER_FILE))
         .arg(&repo)
@@ -241,7 +243,7 @@ pub fn run_adapter(
     place: &ScratchPlace,
 ) -> Result<AdapterOutput, String> {
     let scratch = place.make()?;
-    run_in(scratch.path(), files, program)
+    run_in(scratch.path(), files, program, place.env())
 }
 
 /// A node of one file, by its index among all the input's nodes.

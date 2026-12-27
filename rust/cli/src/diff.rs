@@ -11,7 +11,7 @@
 use crate::args::{self, flag, text};
 use crate::build_setup::{TYPE_BASED, ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
-use crate::repo::{self, PROGRAM};
+use crate::repo::{self, Here, PROGRAM};
 use crate::usage;
 use code_graph_build::database::{
     DIFF_LAYER_PREFIX, diff_layer, drop_diff_layers, layer_row, open_graph_db, refresh_built_at,
@@ -28,7 +28,7 @@ use code_graph_read::diff::{
 };
 use code_graph_read::{Graph, GraphDiff, graph_diff, js_json};
 use code_graph_tools::room::room_for_both;
-use code_graph_tools::{CopyPlaces, machine_places};
+use code_graph_tools::{CopyPlaces, ProcessEnv, machine_places};
 use rusqlite::{Connection, TransactionBehavior};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -162,25 +162,29 @@ impl Side {
 
 /// How `revision` is named in the answer, what it is, and its commit: a commit object made for it
 /// when it is the index or the working folder, as `git_source` makes one.
-fn resolve(repo: &str, revision: &Revision) -> Result<(String, &'static str, String), Fail> {
+fn resolve(
+    env: &ProcessEnv,
+    repo: &str,
+    revision: &Revision,
+) -> Result<(String, &'static str, String), Fail> {
     let commit_of = |reference: &str| {
-        resolve_commit(repo, reference)
+        resolve_commit(env, repo, reference)
             .ok_or_else(|| Fail::Failure(format!("{reference} names no commit in {repo}")))
     };
     Ok(match revision {
         Revision::Commit(reference) => (reference.clone(), "commit", commit_of(reference)?),
         Revision::MergeBase(a, b) => {
             let (a_commit, b_commit) = (commit_of(a)?, commit_of(b)?);
-            let base = merge_base(repo, &a_commit, &b_commit)
+            let base = merge_base(env, repo, &a_commit, &b_commit)
                 .ok_or_else(|| Fail::Failure(format!("{a} and {b} have no merge base")))?;
             (format!("the merge base of {a} and {b}"), "commit", base)
         }
         Revision::Index => {
-            let commit = index_commit(repo).map_err(Fail::Failure)?;
+            let commit = index_commit(env, repo).map_err(Fail::Failure)?;
             ("index".into(), "index", commit)
         }
         Revision::WorkingFolder => {
-            let commit = working_folder_commit(repo).map_err(Fail::Failure)?;
+            let commit = working_folder_commit(env, repo).map_err(Fail::Failure)?;
             ("working folder".into(), "working-folder", commit)
         }
     })
@@ -317,9 +321,13 @@ fn make_ready(
 }
 
 /// The text of each of `blobs` in `repo`, as `graph_diff` asks for them.
-fn blob_texts(repo: &str, blobs: &[String]) -> Result<HashMap<String, String>, String> {
+fn blob_texts(
+    env: &ProcessEnv,
+    repo: &str,
+    blobs: &[String],
+) -> Result<HashMap<String, String>, String> {
     let blobs: Vec<&str> = blobs.iter().map(String::as_str).collect();
-    read_blobs(repo, &blobs)
+    read_blobs(env, repo, &blobs)
 }
 
 /// The answer of the graph in `file` for the sides `base` and `candidate`, listing only the symbols
@@ -393,6 +401,7 @@ struct Run {
 /// sides' layers in the graph database `file` and reads the answer. A pathspec is read relative to
 /// `pathspec_folder`.
 fn run(
+    env: &ProcessEnv,
     repo: &str,
     file: &str,
     pathspec_folder: &str,
@@ -402,7 +411,7 @@ fn run(
     let reads_index = [&form.base, &form.candidate]
         .iter()
         .any(|side| matches!(side, Revision::Index | Revision::WorkingFolder));
-    if reads_index && has_no_commit(repo) {
+    if reads_index && has_no_commit(env, repo) {
         return Err(Fail::Failure(format!(
             "{repo} has no commit yet; the index and the working folder are compared against HEAD, so commit first"
         )));
@@ -414,7 +423,7 @@ fn run(
         .iter()
         .any(|side| matches!(side, Revision::Index));
     if index_side {
-        let unmerged = unmerged_paths(repo).map_err(Fail::Failure)?;
+        let unmerged = unmerged_paths(env, repo).map_err(Fail::Failure)?;
         if !unmerged.is_empty() {
             return Err(Fail::Failure(format!(
                 "the index of {repo} has unmerged paths, as in a merge conflict: {}; resolve them before comparing the index, or compare a commit against the working folder or two commits, such as diff HEAD, diff HEAD <commit> or diff <commit>...<commit>",
@@ -422,13 +431,14 @@ fn run(
             )));
         }
     }
-    let (base_ref, base_source, base_commit) = resolve(repo, &form.base)?;
-    let (candidate_ref, candidate_source, candidate_commit) = resolve(repo, &form.candidate)?;
+    let (base_ref, base_source, base_commit) = resolve(env, repo, &form.base)?;
+    let (candidate_ref, candidate_source, candidate_commit) = resolve(env, repo, &form.candidate)?;
     let listed = if form.paths.is_empty() {
         None
     } else {
         Some(
             changed_paths(
+                env,
                 pathspec_folder,
                 &base_commit,
                 &candidate_commit,
@@ -440,12 +450,11 @@ fn run(
     let mut db = open_graph_db(Path::new(file), PROGRAM)?;
     // Only the folder of the repo's own graph file is kept out of git, in a linked worktree its main
     // checkout's; a database named elsewhere is its owner's.
-    if file == repo::graph_file(repo) {
+    if file == repo::graph_file(env, repo) {
         ignore_graph_folder(file).map_err(Fail::Failure)?;
     }
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let places = machine_places(&env, PROGRAM);
-    let script = typescript_script(&env);
+    let places = machine_places(env, PROGRAM);
+    let script = typescript_script(env);
     let tools = Tools {
         repo,
         places: &places,
@@ -477,7 +486,7 @@ fn run(
                 candidate,
                 strategy,
                 listed.as_ref(),
-                &mut |blobs| blob_texts(repo, blobs),
+                &mut |blobs| blob_texts(env, repo, blobs),
             )
         },
     )?;
@@ -495,13 +504,14 @@ fn run(
 /// read relative to `pathspec_folder`, and gives the repo, each side, the strategy and what the
 /// candidate added, removed and changed.
 pub fn diff_json(
+    env: &ProcessEnv,
     repo: &str,
     file: &str,
     pathspec_folder: &str,
     form: &DiffForm,
     strategy: &str,
 ) -> Result<Value, Fail> {
-    let run = run(repo, file, pathspec_folder, form, strategy)?;
+    let run = run(env, repo, file, pathspec_folder, form, strategy)?;
     let mut object = Map::new();
     object.insert("repo".into(), Value::String(run.repo));
     object.insert("base".into(), run.base.json());
@@ -555,7 +565,7 @@ fn refuse_other_options(args: &[String]) -> Result<(), Fail> {
 }
 
 /// `diffCommand(args)`.
-pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+pub fn diff(args: &[String], here: &Here) -> Result<Out, Fail> {
     let (options, paths) = match args.iter().position(|arg| arg == "--") {
         Some(at) => (&args[..at], &args[at + 1..]),
         None => (args, &[][..]),
@@ -573,17 +583,17 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     )
     .map_err(Fail::Usage)?;
     let strategy = strategy_of(values.text("strategy"))?;
-    let repo = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
+    let repo = repo::repo_top(here, values.text("repo")).map_err(Fail::Failure)?;
     // git reads a pathspec relative to the folder it runs in: the current one when it is in the repo.
-    let in_repo = repo::repo_top(cwd, None).is_ok_and(|top| top == repo);
+    let in_repo = repo::repo_top(here, None).is_ok_and(|top| top == repo);
     let pathspec_folder = if in_repo {
-        cwd.to_string_lossy().into_owned()
+        here.cwd.to_string_lossy().into_owned()
     } else {
         repo.clone()
     };
-    let file = repo::graph_file(&repo);
+    let file = repo::graph_file(&here.env, &repo);
     if values.flag("json") {
-        let answer = diff_json(&repo, &file, &pathspec_folder, &form, &strategy)?;
+        let answer = diff_json(&here.env, &repo, &file, &pathspec_folder, &form, &strategy)?;
         return Ok(vec![js_json::stringify_indented(&answer, "  ")]);
     }
     let Run {
@@ -591,7 +601,7 @@ pub fn diff(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         candidate,
         answer,
         ..
-    } = run(&repo, &file, &pathspec_folder, &form, &strategy)?;
+    } = run(&here.env, &repo, &file, &pathspec_folder, &form, &strategy)?;
     let mut out = vec![format!(
         "{} -> {}: {} added, {} removed, {} changed",
         base.text(),
@@ -756,9 +766,8 @@ mod tests {
     use code_graph_build::git_source::resolve_commit;
     use code_graph_build::layer::{BuildOptions, build_layer};
     use code_graph_read::GraphDiff;
-    use code_graph_tools::{CopyPlaces, machine_places};
+    use code_graph_tools::{CopyPlaces, ProcessEnv, machine_places};
     use rusqlite::Connection;
-    use std::collections::HashMap;
     use std::path::Path;
     use std::process::Command;
 
@@ -815,9 +824,9 @@ mod tests {
                 .unwrap()
                 .to_string_lossy()
                 .into_owned();
-            let file = repo::graph_file(&repo);
+            let file = repo::graph_file(&ProcessEnv::now(), &repo);
             let db = open_graph_db(Path::new(&file), PROGRAM).unwrap();
-            let env: HashMap<String, String> = std::env::vars().collect();
+            let env = ProcessEnv::now();
             Fixture {
                 _folder: folder,
                 repo,
@@ -837,7 +846,7 @@ mod tests {
         }
 
         fn side(&self, reference: &str) -> Side {
-            let commit = resolve_commit(&self.repo, reference).unwrap();
+            let commit = resolve_commit(&ProcessEnv::now(), &self.repo, reference).unwrap();
             Side {
                 reference: reference.to_string(),
                 source: "commit",
@@ -895,7 +904,7 @@ mod tests {
                         candidate,
                         NAME_BASED,
                         None,
-                        &mut |blobs| blob_texts(&self.repo, blobs),
+                        &mut |blobs| blob_texts(&ProcessEnv::now(), &self.repo, blobs),
                     )
                 },
             )
@@ -927,7 +936,7 @@ mod tests {
     impl OtherProgram {
         /// Builds `layer` at the commit `reference` names, replacing what it held.
         fn build(&mut self, layer: &str, reference: &str) {
-            let commit = resolve_commit(&self.repo, reference).unwrap();
+            let commit = resolve_commit(&ProcessEnv::now(), &self.repo, reference).unwrap();
             build_layer(
                 &mut self.db,
                 &self.repo,
@@ -1078,7 +1087,7 @@ mod tests {
             &mut |blobs| {
                 other.build("base", "HEAD~2");
                 built = true;
-                blob_texts(&fixture.repo, blobs)
+                blob_texts(&ProcessEnv::now(), &fixture.repo, blobs)
             },
         );
         let answer = answered(answer.map(|answer| answer.expect("both layers held their commits")));

@@ -95,14 +95,12 @@ pub fn tool_rows(
                     version: Some(found.version.clone()),
                     path: Some(found.path.clone()),
                     note: found.note.clone(),
-                    helper: tool
-                        .helper(&found, &places.state_dir)
-                        .map(|helper| RowHelper {
-                            name: helper.name,
-                            built: helper.built,
-                            built_by: helper.built_by,
-                            path: helper.path,
-                        }),
+                    helper: tool.helper(&found, places).map(|helper| RowHelper {
+                        name: helper.name,
+                        built: helper.built,
+                        built_by: helper.built_by,
+                        path: helper.path,
+                    }),
                 },
             }),
         })

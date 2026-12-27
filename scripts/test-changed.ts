@@ -41,7 +41,7 @@ const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "impo
 export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build": ["native/build", "native/graph-db", "cli/checkout-layers"],
   "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
-  "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
+  "rust/build/src/git_source": ["native/call-environment", "native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice", "stylesheet-selectors"],
   "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "sql-call-site", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
@@ -60,6 +60,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/tools.json": ["mcp/server", ...SAVED_TOOL_LIST],
 
   "rust/core": ["package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
+  "rust/core/src/build": ["native/call-environment", "package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
   "rust/core/src/handle": ["native/graph-database", "graph-read-only"],
   "rust/core/src/knowledge": ["native/knowledge-writes", "native/rest-knowledge", "knowledge-transfer"],
 
@@ -152,6 +153,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run", "native/language-tools"],
   "rust/tools/src/clangd": ["c-tool", "native/c-cpp-tools", "cpp-may-edges"],
+  "rust/tools/src/environment": ["native/call-environment", "native/build-installs", "tool-cannot-run"],
   "rust/tools/src/go": [...GO_TOOL, "native/go-tools", "helper-failures"],
   "rust/tools/src/java": [...JAVA_TOOL, "native/java-tools", "helper-failures"],
   "rust/tools/src/lsp": ["c-tool", "native/c-cpp-tools", "native/ty-tool", "native/language-tools"],

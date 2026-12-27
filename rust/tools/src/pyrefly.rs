@@ -30,6 +30,7 @@ use crate::contract::{
     ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease,
     ToolSink, UnresolvedReason,
 };
+use crate::environment::ProcessEnv;
 use crate::go::folders_of;
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::lsp::{HERE, PathStyle};
@@ -1700,6 +1701,7 @@ fn settings_not_taken(stderr: &str, roots: [&Path; 2]) -> Vec<String> {
 /// arguments, before it can say so itself.
 fn drop_folders_not_taken(
     configs: &mut [SettingsFile],
+    env: &ProcessEnv,
     program: &str,
     repo: &Path,
     own: &Path,
@@ -1710,7 +1712,7 @@ fn drop_folders_not_taken(
         return Ok(());
     }
     let output = output_of(
-        command_in(program, repo)
+        command_in(env, program, repo)
             .args(["dump-config", "--verbose", "--skip-interpreter-query", "--"])
             .args(python.iter().map(|(rel, _)| rel.as_str())),
     )
@@ -1749,6 +1751,7 @@ fn run_in(
         .map(|f| (f.rel.clone(), f.text.clone()))
         .collect();
     let ignored = lay_out(
+        place.env(),
         repo_dir,
         &repo,
         &texts,
@@ -1757,7 +1760,7 @@ fn run_in(
     // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
     // file in one is a second module, outside the repo.
     let own = repo.canonicalize().map_or_else(|_| repo.clone(), plain);
-    drop_folders_not_taken(&mut configs, program, &repo, &own, &python)?;
+    drop_folders_not_taken(&mut configs, place.env(), program, &repo, &own, &python)?;
     let projects: Vec<(&SettingsFile, Vec<String>)> = projects_of(&configs)
         .into_iter()
         .map(|settings| (settings, own_packages(&own, settings)))
@@ -1791,7 +1794,7 @@ fn run_in(
             environment_args.push(place);
         }
     }
-    let mut check = command_in(program, &repo);
+    let mut check = command_in(place.env(), program, &repo);
     check
         .arg("check")
         .arg("--report-pysa")
@@ -1996,7 +1999,7 @@ impl OpenedTool for OpenedPyrefly {
 impl OpenedPyrefly {
     /// Answers for files whose names all end in `.py`.
     fn answer_files(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let modules = PythonModules::chosen(PythonTool::Pyrefly)?;
+        let modules = PythonModules::chosen(PythonTool::Pyrefly, self.scratch.env())?;
         let mut checked = self.run(&input.files, input.read)?;
         checked.report.aliases = modules.aliases;
         if let Some(why) = &checked.no_environment {
@@ -2101,7 +2104,7 @@ impl LanguageTool for PyreflyTool {
         };
         Opened::Tool(Box::new(OpenedPyrefly {
             program: found.path.clone(),
-            environment: environment_of(repo_dir, &places.search_path),
+            environment: environment_of(repo_dir, places),
             scratch,
             repo_dir: repo_dir.to_path_buf(),
         }))
@@ -2119,11 +2122,12 @@ impl LanguageTool for PyreflyTool {
         if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
             return BuiltWith { packages: why };
         }
-        let version = output_of(command_in_own_folder(&found.path).arg("--version"))
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|v| !v.is_empty());
+        let version =
+            output_of(command_in_own_folder(&copy_places.env, &found.path).arg("--version"))
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|v| !v.is_empty());
         let mut lines = vec![
             format!("pyrefly: {}", version.as_deref().unwrap_or("none")),
             format!("check: {}", CHECK_SETTINGS.join(" ")),
@@ -2132,7 +2136,7 @@ impl LanguageTool for PyreflyTool {
                 "config: {}",
                 config_of(repo_dir).unwrap_or("none (Pyrefly's defaults)")
             ),
-            environment_of(repo_dir, &copy_places.search_path).describe(),
+            environment_of(repo_dir, copy_places).describe(),
         ];
         for place in places {
             lines.push(format!("site-packages {place}: {}", held_in(place)));

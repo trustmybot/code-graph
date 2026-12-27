@@ -8,7 +8,7 @@ use crate::repo::PROGRAM;
 use code_graph_build::database::open_graph_db;
 use code_graph_build::git_source::resolve_commit;
 use code_graph_build::layer::{BuildOptions, build_layer};
-use code_graph_tools::CopyPlaces;
+use code_graph_tools::{CopyPlaces, ProcessEnv};
 use rusqlite::Connection;
 use rusqlite::types::Value;
 use std::os::unix::fs::PermissionsExt;
@@ -124,7 +124,7 @@ impl Shop {
             room,
         };
         let side = |reference: &str| {
-            let commit = resolve_commit(&self.repo, reference).unwrap();
+            let commit = resolve_commit(&ProcessEnv::now(), &self.repo, reference).unwrap();
             Side {
                 reference: reference.to_string(),
                 source: "commit",
@@ -349,7 +349,7 @@ fn another_program_writes_the_graph_while_the_tools_run() {
     let shop = Shop::new("second-writer", ANSWER);
     let in_turn = {
         let mut db = shop.graph("in-turn");
-        let commit = resolve_commit(&shop.repo, "HEAD").unwrap();
+        let commit = resolve_commit(&ProcessEnv::now(), &shop.repo, "HEAD").unwrap();
         build_layer(
             &mut db,
             &shop.repo,
@@ -372,7 +372,7 @@ fn another_program_writes_the_graph_while_the_tools_run() {
             let mut other = shop.graph("at-once");
             // A write that had to wait for the diff would fail at once instead.
             other.pragma_update(None, "busy_timeout", 0).unwrap();
-            let commit = resolve_commit(&shop.repo, "HEAD").unwrap();
+            let commit = resolve_commit(&ProcessEnv::now(), &shop.repo, "HEAD").unwrap();
             let options = BuildOptions::default();
             let written = build_layer(&mut other, &shop.repo, &commit, "base", &options);
             write(&shop.top.join("runs/go"), "");
