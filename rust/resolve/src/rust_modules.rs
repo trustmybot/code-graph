@@ -9,6 +9,7 @@
 mod crates;
 mod types;
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use code_graph_extract::contract::{ExtractedExport, ModuleItem};
@@ -202,6 +203,9 @@ struct Written {
     /// The folders of the packages.
     packages: HashSet<String>,
     crates: Crates,
+    /// What a module's path in a file is before the 2018 edition, where a `use` there starts at a name
+    /// of its scope (`ExtractedExport::FromRoot`).
+    from_root: HashMap<String, Vec<(String, Option<String>)>>,
     macro_callers: Vec<MacroCaller>,
 }
 
@@ -305,7 +309,8 @@ impl ModuleTree {
     /// when no file, or no one file, is that module. Where the lines written do not prove a root or
     /// a parent, it is the one the file's place gives.
     pub fn module_at(&self, from: &str, path: &str) -> Option<String> {
-        self.written.under(&self.by_lines).module_at(from, path)
+        let path = self.written.path_in(from, path)?;
+        self.written.under(&self.by_lines).module_at(from, &path)
     }
 
     /// The type `name` of the module at `path`, written in `from`, by its candidate's id; `path` may
@@ -401,6 +406,10 @@ impl Written {
                     } if exports.contains_key(&included_by(file, path)) => {
                         written.placed.insert(included_by(file, path));
                     }
+                    ExtractedExport::FromRoot { path, root } => {
+                        let of_file = written.from_root.entry(file.clone()).or_default();
+                        of_file.push((path.clone(), root.clone()));
+                    }
                     ExtractedExport::Included { path } => {
                         written.included.insert(included_by(file, path));
                     }
@@ -446,6 +455,26 @@ impl Written {
             }
             folder = above;
         }
+    }
+
+    /// The module path `path` of the file `from` in the edition of its package. Before 2018 a `use`
+    /// path starts at the crate's root, not at a name of its scope (The Edition Guide, "Path and
+    /// module system changes"). None when the file writes the path in ways that differ then.
+    fn path_in<'p>(&self, from: &str, path: &'p str) -> Option<Cow<'p, str>> {
+        let given = self.from_root.get(from).into_iter().flatten();
+        let mut found: BTreeSet<Option<String>> = BTreeSet::new();
+        for (module, root) in given {
+            let rest = path.strip_prefix(module.as_str());
+            if let Some(rest) = rest.filter(|r| r.is_empty() || r.starts_with("::")) {
+                found.insert(root.as_ref().map(|root| format!("{root}{rest}")));
+            }
+        }
+        if found.is_empty() || !self.crates.starts_at_root(&self.package_of(from)) {
+            return Some(Cow::Borrowed(path));
+        }
+        let mut found = found.into_iter();
+        let one = found.next().filter(|_| found.next().is_none())?;
+        one.map(Cow::Owned)
     }
 
     /// How Cargo builds `file` by its place in its package.
@@ -898,6 +927,7 @@ impl<'a> Reading<'a> {
     /// crates reaches two values. A module some builds leave out is proven where `from` is in it:
     /// no build has the one without the other.
     fn value_of(&self, from: &str, path: &str, name: &str) -> Option<u64> {
+        let path = self.written.path_in(from, path)?;
         let names = path.split("::").chain([name]).map(str::to_string);
         let mut ahead: Vec<String> = names.collect();
         ahead.reverse();
@@ -1013,6 +1043,7 @@ impl<'a> Reading<'a> {
                 ModuleItem::Used { source, original } => Some((source, original)),
                 _ => None,
             })?;
+            let source = self.written.path_in(&asked.file, source)?;
             asked.module.clear();
             asked.ahead.push(original.clone());
             asked.ahead.extend(source.rsplit("::").map(str::to_string));
@@ -1554,6 +1585,56 @@ mod tests {
         let at = |path: &str| tree.value_of("src/lib.rs", path, "X");
         assert_eq!(at("self"), None);
         assert_eq!(at("self::m"), None);
+    }
+
+    #[test]
+    fn a_use_path_of_the_2015_edition_starts_at_the_crates_root() {
+        let manifest = |edition: &str| format!("[package]\nname = \"p\"\n{edition}");
+        let (first, later) = (manifest(""), manifest("edition = \"2018\"\n"));
+        let read = |manifest: &str, text: &str| {
+            read_by_f(&[
+                ("Cargo.toml", manifest),
+                ("src/lib.rs", "mod rates; mod a; mod b;"),
+                ("src/rates.rs", "pub const K: u8 = 1;"),
+                ("src/a/mod.rs", text),
+                ("src/a/rates.rs", "pub const K: u8 = 2;"),
+                ("src/b.rs", "pub const K: u8 = 3;"),
+            ])
+        };
+        let (root, own) = (Some("src/rates.rs"), Some("src/a/rates.rs"));
+        for (text, in_2015, since) in [
+            ("mod rates; use rates::K; fn f() -> u8 { K }", root, own),
+            (
+                "mod rates; use rates as r; fn f() -> u8 { r::K }",
+                root,
+                own,
+            ),
+            // A path written out, and one that is no `use`, are the same in each edition.
+            (
+                "mod rates; use self::rates::K; fn f() -> u8 { K }",
+                own,
+                own,
+            ),
+            ("mod rates; fn f() -> u8 { rates::K }", own, own),
+            // Both ways in one file: which one a read goes by is not told.
+            (
+                "mod rates; use self::rates as own; use rates::K; fn f() -> u8 { K + own::K }",
+                None,
+                own,
+            ),
+            // The root has no module of the name.
+            (
+                "mod own { pub const K: u8 = 4; } use own::K; fn f() -> u8 { K }",
+                None,
+                Some("src/a/mod.rs"),
+            ),
+        ] {
+            assert_eq!(read(&first, text).as_deref(), in_2015, "2015: {text}");
+            assert_eq!(read(&later, text).as_deref(), since, "2018: {text}");
+        }
+        // With no manifest, and with one that has no package, the edition is not known.
+        let text = "mod rates; use rates::K; fn f() -> u8 { K }";
+        assert_eq!(read("[workspace]\n", text).as_deref(), own);
     }
 
     /// What `f` reads by its one edge, as the file of its target, in a project of these files: what

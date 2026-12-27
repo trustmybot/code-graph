@@ -2,7 +2,7 @@
 //! names its `use` declarations bring in and give again, and the trait each implementation is of.
 //! A path is written out from the file's own module, `self`, `super` or the crate's root, `crate`;
 //! the resolver finds the file that module is. A path into another crate is left out.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
 use tree_sitter::Node;
@@ -252,7 +252,7 @@ impl<'t> RustFile<'_, 't> {
                 if self.generic_around(at, first) {
                     return None;
                 }
-                self.full_path(at, &written, true, 0)?
+                self.full_path(at, &written, true)?
             }
             [] => return None,
         };
@@ -688,20 +688,62 @@ impl<'t> RustFile<'_, 't> {
         None
     }
 
-    /// A path written at `node`, from the file's own module or the crate's root. Its first name is
-    /// looked up as a type's is: a module declared beside it, or what a `use` brings in. None when
-    /// the scopes prove neither; `past_uses` as `module_among` reads it, which a value read alone asks,
-    /// and which leaves out a first name that some builds do not declare.
+    /// `followed` with what it says of the paths of an edition before 2018 written down.
     fn full_path(
         &mut self,
         node: Node<'t>,
         path: &[String],
         past_uses: bool,
+    ) -> Option<Vec<String>> {
+        let mut from_root = None;
+        let found = self.followed(node, path, past_uses, 0, &mut from_root)?;
+        match from_root {
+            Some((first, rest)) if rest < found.len() => {
+                let module = found[..found.len() - rest].join("::");
+                self.from_root.push((module, format!("crate::{first}")));
+            }
+            _ => self.not_from_root.push(found.join("::")),
+        }
+        Some(found)
+    }
+
+    /// The modules that a `use` of the file, before the 2018 edition, starts at the crate's root for.
+    pub(super) fn roots_given(&mut self) {
+        let mut roots: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (path, root) in std::mem::take(&mut self.from_root) {
+            roots.entry(path).or_default().insert(root);
+        }
+        let others = std::mem::take(&mut self.not_from_root);
+        for (path, given) in roots {
+            let below = format!("{path}::");
+            let is_other = others.iter().any(|o| *o == path || o.starts_with(&below));
+            let mut given = given.into_iter();
+            let root = given.next().filter(|_| !is_other && given.next().is_none());
+            self.out.export(ExtractedExport::FromRoot { path, root });
+        }
+    }
+
+    /// A path written at `node`, from the file's own module or the crate's root. Its first name is
+    /// looked up as a type's is: a module declared beside it, or what a `use` brings in. None when
+    /// the scopes prove neither; `past_uses` as `module_among` reads it, which a value read alone asks,
+    /// and which leaves out a first name that some builds do not declare. `from_root` is then the
+    /// first name of the first `use` path on the way that starts at a name of its scope, with how many
+    /// names follow it, if one does: before the 2018 edition that name is one of the crate's root
+    /// (items/use-declarations.html#use-paths).
+    fn followed(
+        &mut self,
+        node: Node<'t>,
+        path: &[String],
+        past_uses: bool,
         steps: usize,
+        from_root: &mut Option<(String, usize)>,
     ) -> Option<Vec<String>> {
         let first = path.first()?;
         if KEYWORDS_OF_PATHS.contains(&first.as_str()) {
             return Some(from_own_module(path, modules_around(node, self.src)));
+        }
+        if node.kind() == "use_declaration" {
+            from_root.get_or_insert_with(|| (first.clone(), path.len() - 1));
         }
         let src = self.src;
         let bindings = self.bindings(node, first, Space::Types, false);
@@ -733,7 +775,7 @@ impl<'t> RustFile<'_, 't> {
                 if brought.path.first() == Some(first) {
                     return None;
                 }
-                self.full_path(declaration, &whole, past_uses, steps + 1)
+                self.followed(declaration, &whole, past_uses, steps + 1, from_root)
             }
             _ => None,
         }
@@ -806,7 +848,7 @@ impl<'t> RustFile<'_, 't> {
         if itself {
             return None;
         }
-        self.full_path(declaration, path, past_uses, 0)
+        self.full_path(declaration, path, past_uses)
     }
 
     /// What the implementation `item` of a trait for the type `of` gives: an edge from the type to
@@ -869,7 +911,7 @@ impl<'t> RustFile<'_, 't> {
                 ..edge
             });
         }
-        path = self.full_path(item, &path, false, 0)?;
+        path = self.full_path(item, &path, false)?;
         let name = path.pop()?;
         Some(ExtractedEdge {
             dst_name: name.clone(),
@@ -996,6 +1038,30 @@ mod tests {
                 "/self = ? *, Inside",
                 "color/Red = color.Red, Unproven",
                 "color/self = ? *, Everywhere",
+            ]
+        );
+    }
+
+    #[test]
+    fn self_is_the_type_of_its_implementation_or_none() {
+        let text = "#[cfg(unix)]\nstruct S(u8);\n#[cfg(not(unix))]\nstruct S(u16);\n#[cfg(unix)]\nimpl S { fn one() -> Self { Self(1) } }\n#[cfg(not(unix))]\nimpl S { fn two() -> Self { Self(1) } }\nimpl S { fn either() -> Self { Self(1) } }\n#[cfg(unix)]\nenum E { V(u8) }\n#[cfg(windows)]\nenum E { V(u8) }\n#[cfg(windows)]\nimpl E { fn three() -> Self { Self::V(1) } }\n";
+        let extraction = extract_rust("src/lib.rs", text).expect("parsed");
+        let calls = extraction.edges.iter().filter(|e| e.call == Some(1));
+        let made: Vec<(&str, Option<i64>)> = calls
+            .map(|e| {
+                let line = e
+                    .target
+                    .map(|row| extraction.symbols[row].start_line.into());
+                (extraction.symbols[e.src].qualified_name.as_str(), line)
+            })
+            .collect();
+        assert_eq!(
+            made,
+            [
+                ("S.one", Some(1)),
+                ("S.two", Some(3)),
+                ("S.either", None),
+                ("E.three", Some(12)),
             ]
         );
     }

@@ -820,6 +820,7 @@ impl Resolver {
                 | ExtractedExport::Placed { .. }
                 | ExtractedExport::Loads { .. }
                 | ExtractedExport::Macro { .. }
+                | ExtractedExport::FromRoot { .. }
                 | ExtractedExport::Included { .. }
                 | ExtractedExport::Header(_) => {
                     unreachable!("none exports a name by name")
@@ -976,6 +977,7 @@ impl Resolver {
                     | ExtractedExport::Placed { .. }
                     | ExtractedExport::Loads { .. }
                     | ExtractedExport::Macro { .. }
+                    | ExtractedExport::FromRoot { .. }
                     | ExtractedExport::Included { .. }
                     | ExtractedExport::Header(_) => {}
                 }

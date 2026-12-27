@@ -50,6 +50,7 @@ impl Reading<'_> {
     /// The modules at `path`, written in `from`: more than one when the file is in two crates. None
     /// when a step to one is not proven.
     fn modules_of(&self, from: &str, path: &str) -> Option<BTreeSet<Place>> {
+        let path = self.written.path_in(from, path)?;
         // The last name is the module's own, so that each one before it is looked up as a module.
         let names = path.split("::").chain([OWN_MODULE]).map(str::to_string);
         let mut ahead: Vec<String> = names.collect();

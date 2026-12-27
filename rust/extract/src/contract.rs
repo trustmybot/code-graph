@@ -499,6 +499,10 @@ pub enum ExtractedExport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         includes: Option<String>,
     },
+    /// A `use` of a Rust file starts at a name of its scope that stands for the module `path`, from the
+    /// file's own module. Before the 2018 edition that name is one of the crate's root, so the module
+    /// is `root` there: None where the file means `path` by another way to write it too.
+    FromRoot { path: String, root: Option<String> },
     /// A Rust file takes in the file at `path`, from its own folder, by an `include!` in any place.
     Included { path: String },
     /// What a C or C++ file, and each file that includes it, may name a type by.

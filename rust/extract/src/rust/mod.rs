@@ -604,6 +604,10 @@ struct RustFile<'a, 't> {
     uses: Vec<Node<'t>>,
     /// The uses of a type, each with the node that writes it, looked up then too.
     type_uses: Vec<(Node<'t>, usize)>,
+    /// The modules a `use` path starts at by a name of its scope, each with the path it has in an
+    /// edition before 2018, and the paths written in another way (`roots_given`).
+    from_root: Vec<(String, String)>,
+    not_from_root: Vec<String>,
     implementations: Vec<(Node<'t>, usize)>,
 }
 
@@ -621,6 +625,8 @@ impl<'a, 't> RustFile<'a, 't> {
             reads: Vec::new(),
             uses: Vec::new(),
             type_uses: Vec::new(),
+            from_root: Vec::new(),
+            not_from_root: Vec::new(),
             implementations: Vec::new(),
         }
     }
@@ -735,6 +741,7 @@ impl<'a, 't> RustFile<'a, 't> {
             self.use_given(declaration);
         }
         self.file_given(root);
+        self.roots_given();
     }
 
     /// Each declaration is its own symbol, by its place: two items of one name stay two.
@@ -773,12 +780,27 @@ impl<'a, 't> RustFile<'a, 't> {
         self.out.symbol(symbol, Some(key))
     }
 
-    /// The one type item of `name` the scope `holder` declares.
-    fn type_item_in(&self, holder: Node<'t>, name: &str) -> Option<Node<'t>> {
-        named(holder).into_iter().find(|c| {
-            (TYPE_ITEMS.contains(&c.kind()) || c.kind() == TRAIT_ITEM)
-                && field_text(*c, "name", self.src).as_deref() == Some(name)
-        })
+    /// The type item of the scope around it that the implementation `imp` is for, with whether it is
+    /// proven: the one of its name, or of several, as `cfg` writes them, the one that is there in each
+    /// build with the implementation. Where none or more than one is, the first, and no proof.
+    fn implemented_item(&self, imp: Node<'t>) -> Option<(Node<'t>, bool)> {
+        let written = impl_self(imp).filter(|s| s.kind() == "type_identifier")?;
+        let name = self.text(written);
+        let items: Vec<Node<'t>> = named(imp.parent()?)
+            .into_iter()
+            .filter(|c| {
+                (TYPE_ITEMS.contains(&c.kind()) || c.kind() == TRAIT_ITEM)
+                    && field_text(*c, "name", self.src).as_deref() == Some(name.as_str())
+            })
+            .collect();
+        if let [only] = items.as_slice() {
+            return Some((*only, true));
+        }
+        let mut there = items.iter().filter(|i| is_there_with(**i, imp, self.src));
+        match (there.next(), there.next()) {
+            (Some(one), None) => Some((*one, true)),
+            _ => items.first().map(|first| (*first, false)),
+        }
     }
 
     /// The name of a closure: the call it is passed to, else its line.
@@ -953,13 +975,8 @@ impl<'a, 't> RustFile<'a, 't> {
                 }
                 Some(s) => one_line(&self.text(s)),
             };
-            let declared = match (impl_self(node), node.parent()) {
-                (Some(s), Some(p)) if s.kind() == "type_identifier" => {
-                    self.type_item_in(p, &self.text(s))
-                }
-                _ => None,
-            };
-            let symbol = declared.and_then(|d| self.node_of.get(&d.id()).copied());
+            let declared = self.implemented_item(node);
+            let symbol = declared.and_then(|(d, _)| self.node_of.get(&d.id()).copied());
             if let Some(of) = symbol {
                 self.implementations.push((node, of));
             }
@@ -1224,21 +1241,16 @@ impl<'a, 't> RustFile<'a, 't> {
             .map(|item| (item, of_file))
     }
 
-    /// The type item of the file `Self` names around a node; `None` outside an implementation or
-    /// when the file does not declare its type.
+    /// The type item of the file `Self` names around a node; `None` outside an implementation, when
+    /// the file does not declare its type, or when it is not proven which of two it is for.
     fn self_item(&self, node: Node<'t>) -> Option<Node<'t>> {
         for n in ancestors(node) {
             if n.kind() == TRAIT_ITEM {
                 return None;
             }
             if n.kind() == IMPL_ITEM {
-                let s = impl_self(n)?;
-                let p = n.parent()?;
-                return if s.kind() == "type_identifier" {
-                    self.type_item_in(p, &self.text(s))
-                } else {
-                    None
-                };
+                let declared = self.implemented_item(n);
+                return declared.filter(|(_, is_proven)| *is_proven).map(|(d, _)| d);
             }
         }
         None
