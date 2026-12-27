@@ -1,0 +1,104 @@
+name: windows tests
+
+# The language tools on Windows: each one of type-based resolution indexes a small repo
+# (tests/unit/native/language-tools.test.ts), and the cargo tests of the crate that runs them. Only
+# release.yml calls it, on an rc or stable tag (docs/RELEASE.md, "What runs when").
+#
+# A run on Windows is rare, so one run shows everything: a step that fails stops no other, and the job
+# still fails. Each step that can hang has a time limit of its own, so it cannot use up the others'.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: windows-latest
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The runner's git writes CRLF line ends at checkout, which files compared or built in byte for
+      # byte must not have; and some paths of a build are longer than Windows' 260 characters.
+      - name: Keep line ends as committed, and allow long paths
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        if: "!cancelled()"
+        with:
+          bun-version: "1.4"
+      # The tools at native-tests.yml's versions, Rust with the runner's own rustup: the repo's Actions
+      # policy allows only GitHub-owned actions and oven-sh/setup-bun.
+      - name: Install the pinned Rust toolchain
+        if: "!cancelled()"
+        working-directory: rust
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Add rust-analyzer to the pinned toolchain, made the default
+        if: "!cancelled()"
+        working-directory: rust
+        run: |
+          toolchain="$(rustup show active-toolchain | cut -d' ' -f1)"
+          rustup component add rust-analyzer --toolchain "$toolchain"
+          rustup default "$toolchain"
+      - uses: actions/setup-java@v4
+        if: "!cancelled()"
+        with:
+          distribution: corretto
+          java-version: "27"
+      - uses: actions/setup-go@v5
+        if: "!cancelled()"
+        with:
+          go-version: "1.27"
+          cache: false
+      - uses: actions/setup-python@v5
+        if: "!cancelled()"
+        with:
+          python-version: "3.13"
+      - name: Install Pyrefly
+        if: "!cancelled()"
+        run: python -m pip install pyrefly==1.5.3
+      # clangd's own release, the one code-graph pins (rust/tools/src/clangd.rs), before the older one
+      # of the runner's LLVM on the PATH.
+      - name: Install clangd
+        if: "!cancelled()"
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o clangd.zip https://github.com/clangd/clangd/releases/download/23.1.0/clangd-windows-23.1.0.zip
+          echo "23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810 *clangd.zip" | sha256sum -c -
+          unzip -q clangd.zip
+          echo "$RUNNER_TEMP\\clangd_23.1.0\\bin" >> "$GITHUB_PATH"
+      # ty has no step: code-graph installs its own pinned copy when a build needs it. Each tool is
+      # asked, whichever of the others is missing.
+      - name: Print each tool's version
+        if: "!cancelled()"
+        run: |
+          failed=0
+          for tool in "git --version" "bun --version" "node --version" "cargo --version" "rust-analyzer --version" "javac -version" "go version" "python --version" "pyrefly --version" "clangd --version"; do
+            echo "== $tool ($(command -v "${tool%% *}"))"
+            $tool || failed=1
+          done
+          exit $failed
+      - run: bun install --frozen-lockfile
+        if: "!cancelled()"
+      # The addon and the command, built as build-packages.yml builds them for a release.
+      - run: bun scripts/build-package.ts win32-x64-msvc
+        if: "!cancelled()"
+        timeout-minutes: 40
+      # Eight tests, each stopped after two and a half minutes.
+      - run: bun test tests/unit/native/language-tools.test.ts
+        if: "!cancelled()"
+        timeout-minutes: 25
+        env:
+          # Where code-graph installs a tool the machine has none of: outside the user's temporary
+          # folder, which Windows names by a short 8.3 name here.
+          CODE_GRAPH_STATE_DIR: ${{ runner.temp }}\code-graph-state
+      - run: cargo test --locked --no-fail-fast -p code-graph-tools
+        if: "!cancelled()"
+        working-directory: rust
+        timeout-minutes: 25
