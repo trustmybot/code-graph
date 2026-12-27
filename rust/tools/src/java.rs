@@ -17,9 +17,9 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::contract::{
-    AccessAnswer, Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
-    ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolField, ToolInput, ToolNode, ToolSink,
-    UnresolvedReason,
+    AccessAnswer, Answered, BuiltWith, FoundCopy, LanguageTool, LeftOut, MayEdgeGroup, Opened,
+    OpenedTool, ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolField, ToolInput, ToolNode,
+    ToolSink, UnresolvedReason,
 };
 use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
@@ -198,28 +198,35 @@ fn version_in(report: &str) -> Option<String> {
     None
 }
 
-/// Writes the repo's Java files, but a module declaration, and the adapter under `scratch`, runs it
-/// and reads its answer.
-fn run_in(
-    scratch: &Path,
-    files: &[(String, String)],
-    program: &str,
-    env: &ProcessEnv,
-) -> Result<AdapterOutput, String> {
-    let io = |error: std::io::Error| error.to_string();
-    let repo = scratch.join("repo");
+/// Writes Java files, but a module declaration, under `folder`.
+fn write_files(folder: &Path, files: &[(String, String)]) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
     for (rel, text) in files {
         let base = rel.rsplit('/').next().unwrap_or(rel);
         if !rel.ends_with(".java") || base == MODULE_DECLARATION {
             continue;
         }
-        let file = Path::new(&join(&[&repo.to_string_lossy(), rel])).to_path_buf();
+        let file = Path::new(&join(&[&folder.to_string_lossy(), rel])).to_path_buf();
         if let Some(parent) = file.parent() {
-            std::fs::create_dir_all(parent).map_err(io)?;
+            std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&file, text).map_err(io)?;
+        std::fs::write(&file, text)?;
     }
-    std::fs::create_dir_all(&repo).map_err(io)?;
+    Ok(())
+}
+
+/// Writes the repo's Java files, those left out apart, and the adapter under `scratch`, runs it and
+/// reads its answer.
+fn run_in(
+    scratch: &Path,
+    files: &[(String, String)],
+    left_out: &[(String, String)],
+    program: &str,
+    env: &ProcessEnv,
+) -> Result<AdapterOutput, String> {
+    let io = |error: std::io::Error| error.to_string();
+    let repo = scratch.join("repo");
+    write_files(&repo, files).map_err(io)?;
     // The class path: an empty folder.
     let classes = scratch.join("classes");
     std::fs::create_dir(&classes).map_err(io)?;
@@ -231,19 +238,26 @@ fn run_in(
         .arg(adapter.join(ADAPTER_FILE))
         .arg(&repo)
         .arg(&classes);
+    if !left_out.is_empty() {
+        let apart = scratch.join("left-out");
+        write_files(&apart, left_out).map_err(io)?;
+        command.arg(&apart);
+    }
     let heard =
         run_marked(command, program).map_err(|why| format!("the javac adapter failed: {why}"))?;
     output_of(heard.lines, heard.ended)
 }
 
 /// Runs the adapter on the repo's Java files, written to a scratch folder, and returns its answer.
+/// `left_out` are those javac is not given, which the adapter reads the declared names of.
 pub fn run_adapter(
     files: &[(String, String)],
+    left_out: &[(String, String)],
     program: &str,
     place: &ScratchPlace,
 ) -> Result<AdapterOutput, String> {
     let scratch = place.make()?;
-    run_in(scratch.path(), files, program, place.env())
+    run_in(scratch.path(), files, left_out, program, place.env())
 }
 
 /// A node of one file, by its index among all the input's nodes.
@@ -419,7 +433,16 @@ struct OpenedJavac {
 
 impl OpenedTool for OpenedJavac {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String> {
-        let out = run_adapter(&input.files, &self.program, &self.scratch)?;
+        self.answer_beside(input, &|| Ok(Vec::new()), sink)
+    }
+
+    fn answer_beside(
+        &self,
+        input: &ToolInput,
+        left_out: &LeftOut,
+        sink: &mut dyn ToolSink,
+    ) -> Result<Answered, String> {
+        let out = run_adapter(&input.files, &left_out()?, &self.program, &self.scratch)?;
         let failed = out.calls.iter().filter_map(|c| {
             let error = c.error.as_deref()?;
             Some(((c.file.as_str(), c.pos, c.name.as_str()), error))

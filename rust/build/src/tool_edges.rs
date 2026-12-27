@@ -701,6 +701,25 @@ pub(crate) fn tool_edges(
                 files.push((e.path.clone(), text.clone()));
             }
         }
+        // The files of the tool's languages it is not given, as no parser reads them either.
+        let left_out = || -> Result<Vec<(String, String)>, String> {
+            let entries: Vec<_> = tree
+                .iter()
+                .filter(|e| e.size > MAX_PARSE_BYTES || too_deep.contains(e.path.as_str()))
+                .filter(|e| left_out_rule(&e.path, &no_attributes) != Some("node_modules/"))
+                .filter(|e| {
+                    let languages =
+                        file_languages(table, &e.path, None, &planned.attributes.of(&e.path));
+                    languages.iter().any(|name| names.contains(name.as_str()))
+                })
+                .collect();
+            let blobs: Vec<&str> = entries.iter().map(|e| e.blob.as_str()).collect();
+            let texts = crate::git_source::read_blobs(&places.env, repo_dir, &blobs)?;
+            Ok(entries
+                .iter()
+                .filter_map(|e| Some((e.path.clone(), texts.get(&e.blob)?.clone())))
+                .collect())
+        };
         let mut configs = planned.configs.clone();
         for e in &extra {
             if let Some(text) = texts.get(&e.blob) {
@@ -802,7 +821,7 @@ pub(crate) fn tool_edges(
             accesses: Vec::new(),
         };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            opened.answer(&input, &mut heard)
+            opened.answer_beside(&input, &left_out, &mut heard)
         }))
         .unwrap_or_else(|payload| Err(panic_message(payload.as_ref())));
         let Heard {
