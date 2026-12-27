@@ -695,7 +695,7 @@ fn may_constructions_out_of(
     let mut refs = Vec::new();
     for (class, line, edge, rule, candidates, may_copy) in written {
         for run in runs.get(&class).into_iter().flatten() {
-            // Nor does a constructor's own `this(…)` run itself.
+            // A proven run is a callee, and a constructor's own `this(…)` never runs itself.
             let of = run.one_of(may_copy);
             if candidates.is_none() && (of == 1 || run.constructor == row.id) {
                 continue;
