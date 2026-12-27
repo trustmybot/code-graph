@@ -110,6 +110,11 @@ jobs:
         shell: pwsh
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1
 
+  # The language tools and the crate that runs them on Windows (windows-tests.yml).
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows-tests.yml
+
   # The six platform packages, built by build-packages.yml, which uploads them for publish and
   # smoke-tests every one but darwin-arm64.
   build:
@@ -120,7 +125,7 @@ jobs:
 
   # Waits for every job but native-macos.
   publish:
-    needs: [version, test, native, install-windows, build]
+    needs: [version, test, native, install-windows, windows, build]
     runs-on: ubuntu-latest
     # contents for the GitHub release and the generate-notes API.
     permissions:

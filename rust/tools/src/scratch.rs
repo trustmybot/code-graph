@@ -10,6 +10,7 @@
 //! No language tool works in a state folder that is inside the repo being indexed, or that another
 //! user can write to; `ScratchPlace::open` says why, and the build uses name-based resolution.
 use crate::kit::{CopyPlaces, PROGRAM_NAME, STATE_DIR_ENV};
+use crate::lsp::HERE;
 use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -313,15 +314,12 @@ fn real_of(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// A real path as programs write it: on Windows, without the `\\?\` that `canonicalize` puts before
-/// a drive, which many programs do not read.
+/// it, which many programs do not read.
 pub(crate) fn plain(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    if let Some(rest) = path.to_str().and_then(|path| path.strip_prefix(r"\\?\"))
-        && rest.as_bytes().get(1) == Some(&b':')
-    {
-        return PathBuf::from(rest);
+    match path.to_str() {
+        Some(text) if cfg!(windows) => PathBuf::from(HERE.plain(text)),
+        _ => path,
     }
-    path
 }
 
 /// Refuses a folder for scratch folders that is a link or no folder, and one of another user's; the

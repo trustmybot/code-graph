@@ -28,6 +28,7 @@ use crate::contract::{
     ReleaseAsset, ToolCopy, ToolInput, ToolRelease, ToolSink,
 };
 use crate::kit::{self, CopyPlaces, at_least, join, version_numbers};
+use crate::lsp::{HERE, PathStyle};
 use crate::quoted::cut;
 use crate::running::output_of;
 use crate::scratch::{ScratchPlace, folder_to_ask_in};
@@ -332,7 +333,9 @@ fn toolchain_program(env: &Env, program: &str) -> String {
     if cfg!(windows) {
         names.insert(0, format!("{program}.exe"));
     }
-    let path = env.get("PATH").cloned().unwrap_or_default();
+    let path = kit::variable(HERE, env, "PATH")
+        .cloned()
+        .unwrap_or_default();
     for dir in path.split(kit::PATH_DELIMITER) {
         for name in &names {
             let file = join(&[dir, name]);
@@ -353,7 +356,7 @@ fn toolchain_program(env: &Env, program: &str) -> String {
 /// A command of the tool, run in `folder`, or in the program's own when none is given. Its
 /// environment is the process's, then TOOL_ENV, then `more`.
 fn command(program: &str, env: &Env, more: &[(&str, &str)], folder: Option<&Path>) -> Command {
-    let search_path = env.get("PATH").map(String::as_str);
+    let search_path = kit::variable(HERE, env, "PATH").map(String::as_str);
     let mut run = command_on(program, search_path.unwrap_or_default(), folder);
     run.env_clear()
         .envs(env)
@@ -530,22 +533,27 @@ static ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// The errors `rust-analyzer diagnostics` prints, in the files of the repo at `repo`.
-fn read_errors(stdout: &str, repo: &str, files: &HashMap<&str, Vec<u16>>) -> Vec<ReportedError> {
+fn read_errors(
+    style: PathStyle,
+    stdout: &str,
+    repo: &str,
+    files: &HashMap<&str, Vec<u16>>,
+) -> Vec<ReportedError> {
     let mut out = Vec::new();
     for line in stdout.split('\n') {
         let Some(m) = ERROR_LINE.captures(line) else {
             continue;
         };
-        let Some(rel) = m[1].strip_prefix(&format!("{repo}/")) else {
+        let Some(rel) = style.below(repo, &m[1]) else {
             continue;
         };
-        let Some(units) = files.get(rel) else {
+        let Some(units) = files.get(rel.as_str()) else {
             continue;
         };
         let starts = answers::line_starts(units);
         let n = |i: usize| m[i].parse::<usize>().unwrap_or(usize::MAX);
         out.push(ReportedError {
-            file: rel.to_string(),
+            file: rel,
             start: answers::offset_of(units, &starts, n(2), n(3), answers::ENCODING_UTF8),
             end: answers::offset_of(units, &starts, n(4), n(5), answers::ENCODING_UTF8),
         });
@@ -721,7 +729,10 @@ pub fn run_rust_analyzer(
             continue;
         }
         let bytes = std::fs::read(&index).map_err(|e| e.to_string())?;
-        let documents = read_scip(&bytes)?;
+        let mut documents = read_scip(&bytes)?;
+        for document in &mut documents {
+            document.path = HERE.slashed(&document.path);
+        }
         // It exits with an error when it reports one; its report ends with this line.
         let diagnostics = output_of(
             command(program, env, &more, Some(&cwd))
@@ -750,6 +761,7 @@ pub fn run_rust_analyzer(
         out.workspaces.push((root.clone(), documents));
         if let Ok(run) = &diagnostics {
             out.errors.extend(read_errors(
+                HERE,
                 &String::from_utf8_lossy(&run.stdout),
                 &repo_text,
                 &units,
@@ -974,6 +986,25 @@ mod tests {
     }
 
     #[test]
+    fn an_error_in_a_windows_path_is_of_the_repos_file() {
+        let line = |file: &str| {
+            format!(
+                "at crate a, file {file}: Error RustcHardError(\"E0425\") from LineCol {{ line: 1, col: 0 }} to LineCol {{ line: 1, col: 2 }}: no such value\n"
+            )
+        };
+        let said = [r"C:\s\repo\src\a.rs", r"C:\s\repo2\src\a.rs"].map(line);
+        let files = [("src/a.rs", "//\nxy\n".encode_utf16().collect())].into();
+        assert_eq!(
+            read_errors(PathStyle::Windows, &said.concat(), r"C:\s\repo", &files),
+            [ReportedError {
+                file: "src/a.rs".to_string(),
+                start: 3,
+                end: 5,
+            }]
+        );
+    }
+
+    #[test]
     fn lock_files_name_registry_crates_and_git_packages() {
         let lock = [
             "version = 3",
@@ -1024,6 +1055,8 @@ mod tests {
         );
     }
 
+    // Unix only: it makes the exit status of a process a signal ended.
+    #[cfg(unix)]
     #[test]
     fn a_failure_reads_its_cause() {
         use std::os::unix::process::ExitStatusExt;
@@ -1048,6 +1081,8 @@ mod tests {
         assert_eq!(capped("é".repeat(600)).encode_utf16().count(), 500);
     }
 
+    // Unix only: a `Recorder` is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn rustc_is_asked_in_its_own_folder_with_no_state_folder_to_run_in() {
         let rustc = crate::spawn::recorder::Recorder::new("rustc", "echo 'rustc 1.92.0'");
@@ -1056,6 +1091,8 @@ mod tests {
         rustc.assert_started_in_own_folder(2);
     }
 
+    // Unix only: a `Recorder` is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_rustc_that_cannot_start_is_told_from_one_that_is_not_there() {
         let rustc = crate::spawn::recorder::Recorder::new("rustc-broken", "");
@@ -1104,10 +1141,13 @@ mod tests {
     }
 
     /// rustup's way to choose: the nearest `rust-toolchain` file, from the folder it starts in up.
+    #[cfg(unix)]
     const NEAREST_TOOLCHAIN: &str = r#"d=$PWD
 while [ ! -f "$d/rust-toolchain" ] && [ "$d" != "" ]; do d=${d%/*}; done
 v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
 
+    // Unix only: a `Recorder` is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn the_recorded_toolchain_is_the_one_the_run_uses() {
         let recorder = crate::spawn::recorder::Recorder::new;

@@ -48,9 +48,15 @@ export type CommitFiles = {
   lookedIn?: (dir: string) => void;
 };
 
+/**
+ * A path the compiler gives, as the system writes it: the compiler writes each with forward slashes,
+ * also on Windows. `system` is the system's `path`, given by a test alone.
+ */
+export const systemPath = (file: string, system: typeof path = path): string => (system.sep === "/" ? file : system.normalize(file));
+
 /** The installed packages' folder a path is in or is, the last one on its way down; null when it is in none. */
 function installedFolderOf(dir: string): string | null {
-  const parts = dir.split(path.sep);
+  const parts = systemPath(dir).split(path.sep);
   const at = parts.lastIndexOf(INSTALLED_DIR);
   return at < 0 ? null : parts.slice(0, at + 1).join(path.sep);
 }
@@ -60,10 +66,12 @@ type RepoPlace = { from: "commit"; rel: string } | { from: "disk" };
 /** Where a file the compiler asks for is read: the commit, the disk, or the library given. */
 type Place = RepoPlace | { from: "library"; name: string };
 
-function placeOf(root: string, file: string, installed: boolean): RepoPlace {
-  const prefix = root + path.sep;
+/** Where a file the compiler asks for is read, for the repo whose top is `root`. */
+export function placeOf(root: string, asked: string, installed: boolean, system: typeof path = path): RepoPlace {
+  const file = systemPath(asked, system);
+  const prefix = root + system.sep;
   if (file !== root && !file.startsWith(prefix)) return { from: "disk" };
-  const rel = path.relative(root, file).split(path.sep).join("/");
+  const rel = system.relative(root, file).split(system.sep).join("/");
   // A project's installed packages are not in git; they are read where the project installed them.
   if (installed && rel.split("/").includes(INSTALLED_DIR)) return { from: "disk" };
   return { from: "commit", rel };
@@ -110,7 +118,7 @@ export function commitHost(ts: TypeScriptModule, root: string, files: CommitFile
       const p = at(dir);
       if (p.from === "disk") return ts.sys.directoryExists(dir);
       if (p.from === "library") return false;
-      if (dir === root || dirs.has(p.rel)) return true;
+      if (systemPath(dir) === root || dirs.has(p.rel)) return true;
       // The installed packages' folder, which git does not hold.
       return files.installed && path.basename(dir) === INSTALLED_DIR && ts.sys.directoryExists(dir);
     },

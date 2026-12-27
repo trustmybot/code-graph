@@ -54,6 +54,11 @@ jobs:
           rustup-init -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           npm install -g bun@1.4
+      # The Windows runner's git writes CRLF line ends at checkout, and the package has files of the
+      # repo compiled into it.
+      - name: Keep line ends as committed
+        if: matrix.target == 'win32-x64-msvc'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
         if: matrix.container == ''

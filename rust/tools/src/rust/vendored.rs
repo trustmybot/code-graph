@@ -320,7 +320,9 @@ mod tests {
         }
 
         fn at(&self, path: &str) -> String {
-            self.own.0.join(path).to_string_lossy().into_owned()
+            let parts = path.split('/');
+            let path = parts.fold(self.own.0.clone(), |all, part| all.join(part));
+            path.to_string_lossy().into_owned()
         }
 
         fn vendored(&self, root: &str) -> Vendored {
@@ -380,7 +382,7 @@ replace-with = "round"
 runner = "evil"
 "#,
         );
-        let kept = places.at("repo/kept here");
+        let kept = quoted(&places.at("repo/kept here"));
         let expected = format!(
             r#"[source."crates-io"]
 replace-with = "mirror"
@@ -389,7 +391,7 @@ git = "https://far.test/far"
 replace-with = "kept"
 rev = "1"
 [source."kept"]
-directory = "{kept}"
+directory = {kept}
 [source."mirror"]
 registry = "https://mirror.test/index"
 replace-with = "kept"
@@ -468,9 +470,15 @@ replace-with = "kept"
         assert_eq!(crates.into_iter().collect::<Vec<_>>(), ["acorn-1.2.3"]);
         // A folder whose name only starts the same is another.
         let on_disk = places.written(".", &["deps-more/src/lib.rs"]).unwrap();
-        assert!(on_disk.contains(&places.at("repo/deps")), "{on_disk}");
+        assert!(
+            on_disk.contains(&quoted(&places.at("repo/deps"))),
+            "{on_disk}"
+        );
         let in_copy = places.written(".", &["deps/acorn/src/lib.rs"]).unwrap();
-        assert!(in_copy.contains(&places.at("copy/deps")), "{in_copy}");
+        assert!(
+            in_copy.contains(&quoted(&places.at("copy/deps"))),
+            "{in_copy}"
+        );
         let checksum = places.at("copy/deps/acorn/.cargo-checksum.json");
         assert_eq!(
             std::fs::read_to_string(checksum).unwrap(),

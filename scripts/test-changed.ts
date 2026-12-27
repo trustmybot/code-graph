@@ -150,11 +150,11 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/resolve/src/rust_modules": ["rust-type-uses", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
-  "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run"],
+  "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run", "native/language-tools"],
   "rust/tools/src/clangd": ["c-tool", "native/c-cpp-tools", "cpp-may-edges"],
   "rust/tools/src/go": [...GO_TOOL, "native/go-tools", "helper-failures"],
   "rust/tools/src/java": [...JAVA_TOOL, "native/java-tools", "helper-failures"],
-  "rust/tools/src/lsp": ["c-tool", "native/c-cpp-tools", "native/ty-tool"],
+  "rust/tools/src/lsp": ["c-tool", "native/c-cpp-tools", "native/ty-tool", "native/language-tools"],
   "rust/tools/src/marked": ["helper-failures", ...COMPILER_FAILURES],
   "rust/tools/src/pyrefly": PYTHON_TOOL,
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
