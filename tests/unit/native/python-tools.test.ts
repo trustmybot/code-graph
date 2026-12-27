@@ -209,8 +209,8 @@ describe("Pyrefly answers each call shape", () => {
     expect(onChild).toEqual({ nodes: ["app/shapes.py:step@26"] });
   });
 
-  test("a construction is the class, then the __init__ or __new__ written in the repo it runs; a dataclass, whose __init__ Pyrefly makes, is external", () => {
-    expect(answerFor(result, "Point")).toEqual({ state: "external" });
+  test("a construction is the class, then the __init__ or __new__ written in the repo it runs; a dataclass, whose __init__ Pyrefly makes, is the class alone", () => {
+    expect(read(result, answerFor(result, "Point"))).toEqual({ nodes: [expect.stringMatching(/^app\/shapes\.py:Point@\d+$/)] });
     expect(read(result, answerFor(result, "Made"))).toEqual({ nodes: ["app/shapes.py:Made@35", "app/shapes.py:__new__@36"] });
     expect(read(result, answerFor(result, "Plain"))).toEqual({ nodes: ["app/shapes.py:Plain@40", "app/shapes.py:__init__@41"] });
   });
@@ -324,8 +324,8 @@ describe("a repo whose own settings ask for nothing", () => {
     expect(answersFor(result, "App").map((a) => read(result, a))).toEqual([{ nodes: ["app/made.py:App@7", `${init}@8`] }, { nodes: ["app/made.py:App@7", `${init}@8`] }]);
     expect(read(result, answerFor(result, "Task"))).toEqual({ nodes: ["app/made.py:Task@15", `${init}@16`] });
     expect(read(result, answerFor(result, "Named"))).toEqual({ nodes: ["app/made.py:Named@20", `${init}@16`] });
-    // Its __init__ is outside the repo.
-    expect(answerFor(result, "Bare")).toEqual({ state: "external" });
+    // Its __init__ is outside the repo: the class alone.
+    expect(read(result, answerFor(result, "Bare"))).toEqual({ nodes: [expect.stringMatching(/^app\/made\.py:Bare@\d+$/)] });
   });
 });
 
@@ -1200,7 +1200,12 @@ const MUST_PRECISION_FLOOR = 0.98;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 
-/** Each repo's runtime score with Pyrefly's answers, for the pooled one; `folders` are the repos' checkouts, in order. */
+/**
+ * Each repo's runtime score with Pyrefly's answers, for the pooled one. A must edge to a class the
+ * runtime cannot name, one whose construction runs no `__init__` or `__new__` of the repo, is not
+ * judged: the runtime sees such a construction start nothing of the repo, right or wrong. `folders` are the
+ * repos' checkouts, in order.
+ */
 async function pyreflyRuntimeScores(folders: string[]): Promise<{ repo: string; n: number; of: number; right: number; contradicted: number }[]> {
   const scores: { repo: string; n: number; of: number; right: number; contradicted: number }[] = [];
   for (const [i, repo] of RUNTIME_REPOS.entries()) {
@@ -1208,7 +1213,7 @@ async function pyreflyRuntimeScores(folders: string[]): Promise<{ repo: string; 
     const runtime = readRuntime(repo.name, repo.commit);
     if ("error" in runtime) throw new Error(runtime.error);
     const score = await withGraph(folder, repo.commit, { strategy: "type-based" }, (db) => scoreRuntime(db, runtime, languageTexts(folder, repo.commit, PYTHON_FILES)));
-    scores.push({ repo: repo.name, n: score.recall.n, of: score.recall.of, right: score.must.asJudged.right, contradicted: score.must.asJudged.contradicted });
+    scores.push({ repo: repo.name, n: score.recall.n, of: score.recall.of, right: score.must.asJudged.right, contradicted: score.must.asJudged.contradicted - score.must.withMay.notJudged.unnamedClass });
   }
   return scores;
 }

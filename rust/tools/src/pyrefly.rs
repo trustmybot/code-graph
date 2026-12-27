@@ -12,10 +12,9 @@
 //! - resolved, to each target in the repo, `call_targets` of kind `Function` or `Overrides` and the
 //!   `__init__` and `__new__` of a construction (`init_targets`, `new_targets`), as the one node of
 //!   the graph of its name, in its file, the innermost whose lines hold its definition's name; a
-//!   construction that runs an `__init__` or `__new__` written in the repo also reaches the class,
-//!   first, as the parser's `instantiates` names it;
-//! - external, when every target is outside the repo: the standard library, an installed package, or
-//!   a method Pyrefly makes, as a dataclass's `__init__`, which runs no code written in the repo;
+//!   construction of a class of the repo reaches the class first, as the parser's `instantiates`
+//!   names it, whoever writes the `__init__` it runs: the class, one above it, Python or a dataclass;
+//! - external, when every target is outside the repo: the standard library or an installed package;
 //! - unresolved, otherwise, with the reason Pyrefly's facts at the call give ([`reason_of`]).
 //!
 //! A call of a method Pyrefly marks `Overrides`, a method a subclass may override, also gets a may
@@ -1060,13 +1059,35 @@ pub fn answer_calls(
                     .get(&(t.module, t.function.clone()))
                     .is_some_and(|d| d.line.is_some())
         };
-        // A construction that runs an `__init__` or `__new__` written in the repo reaches its class
-        // first; one that runs only methods Pyrefly makes or from outside the repo is external.
         let defined = |t: &Target| report.defs.get(&(t.module, t.function.clone()));
-        let constructed_class = |t: &Target| t.receiver.or_else(|| defined(t)?.class);
+        let constructed: Vec<&Target> = site.targets.iter().filter(|t| t.constructs).collect();
+        // The classes constructed, several for a callee of a union type: Pyrefly's receivers, else
+        // the class the callee's type names, as for one below a class outside the repo, else the one
+        // whose written method runs.
+        let mut classes: Vec<(u64, u64)> = Vec::new();
+        for class in constructed.iter().filter_map(|t| t.receiver) {
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+        if classes.is_empty() && !constructed.is_empty() {
+            let named = || {
+                let callee = report.types.get(file)?.get(&(site.start, name_end))?;
+                report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
+            };
+            let mut runs = constructed.iter().filter(|t| written(t));
+            classes.extend(named().or_else(|| runs.find_map(|t| defined(t)?.class)));
+        }
+        let only = match classes[..] {
+            [class] => Some(class),
+            _ => None,
+        };
         // Whether the construction is proven to run the method: python_init.rs.
         let runs = |t: &Target| {
-            let (Some(class), Some(def)) = (constructed_class(t), defined(t)) else {
+            let Some(def) = defined(t) else {
+                return true;
+            };
+            let Some(class) = t.receiver.or(only).or(def.class) else {
                 return true;
             };
             let by = def.class.unwrap_or(class);
@@ -1076,32 +1097,30 @@ pub fn answer_calls(
                 !constructions.replaced(report, class, by)
             }
         };
-        for t in site.targets.iter().filter(|t| t.constructs && written(t)) {
-            let class = constructed_class(t);
-            if let Some(class) = class.filter(|c| report.modules.contains_key(&c.0)) {
-                in_repo = true;
-                add(class_nodes(class), &mut must, &mut ambiguous);
+        // A construction reaches its class first, whoever writes the `__init__` it runs.
+        for class in classes {
+            if !report.modules.contains_key(&class.0) {
+                continue;
             }
-        }
-        // Pyrefly names `object.__init__` for a class whose own `__init__` takes a `ParamSpec` or
-        // types its `self`; Python runs the first one in the class's method resolution order.
-        let constructed: Vec<&Target> = site.targets.iter().filter(|t| t.constructs).collect();
-        if constructed
-            .iter()
-            .all(|t| !report.modules.contains_key(&t.module))
-            && !constructed.is_empty()
-            && constructions.on()
-            && let Some(class) = constructed.iter().find_map(|t| t.receiver).or_else(|| {
-                let callee = report.types.get(file)?.get(&(site.start, name_end))?;
-                report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
-            })
-            && let Some((by, line)) = report.written_init(class)
-        {
-            in_repo = true;
-            add(class_nodes(class), &mut must, &mut ambiguous);
-            if constructions.runs_init(report, class, by) {
-                let file = &report.modules[&by.0];
-                add(innermost(file, INIT, line), &mut must, &mut ambiguous);
+            let of_class = |t: &&&Target| t.receiver.or(only).is_none_or(|c| c == class);
+            let found = class_nodes(class);
+            // A class that is no node and runs no method written in the repo leaves the call external.
+            in_repo |= !found.is_empty() || constructed.iter().filter(of_class).any(|t| written(t));
+            add(found, &mut must, &mut ambiguous);
+            // Pyrefly names `object.__init__` for a class whose own `__init__` takes a `ParamSpec` or
+            // types its `self`; Python runs the first one in the class's method resolution order.
+            if constructed
+                .iter()
+                .filter(of_class)
+                .all(|t| !report.modules.contains_key(&t.module))
+                && constructions.on()
+                && let Some((by, line)) = report.written_init(class)
+            {
+                in_repo = true;
+                if constructions.runs_init(report, class, by) {
+                    let file = &report.modules[&by.0];
+                    add(innermost(file, INIT, line), &mut must, &mut ambiguous);
+                }
             }
         }
         for t in &site.targets {
