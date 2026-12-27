@@ -1,5 +1,5 @@
 // Indexes a small repo with the real Pyrefly or the real ty. Shared by the tests that ask the same of
-// both tools: python-scripts, python-constructions and python-ignored-packages. A test finds each tool
+// both tools: python-scripts, python-constructions, python-narrowing and python-ignored-packages. A test finds each tool
 // in its own `describe`, so a machine without one still runs the other's tests.
 import path from "node:path";
 import { BASE_LAYER, buildLayer, openGraphDb } from "../../../src/index.ts";
@@ -24,6 +24,8 @@ export async function findPythonTool(tool: PythonTool): Promise<void> {
 export interface PythonIndex {
   /** Each call as "file caller > file target:line, strategy", or its state in place of the target; a construction once for each target. */
   calls: string[];
+  /** Each target a call reaches by a must edge, as "file caller > file target:line", several for a call of a union. */
+  targets: string[];
   /** Each use of a type as "file user > file type". */
   uses: string[];
   actionable: string;
@@ -45,11 +47,15 @@ export async function indexPython(tool: PythonTool, repo: string, files: Record<
         "SELECT s.path, s.qualified_name AS caller, e.call_state AS state, e.strategy, d.path || ' ' || d.qualified_name || ':' || d.start_line AS target FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id WHERE e.call_state IS NOT NULL OR (e.kind = 'instantiates' AND e.dst_id IS NOT NULL) ORDER BY s.path, e.pos",
       )
       .all() as { path: string; caller: string; state: string; strategy: string; target: string | null }[];
+    const targets = db
+      .query("SELECT s.path || ' ' || s.qualified_name || ' > ' || d.path || ' ' || d.qualified_name || ':' || d.start_line AS target FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.kind IN ('calls', 'instantiates') ORDER BY target")
+      .all() as { target: string }[];
     const uses = db
       .query("SELECT s.path || ' ' || s.qualified_name || ' > ' || d.path || ' ' || d.qualified_name AS used FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.kind = 'uses_type' ORDER BY used")
       .all() as { used: string }[];
     return {
       calls: rows.map((r) => `${r.path} ${r.caller} > ${r.target ?? r.state}, ${r.strategy}`),
+      targets: targets.map((r) => r.target),
       uses: uses.map((r) => r.used),
       actionable: stats.actionableNote ?? "",
       note: stats.strategyNote ?? "",
