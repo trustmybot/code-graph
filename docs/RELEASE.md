@@ -40,7 +40,7 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 |---|---|---|
 | a push to `dev` or `main` | `ci.yml`, jobs `static` and `test`, on Linux | Typecheck, the import boundaries, `cargo fmt --check`, `tests/lint` and the link check. No other test, no build of the Rust core, no language tool. A push to `dev` also makes the dev build (section 2). |
 | a pull request | `ci.yml`, on Linux, several jobs side by side | The same, and the tests `bun run test:changed origin/<base>` picks, with only what they need built or installed. |
-| a tag `vX.Y.Z-rc.N` or `vX.Y.Z` | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; `install.ps1` on Windows; the six packages, `alpine`'s in its container. |
+| a tag `vX.Y.Z-rc.N` or `vX.Y.Z` | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; each language tool, the tests of the crate that runs them and `install.ps1` on Windows; the six packages, `alpine`'s in its container. |
 
 The jobs of `ci.yml`. `test` is the one check the rulesets require:
 
@@ -74,7 +74,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 - **Example.** A pull request changes `rust/read/src/near.rs`. It runs `cargo test -p code-graph-read` and `tests/unit/near-names.test.ts`.
 - **Edge case.** Only prose changed. No test is picked, and the link check still runs.
 - **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the rc's `test` job fails. Fix it on `dev`, and add the test to the row if the change should have reached it.
-- **Edge case.** clippy, macOS and `install.ps1` on Windows run on a tag alone, so what they find shows first there.
+- **Edge case.** clippy, macOS and all that runs on Windows run on a tag alone, so what they find shows first there.
 
 ## 2. Every push to `dev` makes a dev build
 
@@ -102,6 +102,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 | `native` | The Rust core's tests on `ubuntu-latest` (`native-tests.yml`): formatting, clippy, every crate's tests, and the addon's. A failure stops the release. |
 | `native-macos` | The same tests on `macos-latest`. Their result shows on the run and does not hold the release: no job needs this one, because GitHub often has no Apple Silicon machine free. |
 | `install-windows` | The tests of `install.ps1` on `windows-latest` (section 3b). A failure stops the release. |
+| `windows` | The language tools on `windows-latest` (`windows-tests.yml`): each one of type-based resolution (the TypeScript compiler, Pyrefly, ty, Go, javac, rust-analyzer, and clangd for C and C++) indexes a small repo and must resolve a call into another file (`tests/unit/native/language-tools.test.ts`); then the cargo tests of `rust/tools`. A step that fails stops no other, so one run shows every tool's result, with the layer's notes. The rest of the suite does not run on Windows. A failure stops the release. |
 | `build` | The six platform packages, one job per target, every one but `darwin-arm64` smoke-tested (section 3a). A failure stops the release. |
 | `publish` | Waits for every job above but `native-macos`. Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
 | `move-main` | Stable only: fast-forwards `main` to the tag's commit. |
@@ -133,7 +134,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 | `build` | `build-packages.yml`: one job per target, on the machine the table above names. It installs the Rust toolchain `rust/rust-toolchain.toml` pins and runs `bun scripts/build-package.ts <target>` (the addon, the binary and the script into `npm/<target>`). Where the package is run, it runs the binary's `--help`, then `bun scripts/smoke-package.ts <target>`: the binary indexes a one-file git repo it makes, and Node loads the package's addon and finds a function in that graph. It then uploads `npm/<target>` as an artifact. |
 | `publish` | Needs every `build`. Downloads the six folders into `npm/`, runs `bun scripts/set-version.ts <version>` (the version of the main package, of each `npm/<target>/package.json` and of each optional dependency), checks with `bun scripts/build-package.ts verify` that each folder holds its addon, binary and script, builds `dist/` with `bun scripts/build-package.ts dist`, then makes the assets and the GitHub release (section 3b). |
 
-The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflows (`build-packages.yml`, `native-tests.yml`) and composite actions (`test-tools`, `cargo-cache`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
+The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflows (`build-packages.yml`, `native-tests.yml`, `windows-tests.yml`) and composite actions (`test-tools`, `cargo-cache`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
 
 - **Example.** A push to `dev` builds `0.2.0-dev.7.gh41`. The prerelease `v0.2.0-dev.7.gh41` gets `trustmybot-code-graph-darwin-arm64-0.2.0-dev.7.gh41.tgz` and the five other platform tarballs, and `trustmybot-code-graph-0.2.0-dev.7.gh41.tgz`, whose optional dependencies are those six tarballs' URLs in the same release.
 - **Edge case.** One target fails to build. No release is made, so no main tarball names a platform tarball that is missing.

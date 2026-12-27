@@ -844,17 +844,13 @@ mod tests {
         let env =
             std::env::temp_dir().join(format!("code-graph-python-env-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&env);
-        std::fs::create_dir_all(env.join("lib/python3.12/site-packages")).unwrap();
+        let packages = env.join("lib").join("python3.12").join(SITE_PACKAGES);
+        std::fs::create_dir_all(&packages).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("lib", env.join("lib64")).unwrap();
         let found = site_packages_of(&env);
         let _ = std::fs::remove_dir_all(&env);
-        assert_eq!(
-            found,
-            [env.join("lib/python3.12/site-packages")
-                .to_string_lossy()
-                .into_owned()]
-        );
+        assert_eq!(found, [packages.to_string_lossy().into_owned()]);
     }
 
     #[test]

@@ -62,6 +62,9 @@ const usesOf = (workflow: Workflow): string[] =>
 /** The command that installs rust/rust-toolchain.toml's pin with the runner's own rustup. */
 const INSTALL_RUST = "rustup show active-toolchain || rustup toolchain install";
 
+/** The command, before a checkout, that keeps git on Windows from writing CRLF line ends. */
+const KEEP_LINE_ENDS = "git config --global core.autocrlf false";
+
 /** The index of the job's step that installs the pinned Rust toolchain from rust/, -1 when it has none. */
 const rustInstall = (job: Job): number => job.steps.findIndex((step) => step.run === INSTALL_RUST && step["working-directory"] === "rust");
 
@@ -281,11 +284,59 @@ describe("native-tests.yml", () => {
   });
 });
 
+/** The commands of windows-tests.yml that test, after the one that builds what they run. */
+const WINDOWS_TESTS = ["bun scripts/build-package.ts win32-x64-msvc", "bun test tests/unit/native/language-tools.test.ts", "cargo test --locked --no-fail-fast -p code-graph-tools"];
+
+describe("windows-tests.yml", () => {
+  const workflow = parse("windows-tests.yml");
+  type TimedStep = Step & { "timeout-minutes"?: number };
+  const job = workflow.jobs.windows as Omit<Job, "steps"> & { "runs-on": string; "timeout-minutes": number; steps: TimedStep[] };
+
+  test("runs one job on Windows, and only when another workflow calls it: release.yml alone does", () => {
+    expect(Object.keys(workflow.on)).toEqual(["workflow_call"]);
+    expect(Object.keys(workflow.jobs)).toEqual(["windows"]);
+    expect(job["runs-on"]).toBe("windows-latest");
+    expect(workflow.permissions).toEqual({ contents: "read" });
+    const callers = readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml") && usesOf(parse(name)).includes("./.github/workflows/windows-tests.yml"));
+    expect(callers).toEqual(["release.yml"]);
+  });
+
+  test("a step that fails stops no later one, and still fails the job; no step can use up the job's time", () => {
+    const checkout = job.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@"));
+    for (const step of job.steps.slice(checkout + 1)) expect(step.if).toBe("!cancelled()");
+    expect(text("windows-tests.yml")).not.toContain("continue-on-error");
+    const limits = WINDOWS_TESTS.map((command) => job.steps[stepRunning(job, command)]!["timeout-minutes"]!);
+    expect(limits.reduce((sum, minutes) => sum + minutes, 0)).toBeLessThanOrEqual(job["timeout-minutes"]);
+  });
+
+  test("keeps line ends before the checkout, prints the tools' versions, then builds and tests", () => {
+    const order = [stepContaining(job, "core.autocrlf false"), job.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")), rustInstall(job), stepContaining(job, '"clangd --version"'), ...WINDOWS_TESTS.map((command) => stepRunning(job, command))];
+    expect(order).not.toContain(-1);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  });
+
+  test("installs each tool at native-tests.yml's version", () => {
+    const native = parse("native-tests.yml").jobs.native!;
+    for (const action of ["java", "go", "python"]) {
+      const setup = (steps: Step[]) => steps.find((step) => step.uses?.startsWith(`actions/setup-${action}@`));
+      expect(setup(job.steps)).toMatchObject({ uses: setup(native.steps)!.uses!, with: setup(native.steps)!.with! });
+    }
+    const pyrefly = runs(native).find((run) => run.includes("pyrefly=="))!;
+    expect(stepRunning(job, pyrefly)).toBeGreaterThanOrEqual(0);
+  });
+
+  test("unpacks the pinned clangd with Windows' own tar: the runner's Git Bash has no unzip, and its tar reads no zip file", () => {
+    const install = job.steps[stepContaining(job, "clangd.zip")]!.run!.split("\n");
+    expect(install).toContain('"$SYSTEMROOT/System32/tar.exe" -xf clangd.zip');
+    for (const step of job.steps) expect(step.run ?? "").not.toMatch(/^\s*(unzip|tar)\b/m);
+  });
+});
+
 describe("every workflow", () => {
   const names = readdirSync(WORKFLOWS).filter((name) => name.endsWith(".yml"));
 
-  test("the five workflows are there", () => {
-    expect(names.sort()).toEqual(["build-packages.yml", "ci.yml", "dev-release.yml", "native-tests.yml", "release.yml"]);
+  test("the six workflows are there", () => {
+    expect(names.sort()).toEqual(["build-packages.yml", "ci.yml", "dev-release.yml", "native-tests.yml", "release.yml", "windows-tests.yml"]);
   });
 
   test("only build-packages.yml builds a platform package: the six-target matrix lives in one file", () => {
@@ -460,6 +511,13 @@ describe("build-packages.yml", () => {
     }
   });
 
+  test("the Windows package is built from files with the commit's own line ends: git is told so before the checkout", () => {
+    const lineEnds = stepRunning(build, KEEP_LINE_ENDS);
+    expect(lineEnds).toBeGreaterThanOrEqual(0);
+    expect(lineEnds).toBeLessThan(build.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")));
+    expect(build.steps[lineEnds]!.if).toBe("matrix.target == 'win32-x64-msvc'");
+  });
+
   test("uploads every package", () => {
     const upload = build.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")) as Step & { if?: string };
     expect(upload.if).toBeUndefined();
@@ -498,7 +556,7 @@ function startedJobs(workflow: string, values: Values, caller?: string): Started
     const name = caller ?? id;
     if (job.uses) {
       const called = path.basename(job.uses);
-      const inputs = (parse(called).on.workflow_call as { inputs?: Record<string, { default?: unknown }> }).inputs ?? {};
+      const inputs = (parse(called).on.workflow_call as { inputs?: Record<string, { default?: unknown }> } | null)?.inputs ?? {};
       const given = Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, job.with?.[key] ?? input.default]));
       return startedJobs(called, { ...values, ...named("inputs", given) }, name).map((started) => ({ ...started, workflow }));
     }
@@ -543,6 +601,7 @@ const SMOKE_TEST = 'bun scripts/smoke-package.ts "$TARGET"';
 describe("what each event runs, and where", () => {
   /** Every command that builds a package without running it: all that dev may do off plain Linux. */
   const BUILD_COMMANDS = [
+    KEEP_LINE_ENDS,
     INSTALL_RUST,
     "bun install --frozen-lockfile",
     'bun scripts/build-package.ts "$TARGET"',
@@ -604,13 +663,14 @@ const jobs = EVENTS["a push to dev"].filter((job) => job.workflow === "ci.yml");
     for (const command of [RUN_BINARY, SMOKE_TEST]) expect(packages.filter((job) => job.commands.includes(command)).map((job) => job.target!).sort()).toEqual(["linux-arm64-gnu", "linux-x64-gnu"]);
   });
 
-  test("an rc tag runs every test on every machine: the suite, the Rust core on Linux and macOS, and the Windows installer", () => {
+  test("an rc tag runs every test on every machine: the suite, the Rust core on Linux and macOS, and the language tools and the installer on Windows", () => {
     const ran = (machine: string): string[] => EVENTS["an rc tag"].filter((job) => job.machine === machine && job.container === "").flatMap((job) => job.commands);
     const native = ["bun run test:rust", "bun run build:native", "bun test tests/unit/native"];
     expect(ran("ubuntu-latest")).toEqual(expect.arrayContaining(["bun run typecheck", "bun run lint:boundaries", "bun test", "bun tests/lint/links.ts", ...native]));
     expect(ran("macos-latest")).toEqual(expect.arrayContaining(native));
     expect(ran("windows-latest")).toEqual(
       expect.arrayContaining([
+        ...WINDOWS_TESTS,
         expect.stringContaining("Invoke-ScriptAnalyzer -Path install/install.ps1"),
         "pwsh -NoProfile -File tests/install/install-ps1.tests.ps1",
         "powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1",
@@ -794,7 +854,7 @@ describe("release.yml", () => {
   test("the version job checks a stable tag before anything is tested or published", () => {
     expect(runs(release.jobs.version!)).toContain('bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"');
     expect(release.jobs.test!.needs).toBe("version");
-    expect(release.jobs.publish!.needs).toEqual(["version", "test", "native", "install-windows", "build"]);
+    expect(release.jobs.publish!.needs).toEqual(["version", "test", "native", "install-windows", "windows", "build"]);
     expect(release.jobs.build!.needs).toBe("version");
   });
 

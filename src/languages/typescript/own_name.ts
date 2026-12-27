@@ -6,6 +6,7 @@
 // the source a target is built from, by the `rootDir` and `outDir` of the package's configs.
 import path from "node:path";
 import type TS from "typescript5";
+import { systemPath } from "./compiler.ts";
 
 /** A folder a build writes, with the folder of the sources it is written from. */
 export type Built = { out: string; root: string };
@@ -70,7 +71,7 @@ export function ownNameFile(files: OwnNameFiles, specifier: string, from: string
   const name = parts.slice(0, length).join("/");
   const rest = parts.slice(length).join("/");
   if (name === "" || specifier.startsWith(".") || path.isAbsolute(specifier)) return undefined;
-  for (let dir = path.dirname(from); dir === files.root || dir.startsWith(files.root + path.sep); dir = path.dirname(dir)) {
+  for (let dir = path.dirname(systemPath(from)); dir === files.root || dir.startsWith(files.root + path.sep); dir = path.dirname(dir)) {
     const text = files.readFile(path.join(dir, "package.json"));
     let json: unknown;
     try {

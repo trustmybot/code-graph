@@ -52,7 +52,7 @@ use crate::contract::{
     UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, version_numbers};
-use crate::lsp::{LanguageServer, file_uri, uri_path};
+use crate::lsp::{LanguageServer, file_uri, standard_path, uri_path};
 use crate::marked::{Lost, counted, failed_answer};
 use crate::pyrefly::{PROJECT_MARKER, held_in, in_repo, name_of, packages_of, write_repo};
 use crate::pytest_fixtures::answer_fixtures;
@@ -65,7 +65,7 @@ use crate::python_scripts::answer_with_scripts;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
 use crate::running::output_of;
-use crate::scratch::ScratchPlace;
+use crate::scratch::{ScratchPlace, plain};
 use crate::spawn::command_in_own_folder;
 
 /// The program: the user's own `ty`, else code-graph's copy.
@@ -2216,7 +2216,7 @@ fn run_in(
     let files = write_repo(&folder, &input.files, &TY_CONFIG_FILES, input.read)?;
     let rels: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
-    let root = folder.to_string_lossy().into_owned();
+    let root = standard_path(&folder.to_string_lossy());
     let uri = file_uri(&root);
     let empty = make_empty_environment(scratch)?;
     let settings = settings_of(given.unwrap_or(&empty));
@@ -2247,7 +2247,7 @@ fn run_in(
     let lsp = start()?;
     let of_ty = settings_at_root(input.read);
     if !lsp.shown_errors().is_empty() {
-        let own = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let own = folder.canonicalize().map_or_else(|_| folder.clone(), plain);
         let said = std::fs::read_to_string(&log).unwrap_or_default();
         let why = why_not_loaded(&said, [&own, &folder]);
         sink.note(&not_taken_note(
@@ -2538,6 +2538,7 @@ pub static TY_TOOL: LazyLock<TyTool> = LazyLock::new(|| TyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::contract::NoSink;
 
     fn node(name: &str, start: u32, end: u32) -> ToolNode {
