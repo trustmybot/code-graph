@@ -120,6 +120,12 @@ const JAVA = {
     "  Kid makeKid() { return new Kid(); }",
     "  ManyKid makeMany() { return new ManyKid(); }",
     "  Own typed(Own own) { return own; }",
+    "  Object makeLocal() {",
+    "    class Local {",
+    "      Local() { Own.helper(); }",
+    "    }",
+    "    return new Local();",
+    "  }",
     "}",
   ),
 };
@@ -127,6 +133,11 @@ const JAVA = {
 over("Java", () => JAVA, "type-based", (db) => {
   test("impact goes through a constructor, a super(…) and an inherited one", () => {
     expect(callers(db(), "Own.Own")).toEqual({ "Grown.Grown": [1, "Own.Own"], "Use.makeOwn": [1, "Own.Own"], "Use.makeKid": [2, "Grown.Grown"] });
+  });
+
+  test("a local class's constructor has the creation in its method as its caller", () => {
+    expect(card(db(), "Local.Local").callers.map((c) => c.qualifiedName)).toEqual(["Use.makeLocal"]);
+    expect(steps(db(), "Use.makeLocal", "Own.helper")).toEqual([["Use.makeLocal", "Local.Local", "Own.helper"]]);
   });
 
   test("a construction of a class with several constructors is a possible caller of each, never a proven one", () => {
