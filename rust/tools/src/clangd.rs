@@ -29,7 +29,7 @@ use crate::contract::{
 };
 use crate::js_json;
 use crate::kit::{CopyPlaces, at_least, cwd, join, normalize, resolve, version_numbers};
-use crate::lsp::{LanguageServer, file_uri, standard_path, uri_path};
+use crate::lsp::{HERE, LanguageServer, PathStyle, file_uri, standard_path, uri_path};
 use crate::marked::{Lost, failed_answer};
 
 /// Where clangd looks for the project's compile database beside the code: the folder, then its `build/`.
@@ -217,6 +217,16 @@ pub fn shell_words(command: &str) -> Vec<String> {
     out
 }
 
+/// The words of a database's `command`: as a POSIX shell splits them, but on Windows a backslash is
+/// itself, except before a double quote.
+fn command_words(style: PathStyle, command: &str) -> Vec<String> {
+    if style == PathStyle::Posix {
+        return shell_words(command);
+    }
+    let kept = command.replace('\\', r"\\").replace(r#"\\""#, r#"\""#);
+    shell_words(&kept)
+}
+
 /// The language a command compiles its file in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialect {
@@ -231,7 +241,7 @@ fn basename(path: &str) -> &str {
 
 /// The language a command compiles its file in (clang's driver): the last `-x` before it, else a
 /// C++ driver, else the ending.
-pub fn dialect_of(argv: &[String], file: &str) -> Dialect {
+pub(crate) fn dialect_of(style: PathStyle, argv: &[String], file: &str) -> Dialect {
     let mut x: Option<&str> = None;
     let mut i = 1;
     while i < argv.len() {
@@ -251,7 +261,8 @@ pub fn dialect_of(argv: &[String], file: &str) -> Dialect {
             Dialect::C
         };
     }
-    let driver = basename(argv.first().map(String::as_str).unwrap_or(""));
+    let driver = style.slashed(argv.first().map(String::as_str).unwrap_or(""));
+    let driver = basename(&driver);
     if driver.contains("++") || argv.iter().any(|a| a == "--driver-mode=g++") {
         return Dialect::Cpp;
     }
@@ -288,8 +299,14 @@ fn relative(from: &str, to: &str) -> String {
     if from == to {
         return String::new();
     }
-    let a: Vec<&str> = from.split('/').filter(|p| !p.is_empty()).collect();
-    let b: Vec<&str> = to.split('/').filter(|p| !p.is_empty()).collect();
+    let a: Vec<&str> = from
+        .split(|c| HERE.separates(c))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let b: Vec<&str> = to
+        .split(|c| HERE.separates(c))
+        .filter(|p| !p.is_empty())
+        .collect();
     let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
     let mut parts: Vec<&str> = vec![".."; a.len() - common];
     parts.extend(&b[common..]);
@@ -335,7 +352,7 @@ pub fn find_database(repo_dir: &Path) -> Result<Database, String> {
                     .map(|a| a.as_str().unwrap_or_default().to_string())
                     .collect(),
             ),
-            _ => text("command").map(shell_words),
+            _ => text("command").map(|command| command_words(HERE, command)),
         };
         let (Some(directory), Some(name), Some(argv)) = (text("directory"), text("file"), argv)
         else {
@@ -360,7 +377,9 @@ pub fn find_database(repo_dir: &Path) -> Result<Database, String> {
         let Some(key) = inside(&root, &real) else {
             continue;
         };
-        files.entry(key).or_insert_with(|| dialect_of(&argv, &real));
+        files
+            .entry(key)
+            .or_insert_with(|| dialect_of(HERE, &argv, &real));
     }
     let folder = match file.rfind('/') {
         Some(at) => file[..at].to_string(),
@@ -1458,19 +1477,25 @@ mod tests {
     fn a_files_language_is_its_commands() {
         let argv = |words: &[&str]| words.iter().map(|w| (*w).to_string()).collect::<Vec<_>>();
         assert_eq!(
-            dialect_of(&argv(&["cc", "-x", "c++", "a.c"]), "/r/a.c"),
+            dialect_of(HERE, &argv(&["cc", "-x", "c++", "a.c"]), "/r/a.c"),
             Dialect::Cpp
         );
         assert_eq!(
-            dialect_of(&argv(&["cc", "-xc", "a.cc"]), "/r/a.cc"),
+            dialect_of(HERE, &argv(&["cc", "-xc", "a.cc"]), "/r/a.cc"),
             Dialect::C
         );
         assert_eq!(
-            dialect_of(&argv(&["/usr/bin/clang++", "a.c"]), "/r/a.c"),
+            dialect_of(HERE, &argv(&["/usr/bin/clang++", "a.c"]), "/r/a.c"),
             Dialect::Cpp
         );
-        assert_eq!(dialect_of(&argv(&["cc", "a.cc"]), "/r/a.cc"), Dialect::Cpp);
-        assert_eq!(dialect_of(&argv(&["cc", "a.c"]), "/r/a.c"), Dialect::C);
+        assert_eq!(
+            dialect_of(HERE, &argv(&["cc", "a.cc"]), "/r/a.cc"),
+            Dialect::Cpp
+        );
+        assert_eq!(
+            dialect_of(HERE, &argv(&["cc", "a.c"]), "/r/a.c"),
+            Dialect::C
+        );
     }
 
     #[test]
@@ -1556,6 +1581,29 @@ mod tests {
         assert_eq!(inside("/r", "/s/a.h"), None);
         assert_eq!(last_part(Some("a::b::")), "b");
         assert_eq!(last_part(None), "");
+    }
+
+    #[test]
+    fn a_windows_command_keeps_its_backslashes() {
+        let windows = PathStyle::Windows;
+        let command = r#""C:\Program Files\g++\gcc.exe" -DV=\"1\" -c C:\r\a.c"#;
+        let words = command_words(windows, command);
+        assert_eq!(
+            words,
+            [
+                r"C:\Program Files\g++\gcc.exe",
+                r#"-DV="1""#,
+                "-c",
+                r"C:\r\a.c"
+            ]
+        );
+        assert_eq!(dialect_of(windows, &words, "C:/r/a.c"), Dialect::C);
+        let words = command_words(windows, r"C:\llvm\clang++.exe -c a.c");
+        assert_eq!(dialect_of(windows, &words, "C:/r/a.c"), Dialect::Cpp);
+        assert_eq!(
+            command_words(PathStyle::Posix, r"cc a\ b.c"),
+            ["cc", "a b.c"]
+        );
     }
 
     #[test]

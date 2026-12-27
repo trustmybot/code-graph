@@ -21,7 +21,8 @@ use crate::copy::{
     TOOL_PATHS_FILE, asset_for, copy_name, find_copy, installs_off, machine_kind, program_name,
     record_install, tool_folder,
 };
-use crate::kit::{CopyPlaces, SEP, file_name, join, tools_folder};
+use crate::kit::{CopyPlaces, file_name, join, normalize_as, resolve_as, tools_folder};
+use crate::lsp::{HERE, PathStyle};
 use crate::tar::tar_entries;
 use crate::zip::zip_entries;
 
@@ -67,17 +68,24 @@ fn digest_of(bytes: &[u8], asset: &ReleaseAsset) -> (String, String) {
     (asset.sha256.clone().unwrap_or_default(), actual)
 }
 
+/// Where a file of the release is written, below the tool's folder; None for a path that would leave
+/// it. On Windows that is any path with a drive or a part of dots alone, which it reads as `..`.
+fn place_inside(style: PathStyle, folder: &str, relative: &str) -> Option<String> {
+    let file = resolve_as(style, folder, relative);
+    let is_dots = |part: &str| part.len() > 1 && part.chars().all(|c| c == '.' || c == ' ');
+    let leaves = style == PathStyle::Windows
+        && (relative.contains(':') || relative.split(['/', '\\']).any(is_dots));
+    let below = file.strip_prefix(&normalize_as(style, folder))?;
+    (!leaves && below.starts_with(|c| style.separates(c))).then_some(file)
+}
+
 /// Writes one file of the release under the tool's folder; a path that would leave it is refused.
 fn write_inside(folder: &str, relative: &str, data: &[u8]) -> Result<(), String> {
-    let file = crate::kit::resolve(folder, relative);
-    // On Windows either slash separates, and `resolve` takes back only a `..` between forward ones.
-    let below = file.strip_prefix(folder).unwrap_or_default();
-    let climbs = cfg!(windows) && relative.split(['/', '\\']).any(|part| part == "..");
-    if climbs || !(below.starts_with('/') || below.starts_with(SEP)) {
+    let Some(file) = place_inside(HERE, folder, relative) else {
         return Err(format!(
             "the release names {relative}, outside the tool's folder"
         ));
-    }
+    };
     let parent = std::path::Path::new(&file)
         .parent()
         .map(|p| p.to_path_buf())
@@ -537,6 +545,37 @@ mod tests {
 
     fn languages(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_release_is_written_below_the_tools_folder() {
+        let (windows, folder) = (PathStyle::Windows, r"C:\s\tools\.t-1");
+        let program = Some(r"C:\s\tools\.t-1\bin\t.exe");
+        for relative in ["bin/t.exe", r"bin\t.exe", "./bin//t.exe"] {
+            let file = place_inside(windows, folder, relative);
+            assert_eq!(file.as_deref(), program, "{relative}");
+        }
+        for relative in [
+            "",
+            "../t",
+            r"..\t",
+            r"bin\../..\t",
+            "bin/../t",
+            r"bin\.. \..\t",
+            r"..\.t-12\t",
+            "/t",
+            r"\t",
+            r"C:\t",
+            "D:t",
+            r"\\server\share\t",
+        ] {
+            assert_eq!(place_inside(windows, folder, relative), None, "{relative}");
+        }
+        let posix = |relative| place_inside(PathStyle::Posix, "/s/t", relative);
+        assert_eq!(posix("bin/t").as_deref(), Some("/s/t/bin/t"));
+        for relative in ["", "../u", "bin/../../u", "/u", "../t2/u"] {
+            assert_eq!(posix(relative), None, "{relative}");
+        }
     }
 
     #[test]

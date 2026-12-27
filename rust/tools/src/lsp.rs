@@ -421,7 +421,7 @@ impl LanguageServer {
 
 /// How a system writes its absolute paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PathStyle {
+pub(crate) enum PathStyle {
     /// `/a/b`.
     Posix,
     /// `C:\a\b` or `\\server\share\a`, with either slash.
@@ -429,7 +429,7 @@ enum PathStyle {
 }
 
 /// The style of the running system's paths.
-const HERE: PathStyle = if cfg!(windows) {
+pub(crate) const HERE: PathStyle = if cfg!(windows) {
     PathStyle::Windows
 } else {
     PathStyle::Posix
@@ -444,9 +444,74 @@ fn starts_with_drive(text: &str) -> bool {
 }
 
 impl PathStyle {
+    /// Whether a character separates the parts of a path.
+    pub(crate) fn separates(self, c: char) -> bool {
+        c == '/' || (self == PathStyle::Windows && c == '\\')
+    }
+
+    /// A path with forward slashes, as the graph names the repo's files.
+    pub(crate) fn slashed(self, path: &str) -> String {
+        match self {
+            PathStyle::Posix => path.to_string(),
+            PathStyle::Windows => path.replace('\\', "/"),
+        }
+    }
+
+    /// A real path as programs write it: on Windows, without the `\\?\` that `canonicalize` puts
+    /// before it, which many programs do not read.
+    pub(crate) fn plain(self, path: &str) -> String {
+        if self == PathStyle::Windows {
+            if let Some(share) = path.strip_prefix(r"\\?\UNC\") {
+                return format!(r"\\{share}");
+            }
+            if let Some(rest) = path.strip_prefix(r"\\?\")
+                && starts_with_drive(&self.slashed(rest))
+            {
+                return rest.to_string();
+            }
+        }
+        path.to_string()
+    }
+
+    /// The path of a file from the folder `root` it is below, with forward slashes; None for any
+    /// other. Both are absolute.
+    pub(crate) fn below(self, root: &str, path: &str) -> Option<String> {
+        let (root, path) = (self.standard(root), self.standard(path));
+        let rel = path.strip_prefix(root.trim_end_matches('/'))?;
+        rel.strip_prefix('/').map(str::to_string)
+    }
+
+    /// What a tool said, with each path below the folder `root` as its path from there, with
+    /// forward slashes.
+    pub(crate) fn without_root(self, said: &str, root: &str) -> String {
+        if self == PathStyle::Posix {
+            return said.replace(&format!("{root}/"), "");
+        }
+        // Both changes keep the text's length, so a place in one text is the same in the other.
+        let root = format!("{}/", self.standard(root).trim_end_matches('/')).to_ascii_lowercase();
+        let text = self.slashed(said);
+        let lower = text.to_ascii_lowercase();
+        let mut out = String::with_capacity(said.len());
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&root) {
+            let at = from + at;
+            let before = &said[from..at];
+            out.push_str(before.strip_suffix(r"\\?\").unwrap_or(before));
+            let rel = at + root.len();
+            // A path ends at a character no name may hold.
+            let end = text[rel..]
+                .find(['\n', '\r', ':', '"', '\'', '`', '<', '>', '|', '?', '*'])
+                .map_or(text.len(), |end| rel + end);
+            out.push_str(&text[rel..end]);
+            from = end;
+        }
+        out.push_str(&said[from..]);
+        out
+    }
+
     /// An absolute path in the one form code-graph compares paths in. A Windows path has forward
     /// slashes, its drive in upper case or its server in lower case, and no `\\?\` before it.
-    fn standard(self, path: &str) -> String {
+    pub(crate) fn standard(self, path: &str) -> String {
         if self == PathStyle::Posix {
             return path.to_string();
         }
@@ -603,6 +668,68 @@ mod tests {
             assert_eq!(windows.path(uri), back, "{path}");
             assert_eq!(windows.standard(path), back, "{path}");
         }
+    }
+
+    #[test]
+    fn a_path_is_read_from_the_folder_it_is_below() {
+        let windows = PathStyle::Windows;
+        for (root, path) in [
+            (r"C:\s\repo", r"C:\s\repo\src\a.rs"),
+            (r"C:\s\repo\", r"c:\s\repo/src/a.rs"),
+            (r"\\?\C:\s\repo", "C:/s/repo/src/a.rs"),
+            (r"C:\s\repo", r"\\?\C:\s\repo\src\a.rs"),
+            (
+                r"\\server\share\repo",
+                r"\\?\UNC\Server\share\repo\src\a.rs",
+            ),
+        ] {
+            assert_eq!(
+                windows.below(root, path).as_deref(),
+                Some("src/a.rs"),
+                "{path}"
+            );
+        }
+        for path in [r"C:\s\repo2\a.rs", r"D:\s\repo\a.rs", r"C:\s\repo", "a.rs"] {
+            assert_eq!(windows.below(r"C:\s\repo", path), None, "{path}");
+        }
+        let posix = PathStyle::Posix;
+        assert_eq!(posix.below("/r", r"/r/a\b.py").as_deref(), Some(r"a\b.py"));
+        assert_eq!(posix.below("/", "/a.py").as_deref(), Some("a.py"));
+        assert_eq!(posix.below("/r", "/r2/a.py"), None);
+    }
+
+    #[test]
+    fn what_a_tool_said_names_a_file_from_the_root() {
+        let windows = PathStyle::Windows;
+        for said in [
+            r"at C:\s\repo\shop\ty.toml: no \d in `C:\other\x`",
+            r"at \\?\C:\s\repo\shop\ty.toml: no \d in `C:\other\x`",
+            r"at c:/s/repo/shop/ty.toml: no \d in `C:\other\x`",
+        ] {
+            assert_eq!(
+                windows.without_root(said, r"C:\s\repo"),
+                r"at shop/ty.toml: no \d in `C:\other\x`",
+                "{said}"
+            );
+        }
+        assert_eq!(windows.without_root("é", r"C:\s\repo"), "é");
+        assert_eq!(
+            PathStyle::Posix.without_root(r"at /r/a\b: /r2/c", "/r"),
+            r"at a\b: /r2/c"
+        );
+    }
+
+    #[test]
+    fn a_real_path_is_written_as_programs_read_it() {
+        let windows = PathStyle::Windows;
+        assert_eq!(windows.plain(r"\\?\C:\r\a"), r"C:\r\a");
+        assert_eq!(
+            windows.plain(r"\\?\UNC\server\share\a"),
+            r"\\server\share\a"
+        );
+        assert_eq!(windows.plain(r"\\?\Volume{1}\a"), r"\\?\Volume{1}\a");
+        assert_eq!(windows.plain(r"C:\r"), r"C:\r");
+        assert_eq!(PathStyle::Posix.plain(r"\\?\C:\r"), r"\\?\C:\r");
     }
 
     #[test]

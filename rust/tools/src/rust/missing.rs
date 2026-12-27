@@ -17,6 +17,7 @@ use super::{
     CrateFolders, Env, GIT_PLACE, capped, cargo_home, command, git_packages, in_folder,
     registry_crates, toolchain_program,
 };
+use crate::lsp::HERE;
 use crate::running::output_of;
 
 /// The most dependencies the note names.
@@ -171,10 +172,8 @@ fn lacks_crate(error: &str) -> bool {
 /// written as the repo's.
 fn cause(error: &str, copy: &Path) -> String {
     let copy = copy.to_string_lossy();
-    let error = error
-        .replace(&format!("{copy}/./"), "")
-        .replace(&format!("{copy}/"), "")
-        .replace(&*copy, ".");
+    let error = HERE.without_root(error, &format!("{copy}/."));
+    let error = HERE.without_root(&error, &copy).replace(&*copy, ".");
     let first = error.lines().find_map(|line| line.strip_prefix(ERROR));
     let last = error.rsplit_once("Caused by:\n").map(|(_, cause)| cause);
     let last = last.and_then(|cause| cause.lines().map(str::trim).find(|line| !line.is_empty()));

@@ -33,6 +33,7 @@ use crate::contract::{
 };
 use crate::go::folders_of;
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
+use crate::lsp::{HERE, PathStyle};
 use crate::python_env::{
     Environment, NO_ENVIRONMENT, Packages, PyreflySettings, ask_packages, environment_of,
     lends_settings, pyproject_has_tool, pyproject_stub_path, pyright_stub_path,
@@ -41,7 +42,7 @@ use crate::python_init::Constructions;
 use crate::python_scripts::answer_with_scripts;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::running::output_of;
-use crate::scratch::ScratchPlace;
+use crate::scratch::{ScratchPlace, plain};
 use crate::spawn::{absolute, command_in, command_in_own_folder, spawn_failure};
 
 /// The program: the user's own `pyrefly`, else code-graph's copy.
@@ -408,7 +409,8 @@ impl Report {
     /// Reads the Pysa report in `out` of the files given, copied under `root`. When the settings
     /// files name packages (`named`), one module name may be a file of the repo in one project and an
     /// installed package in another, and one file may be loaded again under another project's name.
-    pub fn read(
+    pub(crate) fn read(
+        style: PathStyle,
         out: &Path,
         root: &Path,
         files: &[(String, String)],
@@ -429,8 +431,9 @@ impl Report {
         let roots: Vec<String> = [root.to_path_buf(), root.canonicalize().unwrap_or_default()]
             .iter()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| format!("{}/", p.to_string_lossy().trim_end_matches('/')))
+            .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let rel_of = |source: &str| roots.iter().find_map(|root| style.below(root, source));
         let mut report = Report::default();
         let mut infos: Vec<(u64, String, String)> = Vec::new();
         // Each module of a file of the repo that is not the one Pyrefly checked: its id and name.
@@ -454,11 +457,11 @@ impl Report {
                 if named && let Some(name) = m.get("module_name").and_then(Value::as_str) {
                     let source = m.pointer("/source_path/FileSystem").and_then(Value::as_str);
                     let rel = source
-                        .and_then(|s| roots.iter().find_map(|r| s.strip_prefix(r.as_str())))
-                        .filter(|rel| texts.contains_key(rel));
+                        .and_then(rel_of)
+                        .filter(|rel| texts.contains_key(rel.as_str()));
                     match (m.get("module_id").and_then(id_of), rel) {
                         (Some(id), Some(rel)) => {
-                            again.push((id, rel.to_string(), name.to_string()));
+                            again.push((id, rel, name.to_string()));
                         }
                         _ => {
                             report.outside.insert(name.to_string());
@@ -474,18 +477,18 @@ impl Report {
             ) else {
                 continue;
             };
-            let Some(rel) = roots.iter().find_map(|r| source.strip_prefix(r.as_str())) else {
+            let Some(rel) = rel_of(source) else {
                 continue;
             };
-            if !texts.contains_key(rel) {
+            if !texts.contains_key(rel.as_str()) {
                 continue;
             }
-            report.modules.insert(id, rel.to_string());
+            report.modules.insert(id, rel.clone());
             if let Some(name) = m.get("module_name").and_then(Value::as_str) {
-                report.names.insert(rel.to_string(), name.to_string());
+                report.names.insert(rel.clone(), name.to_string());
             }
-            report.checked.insert(rel.to_string());
-            infos.push((id, rel.to_string(), info.to_string()));
+            report.checked.insert(rel.clone());
+            infos.push((id, rel, info.to_string()));
         }
         let checked: HashMap<&str, u64> = infos
             .iter()
@@ -538,25 +541,22 @@ impl Report {
                 ) else {
                     continue;
                 };
-                let Some(rel) = roots.iter().find_map(|r| source.strip_prefix(r.as_str())) else {
+                let Some(rel) = rel_of(source) else {
                     continue;
                 };
-                let (Some(text), Some(((l1, c1), (l2, c2)))) = (texts.get(rel), range_of(location))
+                let (Some(text), Some(((l1, c1), (l2, c2)))) =
+                    (texts.get(rel.as_str()), range_of(location))
                 else {
                     continue;
                 };
                 let (Some(start), Some(end)) = (text.at(l1, c1), text.at(l2, c2)) else {
                     continue;
                 };
-                report
-                    .errors
-                    .entry(rel.to_string())
-                    .or_default()
-                    .push(Error {
-                        start,
-                        end,
-                        kind: kind.to_string(),
-                    });
+                report.errors.entry(rel).or_default().push(Error {
+                    start,
+                    end,
+                    kind: kind.to_string(),
+                });
             }
         }
         Ok(report)
@@ -1494,7 +1494,7 @@ fn own_packages(repo: &Path, settings: &SettingsFile) -> Vec<String> {
     let folders = settings.folders.iter().map(|folder| dir.join(folder));
     folders
         .filter(|folder| folder.exists())
-        .map(|folder| match folder.canonicalize() {
+        .map(|folder| match folder.canonicalize().map(plain) {
             Ok(real) if real.starts_with(repo) => real,
             _ => folder,
         })
@@ -1621,7 +1621,7 @@ fn may_hold_settings(file: &str, text: &str) -> bool {
 pub(crate) fn in_repo(said: &str, roots: [&Path; 2]) -> String {
     let mut said = said.to_string();
     for root in roots {
-        said = said.replace(&format!("{}/", root.display()), "");
+        said = HERE.without_root(&said, &root.to_string_lossy());
     }
     said.replace(OWN_SETTINGS, ".toml")
 }
@@ -1723,7 +1723,7 @@ fn run_in(
     let python = write_repo(&repo, files, &CONFIG_FILES, &given)?;
     // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
     // file in one is a second module, outside the repo.
-    let own = repo.canonicalize().unwrap_or_else(|_| repo.clone());
+    let own = repo.canonicalize().map_or_else(|_| repo.clone(), plain);
     drop_folders_not_taken(&mut configs, program, &repo, &own, &python)?;
     let projects: Vec<(&SettingsFile, Vec<String>)> = projects_of(&configs)
         .into_iter()
@@ -1792,7 +1792,7 @@ fn run_in(
         return Err(format!("Pyrefly could not read its settings in {said}"));
     }
     let stub_places = stub_places(&own, &python, &configs);
-    let report = Report::read(&out, &repo, files, named || !stubs.is_empty())?;
+    let report = Report::read(HERE, &out, &repo, files, named || !stubs.is_empty())?;
     let folders = projects.iter().flat_map(|(_, folders)| folders);
     let read = folders.filter(|_| folders_not_read_for.is_none());
     Ok(Checked {
@@ -2754,6 +2754,52 @@ mod tests {
     }
 
     #[test]
+    fn a_report_with_windows_paths_names_the_repos_files() {
+        let folder = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-windows-").unwrap();
+        let write = |rel: &str, value: Value| {
+            let file = folder.join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, value.to_string()).unwrap();
+        };
+        write(
+            "pyrefly.pysa.json",
+            serde_json::json!({ "format_version": 1, "modules": [
+                { "module_id": 1, "module_name": "libs.ext", "is_internal": true, "info_filename": "1.json",
+                  "source_path": { "FileSystem": r"C:\s\repo\libs\ext.py" } },
+                { "module_id": 2, "module_name": "ext", "source_path": { "FileSystem": r"c:\s\repo\libs/ext.py" } },
+                { "module_id": 3, "module_name": "app", "is_internal": true, "info_filename": "3.json",
+                  "source_path": { "FileSystem": r"\\?\C:\s\repo\app.py" } },
+                { "module_id": 4, "module_name": "other", "source_path": { "FileSystem": r"C:\s\repo2\app.py" } },
+            ] }),
+        );
+        write(
+            "call_graphs/3.json",
+            serde_json::json!({ "call_graphs": { "f": { "2:1-2:5": { "Call": { "call_targets": [
+                { "target": { "Function": { "module_id": 2, "function_id": "go" } } },
+            ] } } } } }),
+        );
+        write(
+            "errors.json",
+            serde_json::json!({ "errors": [
+                { "module_path": { "FileSystem": r"C:\s\repo\app.py" }, "location": "2:1-2:3", "kind": "unbound-name" },
+            ] }),
+        );
+        let files = [
+            ("libs/ext.py".to_string(), "def go(): ...\n".to_string()),
+            ("app.py".to_string(), "import ext\ngo()\n".to_string()),
+        ];
+        let root = Path::new(r"C:\s\repo");
+        let report = Report::read(PathStyle::Windows, &folder, root, &files, true);
+        let _ = std::fs::remove_dir_all(&folder);
+        let report = report.unwrap();
+        assert_eq!(report.names["libs/ext.py"], "libs.ext");
+        assert_eq!(report.names["app.py"], "app");
+        assert_eq!(report.sites["app.py"][0].targets[0].module, 1);
+        assert_eq!(report.errors["app.py"].len(), 1);
+        assert!(report.outside.contains("other"));
+    }
+
+    #[test]
     fn a_file_a_second_project_loads_is_the_one_checked() {
         let folder = new_folder(&std::env::temp_dir(), "code-graph-pyrefly-report-").unwrap();
         let root = folder.join("repo");
@@ -2788,7 +2834,7 @@ mod tests {
             ("libs/ext.py".to_string(), "class C: ...\n".to_string()),
             ("app.py".to_string(), "import ext\ngo()\n".to_string()),
         ];
-        let read = |named: bool| Report::read(&folder, &root, &files, named).unwrap();
+        let read = |named: bool| Report::read(HERE, &folder, &root, &files, named).unwrap();
         let (by_project, plain) = (read(true), read(false));
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(by_project.sites["app.py"][0].targets[0].module, 1);

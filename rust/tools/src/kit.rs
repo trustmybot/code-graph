@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::lsp::{HERE, PathStyle};
+
 /// The name of the code-graph command, as its messages name it.
 pub const PROGRAM_NAME: &str = "code-graph";
 
@@ -37,33 +39,65 @@ pub const PATH_DELIMITER: char = if cfg!(windows) { ';' } else { ':' };
 /// The separator of a path's parts, as Node's `path.sep`.
 pub const SEP: &str = if cfg!(windows) { "\\" } else { "/" };
 
-/// A path normalised as Node's `path.normalize` does on POSIX: `.` parts and repeated separators
-/// dropped, `..` taken back, a trailing separator dropped; "." for an empty relative path.
+/// The start of an absolute path that no `..` takes back, ending in a separator, and the rest: `/`;
+/// on Windows a drive, a network share, or one separator alone. Nothing for a relative path.
+fn root_of(style: PathStyle, path: &str) -> (String, &str) {
+    let separates = |at: usize| path[at..].starts_with(|c| style.separates(c));
+    if style == PathStyle::Windows {
+        let bytes = path.as_bytes();
+        if bytes.first().is_some_and(u8::is_ascii_alphabetic)
+            && bytes.get(1) == Some(&b':')
+            && separates(2)
+        {
+            return (format!("{}\\", &path[..2]), &path[3..]);
+        }
+        if separates(0) && separates(1) {
+            let mut parts = path[2..].splitn(3, |c| style.separates(c));
+            let mut next = || parts.next().unwrap_or_default();
+            let (server, share, rest) = (next(), next(), next());
+            return (format!(r"\\{server}\{share}\"), rest);
+        }
+    }
+    match separates(0) {
+        true => (sep(style).to_string(), &path[1..]),
+        false => (String::new(), path),
+    }
+}
+
+/// The separator a path is written with.
+fn sep(style: PathStyle) -> &'static str {
+    match style {
+        PathStyle::Posix => "/",
+        PathStyle::Windows => "\\",
+    }
+}
+
+/// A path normalised as Node's `path.normalize`: `.` parts and repeated separators dropped, `..`
+/// taken back, a trailing separator dropped; "." for an empty relative path.
 pub fn normalize(path: &str) -> String {
-    let absolute = path.starts_with('/');
+    normalize_as(HERE, path)
+}
+
+/// [`normalize`] for paths of this style.
+pub(crate) fn normalize_as(style: PathStyle, path: &str) -> String {
+    let (root, rest) = root_of(style, path);
     let mut parts: Vec<&str> = Vec::new();
-    for part in path.split('/') {
+    for part in rest.split(|c| style.separates(c)) {
         match part {
             "" | "." => {}
             ".." => {
                 if parts.last().is_some_and(|last| *last != "..") {
                     parts.pop();
-                } else if !absolute {
+                } else if root.is_empty() {
                     parts.push("..");
                 }
             }
             _ => parts.push(part),
         }
     }
-    let mut joined = parts.join("/");
-    if cfg!(windows) && path.starts_with("//") {
-        // A network path, `//server/share`, keeps both.
-        joined.insert(0, '/');
-    }
-    match (absolute, joined.is_empty()) {
-        (true, _) => format!("/{joined}"),
-        (false, true) => ".".to_string(),
-        (false, false) => joined,
+    match (root.is_empty(), parts.is_empty()) {
+        (true, true) => ".".to_string(),
+        _ => format!("{root}{}", parts.join(sep(style))),
     }
 }
 
@@ -78,10 +112,15 @@ pub fn join(parts: &[&str]) -> String {
 
 /// The path made absolute against the working folder and normalised, as Node's `path.resolve`.
 pub fn resolve(base: &str, path: &str) -> String {
-    if path.starts_with('/') || Path::new(path).is_absolute() {
-        return normalize(path);
+    resolve_as(HERE, base, path)
+}
+
+/// [`resolve`] for paths of this style.
+pub(crate) fn resolve_as(style: PathStyle, base: &str, path: &str) -> String {
+    if !root_of(style, path).0.is_empty() {
+        return normalize_as(style, path);
     }
-    normalize(&format!("{base}/{path}"))
+    normalize_as(style, &format!("{base}/{path}"))
 }
 
 /// The working folder, as `process.cwd()`.
@@ -140,10 +179,22 @@ pub fn arch() -> &'static str {
     }
 }
 
+/// A variable of an environment. Windows reads its name in any case, and writes PATH as `Path`.
+pub(crate) fn variable<'a>(
+    style: PathStyle,
+    env: &'a HashMap<String, String>,
+    name: &str,
+) -> Option<&'a String> {
+    env.get(name).or_else(|| {
+        let mut held = env.iter().filter(|_| style == PathStyle::Windows);
+        held.find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+    })
+}
+
 /// The machine's places now: its PATH and the state folder of the program `program`.
 pub fn machine_places(env: &HashMap<String, String>, program: &str) -> CopyPlaces {
     CopyPlaces {
-        search_path: env.get("PATH").cloned().unwrap_or_default(),
+        search_path: variable(HERE, env, "PATH").cloned().unwrap_or_default(),
         state_dir: program_state_dir(program, env, platform()),
         program: Some(program.to_string()),
         home: env.get("HOME").filter(|home| !home.is_empty()).cloned(),
@@ -232,6 +283,46 @@ mod tests {
         assert_eq!(join(&["a", ""]), "a");
         assert_eq!(resolve("/w", "x/../y"), "/w/y");
         assert_eq!(resolve("/w", "/abs/./p"), "/abs/p");
+    }
+
+    #[test]
+    fn windows_paths_are_joined_and_resolved_as_node_does() {
+        let windows = PathStyle::Windows;
+        for (path, normal) in [
+            (r"C:\a\.\b\..\c\", r"C:\a\c"),
+            ("C:/a//b/c.go", r"C:\a\b\c.go"),
+            (r"C:\..\a", r"C:\a"),
+            ("C:/", r"C:\"),
+            (r"\\server\share\..\a/b", r"\\server\share\a\b"),
+            (r"a/..\..\b", r"..\b"),
+            (r"\a", r"\a"),
+            ("", "."),
+        ] {
+            assert_eq!(normalize_as(windows, path), normal, "{path}");
+        }
+        for (path, absolute) in [
+            ("src/a.c", r"C:\w\src\a.c"),
+            (r"..\a.c", r"C:\a.c"),
+            (r"D:\x\a.c", r"D:\x\a.c"),
+            ("d:/x/a.c", r"d:\x\a.c"),
+            (r"\\server\share\a.c", r"\\server\share\a.c"),
+        ] {
+            assert_eq!(resolve_as(windows, r"C:\w", path), absolute, "{path}");
+        }
+        assert_eq!(normalize_as(PathStyle::Posix, r"//a\b/../c"), "/c");
+        assert_eq!(
+            resolve_as(PathStyle::Posix, "/w", "C:/x"),
+            "/w/C:/x",
+            "a drive is a name on other systems"
+        );
+    }
+
+    #[test]
+    fn windows_reads_a_variable_in_any_case() {
+        let env: HashMap<String, String> = [("Path".to_string(), r"C:\go".to_string())].into();
+        let read = |style| variable(style, &env, "PATH").map(String::as_str);
+        assert_eq!(read(PathStyle::Windows), Some(r"C:\go"));
+        assert_eq!(read(PathStyle::Posix), None);
     }
 
     #[test]

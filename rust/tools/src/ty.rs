@@ -65,7 +65,7 @@ use crate::python_scripts::answer_with_scripts;
 use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
 use crate::running::output_of;
-use crate::scratch::ScratchPlace;
+use crate::scratch::{ScratchPlace, plain};
 use crate::spawn::command_in_own_folder;
 
 /// The program: the user's own `ty`, else code-graph's copy.
@@ -2247,7 +2247,7 @@ fn run_in(
     let lsp = start()?;
     let of_ty = settings_at_root(input.read);
     if !lsp.shown_errors().is_empty() {
-        let own = folder.canonicalize().unwrap_or_else(|_| folder.clone());
+        let own = folder.canonicalize().map_or_else(|_| folder.clone(), plain);
         let said = std::fs::read_to_string(&log).unwrap_or_default();
         let why = why_not_loaded(&said, [&own, &folder]);
         sink.note(&not_taken_note(
