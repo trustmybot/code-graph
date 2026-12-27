@@ -139,7 +139,7 @@ function writeDatabase(repo: string): void {
   writeFiles(repo, { "build/compile_commands.json": JSON.stringify(database) });
 }
 
-describeTypeUses("C and C++", FILES, { runs: HAS_CLANGD, required: false, name: "clangd" }, ({ db, layer, from }) => {
+describeTypeUses("C and C++", FILES, { runs: HAS_CLANGD, required: false, name: "clangd" }, ({ repo, db, layer, from }) => {
   const CROP = "include/farm/crop.h#crop";
   const SEASON = "include/farm/crop.h#season_t";
 
@@ -170,6 +170,13 @@ describeTypeUses("C and C++", FILES, { runs: HAS_CLANGD, required: false, name: 
     expect(from("src/alone.c")).toEqual([]);
     expect(from("src/gate.c")).toEqual(["gate_is_open -> include/farm/api.h#gate_s"]);
     expect(from("src/block.c")).toEqual(["block -> src/block.c#crop"]);
+  });
+
+  // The repo's folder has a `+` and spaces in its name, which clangd writes in a URI otherwise than code-graph does.
+  test("clangd answers for every file, whatever the repo's folder is called", () => {
+    expect(repo()).toContain("c++");
+    const { note } = db().query("SELECT strategy_note AS note FROM layers WHERE layer = ?").get(layer) as { note: string | null };
+    expect(note ?? "").not.toContain("name-based resolution");
   });
 
   test("in C++ a name is the one its nearest scope declares", () => {

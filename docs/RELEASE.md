@@ -53,7 +53,7 @@ The jobs of `ci.yml`. `test` is the one check the rulesets require:
 | `shard 1/4` to `shard 4/4` | `pick`, `core` | The picked bun tests, each file in exactly one shard (`--shard 2/4`). A small pick makes fewer shards. |
 | `test` | all of them | Always runs. Passes only when each job succeeded, or was skipped because the pick had nothing for it. |
 
-- **The shards** are spread by the script's `SECONDS`, how long each slow test file took on GitHub's runner. A file is never split, so the slowest one sets how soon the checks can end: `tests/unit/typescript/compiler-failures-node.test.ts`, or its twin on Bun, about 4 minutes each. Update a time when a file grows slow; a wrong one costs time, never a test.
+- **The shards** are spread by the script's `SECONDS`, how long each slow test file took on GitHub's runner. A file is never split, so the slowest one sets how soon the checks can end: `tests/unit/typescript/compiler-failures-node.test.ts`, or its twin on Bun, about 5 minutes each. Update a time when a file grows slow; a wrong one costs time, never a test.
 - **The build of the Rust core** leaves out link-time optimization (`CARGO_PROFILE_RELEASE_*` in the `core` job), as nobody installs it. The packages of a release keep the profile of `rust/Cargo.toml`. A shard never builds: `CODE_GRAPH_HANDED_OVER_BUILD` makes a build started there fail, saying why.
 - **The cache** keeps Cargo's registry and the dependencies' builds, by runner image, profile, pinned toolchain and `Cargo.lock` (the `cargo-cache` action). The repo's own crates are removed from it and always built from the checkout.
 - **A newer push** to a pull request cancels its older run. A push to `dev` or `main` cancels none.
