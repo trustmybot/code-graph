@@ -72,6 +72,9 @@ const FILES: Record<string, string> = {
   "crate/src/lib.rs": lines("pub mod rate;", "pub mod tax;"),
   "crate/src/rate.rs": lines("pub fn base_rate() -> u32 {", "    1", "}"),
   "crate/src/tax.rs": lines("pub fn tax() -> u32 {", "    2", "}", "", "#[cfg(test)]", "mod tests {", "    #[test]", "    fn adds_the_rate() {", "        let rate = crate::rate::base_rate();", "        assert_eq!(rate, 1);", "    }", "}"),
+  // A product file whose check a placement by name, and not its language, makes test code.
+  "src/ship/rate.ts": lines("export function shipRate(): number { return 1; }"),
+  "src/ship/zone.ts": lines('import { shipRate } from "./rate";', "export function zone(): number { return 2; }", "export function checkShipRate(): boolean { return shipRate() === 1; }"),
 };
 
 let project: string;
@@ -106,8 +109,10 @@ beforeAll(async () => {
       upsertArea(db, HUMAN, { name: "callers", purpose: "Callers.", include: ["src/callers/**"], exclude: [] }, commit),
       upsertArea(db, HUMAN, { name: "ledger", purpose: "The ledger.", include: ["src/ledger/**"], exclude: [] }, commit),
       upsertArea(db, HUMAN, { name: "rates", purpose: "Rates.", include: ["crate/src/rate.rs"], exclude: [] }, commit),
+      upsertArea(db, HUMAN, { name: "ship", purpose: "Shipping.", include: ["src/ship/**"], exclude: [] }, commit),
     ];
-    for (const result of areas) if ("reason" in result) throw new Error(result.reason);
+    const tests = upsertArea(db, HUMAN, { name: "tests", purpose: "Tests.", include: [], exclude: [], symbols: [{ path: "src/ship/zone.ts", qualifiedName: "checkShipRate" }] }, commit);
+    for (const result of [...areas, tests]) if ("reason" in result) throw new Error(result.reason);
     const concept = upsertConcept(db, PLANNER, { name: "pricing", kind: "rule", body: "Prices are rounded.", anchors: [{ path: "src/core/price.ts", qualifiedName: "price" }] }, { repoDir: project, commit });
     if (concept.concept === null) throw new Error(`concept not written: ${concept.missing.join(", ")}`);
   } finally {
@@ -220,6 +225,33 @@ describe("scope from the Rust addon", () => {
     expect(whole.draft.files).toEqual(["crate/src/rate.rs", "crate/src/tax.rs"]);
     const kept = scopeParity({ anchors: ["base_rate"], area: "rates" });
     expect(all(kept).map((f) => f.path)).toEqual(["crate/src/rate.rs"]);
+  });
+
+  test("a test written in a product file is named with its file and symbol, whatever the area to keep (#195)", () => {
+    for (const area of [undefined, "rates"]) {
+      const result = scopeParity({ anchors: ["base_rate"], area });
+      expect(result.productFileTests).toEqual([
+        { test: "crate/src/tax.rs#tests.adds_the_rate", path: "crate/src/tax.rs", qualifiedName: "tests.adds_the_rate", via: ["test:base_rate"], areas: [] },
+      ]);
+      expect([result.tests, result.draft.tests]).toEqual([[], []]);
+    }
+  });
+
+  test("so is a symbol of a product file placed in the tests area by name (#195)", () => {
+    const result = scopeParity({ anchors: ["shipRate"] });
+    expect(result.productFileTests?.map((t) => [t.test, t.areas])).toEqual([["src/ship/zone.ts#checkShipRate", ["tests", "ship"]]]);
+  });
+
+  test("an area to skip leaves out its tests in product files, and tests every one (#195)", () => {
+    expect("productFileTests" in scopeParity({ anchors: ["base_rate"], skip: ["tests"] })).toBe(false);
+    expect("productFileTests" in scopeParity({ anchors: ["shipRate"], skip: ["tests"] })).toBe(false);
+    expect("productFileTests" in scopeParity({ anchors: ["base_rate"], skip: ["tests", "ledger"] })).toBe(false);
+    expect("productFileTests" in scopeParity({ anchors: ["shipRate"], skip: ["ship"] })).toBe(false);
+    expect(scopeParity({ anchors: ["base_rate"], skip: ["ledger"] }).productFileTests).toHaveLength(1);
+  });
+
+  test("a scope with no test in a product file has no such list", () => {
+    expect("productFileTests" in scopeParity({ anchors: ["balance"] })).toBe(false);
   });
 
   test("skipped areas leave out what the anchors bring in, and the search's hits", () => {

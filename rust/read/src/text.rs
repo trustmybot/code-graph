@@ -746,6 +746,18 @@ pub fn scope_lines(answer: &Value) -> Vec<String> {
         lines.push("Tests:".to_string());
         lines.extend(tests.iter().map(file_line));
     }
+    let in_product_files = list(answer, "productFileTests");
+    if !in_product_files.is_empty() {
+        lines.push("Tests in product files:".to_string());
+        lines.extend(in_product_files.iter().map(|t| {
+            format!(
+                "  {}  ({}){}",
+                text(t, "test"),
+                join(list(t, "via"), ", "),
+                areas_tag(t.get("areas"))
+            )
+        }));
+    }
     if files.is_empty() && tests.is_empty() {
         lines.extend(not_read_lines(answer));
     }
@@ -1677,6 +1689,27 @@ mod tests {
                 "    file      src/dashboard/record/queries.ts",
                 "  loadRecrds, nearest:",
                 "    function  loadRecords  src/dashboard/record/queries.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_scope_lists_the_tests_in_product_files_by_name() {
+        let answer = json!({
+            "files": [{"path": "src/rate.rs", "via": ["anchor"], "areas": []}],
+            "tests": [], "unresolvedAnchors": [], "concepts": [],
+            "productFileTests": [{
+                "test": "src/tax.rs#tests.adds", "path": "src/tax.rs",
+                "qualifiedName": "tests.adds", "via": ["test:rate"], "areas": ["tax"]
+            }]
+        });
+        assert_eq!(
+            scope_lines(&answer),
+            [
+                "Files:",
+                "  src/rate.rs  (anchor)",
+                "Tests in product files:",
+                "  src/tax.rs#tests.adds  (test:rate)  [tax]",
             ]
         );
     }

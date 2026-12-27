@@ -1727,7 +1727,7 @@ Where an area shows:
 - **Answers.** Every file's answer names the file's areas, and every function's its own, main one first: a function placed by name shows its placements before its file's areas.
 - **Search and scoping** can stay inside one area and the areas nested in it, or leave areas out, such as tests. A filter matches any area a file is in, and for a function any of the function's own areas. The anchors a caller names stay in a scope regardless.
   - **An area to keep chooses a scope's product files, not its tests.** Tests usually sit in an area of their own, so a test file that covers a widened symbol (a `test:<name>` reason) stays whatever its area, with its reasons and order. A test file that is in scope only as a caller, an importer or a table's definer is kept to the asked area, as product files are.
-  - **An area to skip leaves out everything in it, tests too.** Skipping `tests` leaves a scope's tests out, with or without an area to keep.
+  - **An area to skip leaves out everything in it, tests too.** Skipping `tests` leaves a scope's tests out, with or without an area to keep, those written in product files included.
 - **The dashboard's Code page** names each file's and folder's main area in a column of the folder's list.
 
 #### Test code and production code
@@ -1752,7 +1752,7 @@ Where an area shows:
 - **Answers say it.** A file's answer and a search hit on a file carry the file's `codeType`; a function's answer and a search hit on a function carry the function's own.
 - **A symbol's tests** are the test code that calls or imports it, directly or through its production callers at any depth: a test file by its path, and test code inside a production file as `path#QualifiedName`. A test's own callers are not followed.
   - **Example.** `round` is called only by `tests.rounds_half_up` in the same file. Its tests are `src/money.rs#tests.rounds_half_up`.
-- **A scope's split** into files and tests goes by the file's code type.
+- **A scope's split** into files and tests goes by the file's code type. A covering test written inside a production file is in neither list, so the scope names it in `productFileTests`, as `tests-for` does (`path#QualifiedName`), with its file, its symbol, its `test:<name>` reasons and its own areas (trustmybot/code-graph#195); the text answer lists them under `Tests in product files:`. An area to keep leaves none of them out, and an area to skip those that are in it. The field is absent when there is none, and `draft` holds files alone.
 - **A caller file's tests in a close** (`callerFilesOf`) are named the same way: the test code that reaches the calling code, and each test inside that file that calls the changed symbol itself.
 - **A close reads the same area** when it tells a task's test files from its other files: for the changelog reminder and for the report of existing tests a task changed. That read is read-only: it never upgrades the graph and waits at most a second on one another process has locked. With no graph for the repo, a locked graph, or one of another schema version, it uses the built-in rule.
 

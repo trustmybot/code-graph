@@ -1,6 +1,6 @@
 //! A task's scope: the files a task's objective and anchors reach, with their seeds, widening, the
 //! files that define a table, the area filter, order and split into files and tests.
-use crate::areas::{self, Area, AreaFilter, TEST_LANE};
+use crate::areas::{self, Area, AreaFilter, SymbolAt, TEST_LANE};
 use crate::card::{
     Judged, NAMED_SOURCE, TestJudge, is_table_node, listed_callers_and_importers, module_of,
 };
@@ -54,6 +54,18 @@ pub struct ScopeFile {
     pub areas: Vec<String>,
 }
 
+/// A test written inside a product file, such as a Rust `#[test]`, that covers a widened row.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProductFileTest {
+    /// Its name as `tests_for` gives it: `path#qualifiedName`.
+    pub test: String,
+    pub path: String,
+    pub qualified_name: String,
+    pub via: Vec<String>,
+    pub areas: Vec<String>,
+}
+
 /// A concept on a file in scope.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +98,10 @@ pub struct AnchorSuggestion {
 pub struct ScopeResult {
     pub files: Vec<ScopeFile>,
     pub tests: Vec<ScopeFile>,
+    /// The covering tests in product files, which `tests`, a list of files, cannot name; left out
+    /// when there is none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub product_file_tests: Vec<ProductFileTest>,
     pub unresolved_anchors: Vec<String>,
     /// For each unresolved anchor with any, the nearest files or symbols; left out when none has any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -375,6 +391,50 @@ fn stays(filter: Option<&AreaFilter>, reasons: &Reasons, path: &str) -> bool {
     })
 }
 
+/// The tests in product files that `reasons` holds by name, less those in an area to skip, the ones
+/// with the most reasons first. An area to keep chooses the product files alone, so it leaves none out.
+fn product_file_tests(
+    db: &Connection,
+    layer: &str,
+    all_areas: &[Area],
+    filter: Option<&AreaFilter>,
+    mut reasons: Reasons,
+) -> rusqlite::Result<Vec<ProductFileTest>> {
+    let mut tests = Vec::new();
+    for test in reasons.order {
+        let asked = find::asked(db, layer, &test, None)?;
+        let Some(path) = asked.file else { continue };
+        let symbol = SymbolAt {
+            id: None,
+            path,
+            qualified_name: asked.name,
+        };
+        let areas = areas::areas_of_symbols(db, all_areas, layer, &[symbol])?
+            .pop()
+            .unwrap_or_default()
+            .names;
+        if filter.is_some_and(|filter| filter.skips_test(&areas)) {
+            continue;
+        }
+        let mut via = reasons.by_path.remove(&test).unwrap_or_default();
+        via.sort_by(|a, b| utf16_compare(a, b));
+        tests.push(ProductFileTest {
+            path: path.to_string(),
+            qualified_name: asked.name.to_string(),
+            test,
+            via,
+            areas,
+        });
+    }
+    tests.sort_by(|a, b| {
+        b.via
+            .len()
+            .cmp(&a.via.len())
+            .then_with(|| locale_compare(&a.test, &b.test))
+    });
+    Ok(tests)
+}
+
 /// `scope(db, layer, { objective, anchors, k, filter })`.
 pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Result<ScopeResult> {
     let filter = input.filter;
@@ -470,6 +530,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
     }
 
     // One walk finds the tests of every widened row, as each row's card lists them.
+    let mut in_product_files = Reasons::default();
     let tests_of = impact::test_names_of_rows(db, layer, &seeds.iter().collect::<Vec<_>>())?;
     for (row, tests) in seeds.iter().zip(tests_of) {
         let (callers, importers) = listed_callers_and_importers(db, layer, row)?;
@@ -485,7 +546,11 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             reasons.add(&importer.path, format!("import:{label}"));
         }
         for test in &tests {
-            reasons.add(test, format!("{TEST_REASON}{label}"));
+            let named = match file_row(db, layer, test)? {
+                Some(_) => &mut reasons,
+                None => &mut in_product_files,
+            };
+            named.add(test, format!("{TEST_REASON}{label}"));
         }
     }
 
@@ -555,6 +620,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         .partition(|file| file.code_type == TEST_LANE);
     let file_paths: Vec<&str> = files.iter().map(|file| file.path.as_str()).collect();
     let concepts = concepts_on(db, &file_paths)?;
+    let product_file_tests = product_file_tests(db, layer, &all_areas, filter, in_product_files)?;
     let draft = ScopeDraft {
         files: files.iter().map(|file| file.path.clone()).collect(),
         tests: tests.iter().map(|file| file.path.clone()).collect(),
@@ -562,6 +628,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
     Ok(ScopeResult {
         files,
         tests,
+        product_file_tests,
         unresolved_anchors,
         anchor_suggestions: anchor_suggestions_found,
         folder_files_not_widened: (folder_files_not_widened > 0)

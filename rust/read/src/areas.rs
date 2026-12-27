@@ -586,6 +586,13 @@ impl AreaFilter {
         self.skip_files.contains(path)
     }
 
+    /// Whether a test in a product file, itself in `areas`, is left out: by an area to leave out that
+    /// it is in, or with the tests area, which stands for all test code, a language's mark included.
+    pub fn skips_test(&self, areas: &[String]) -> bool {
+        self.skip_names.contains(TESTS_AREA)
+            || areas.iter().any(|name| self.skip_names.contains(name))
+    }
+
     /// `symbolAreaFilter`'s answer: whether a symbol stays by its own areas.
     pub fn keeps_symbol(
         &self,
