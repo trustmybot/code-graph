@@ -315,6 +315,9 @@ pub(crate) struct DeclaredSymbol {
     default_export: i64,
     /// Whether it is a member of a class under a computed name (`has_computed_name`).
     computed_member: bool,
+    /// Whether it is a named method of a TypeScript or JavaScript class expression, which has no
+    /// symbol: not its constructor, nor a member under a computed name.
+    of_class_expression: bool,
 }
 
 /// `namedSymbolsOfKinds`: the named symbols of the layer of one of `kinds`, by path and line.
@@ -327,15 +330,20 @@ fn named_symbols_of_kinds(
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
     db.prepare_cached(&format!(
         "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id, s.default_export,
-            s.kind = '{METHOD_KIND}' AND {IN_SCRIPT} AND EXISTS (SELECT 1 FROM symbols p WHERE p.id = s.parent_id AND p.kind = '{TYPE_KIND}')
+            s.kind = '{METHOD_KIND}' AND {IN_SCRIPT}, EXISTS (SELECT 1 FROM symbols p WHERE p.id = s.parent_id AND p.kind = '{TYPE_KIND}')
         FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
     ))?
     .query_map(params![layer, kinds], |row| {
         let symbol = symbol_row(row)?;
-        let of_class: bool = row.get(14)?;
+        let script_member: bool = row.get(14)?;
+        let of_type: bool = row.get(15)?;
+        let computed = script_member && has_computed_name(&symbol.qualified_name, &symbol.signature);
         Ok(DeclaredSymbol {
-            computed_member: of_class
-                && has_computed_name(&symbol.qualified_name, &symbol.signature),
+            computed_member: of_type && computed,
+            of_class_expression: script_member
+                && !of_type
+                && !computed
+                && symbol.name != "constructor",
             row: symbol,
             makes_objects: row.get(10)?,
             constructs: row.get(11)?,
@@ -524,6 +532,60 @@ fn holders_of(
         }
     }
     Ok(holders)
+}
+
+/// Whether a variable's or a field's signature gives it a class expression alone, with no base, no
+/// `implements` and no type of its own: `const Anon = class { … }`. Nothing but the class itself then
+/// says how its methods are called.
+fn holds_plain_class(signature: &str) -> bool {
+    let tokens = top_level_tokens(signature);
+    let Some(at) = tokens.iter().position(|t| *t == "=") else {
+        return false;
+    };
+    let (declared, value) = tokens.split_at(at);
+    if declared.contains(&":") {
+        return false;
+    }
+    match value {
+        ["=", "class", "{", end @ ..] => matches!(end, [] | [";"]),
+        ["=", "class", name, "{", end @ ..] => {
+            name.starts_with(is_word) && matches!(end, [] | [";"])
+        }
+        _ => false,
+    }
+}
+
+/// Those of `symbols` that are methods of a class expression a holder has as its whole value: as with
+/// a class declaration, code that reads the class calls none of its methods, which are reached
+/// through its objects. A class with a base, an `implements` or a typed holder is left out: what
+/// declares the method may call it, and no symbol of the class links the two. So is a method whose
+/// name an unresolved use has, which may be a call on such an object.
+fn reached_through_objects(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+    holders: &HashMap<i64, i64>,
+) -> rusqlite::Result<HashSet<i64>> {
+    let mut signature = db.prepare_cached("SELECT signature FROM symbols WHERE id = ?")?;
+    let mut found = HashSet::new();
+    for symbol in symbols.iter().filter(|s| s.of_class_expression) {
+        let Some(holder) = holders.get(&symbol.row.id) else {
+            continue;
+        };
+        let text: String = signature.query_row([holder], |row| row.get(0))?;
+        if holds_plain_class(&text) {
+            found.insert(symbol.row.id);
+        }
+    }
+    if !found.is_empty() {
+        let unresolved = unresolved_by_name(db, layer)?;
+        for symbol in symbols {
+            if unresolved.contains_key(&symbol.row.name) {
+                found.remove(&symbol.row.id);
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// The other half of each accessor of `symbols` that has a getter and a setter: two TypeScript or
@@ -1209,6 +1271,8 @@ pub(crate) struct UseRead {
     importers: HashMap<i64, Vec<RefInto>>,
     /// The variable or field each symbol written in the value of one is held by (`holders_of`).
     pub(crate) holders: HashMap<i64, i64>,
+    /// The held symbols a use of the holder is no use of (`reached_through_objects`).
+    through_objects: HashSet<i64>,
     holder_readers: HashMap<i64, Vec<RefInto>>,
     holder_importers: HashMap<i64, Vec<RefInto>>,
     mays: HashMap<i64, Vec<RefInto>>,
@@ -1299,6 +1363,7 @@ pub(crate) fn read_uses(
     Ok(UseRead {
         callers,
         importers,
+        through_objects: reached_through_objects(db, layer, &symbols, &holders)?,
         holders,
         holder_readers,
         holder_importers,
@@ -1332,7 +1397,11 @@ impl UseRead {
             }
             found
         };
-        let holder = self.holders.get(&id).copied();
+        let holder = self
+            .holders
+            .get(&id)
+            .copied()
+            .filter(|_| !self.through_objects.contains(&id));
         let of_holder = |refs| refs_of_holder(refs, holder, id);
         let mut calling = into(&self.callers);
         calling.extend(of_holder(&self.holder_readers));
@@ -2382,6 +2451,24 @@ mod tests {
             ("Bag.load", "load(): [number]", false),
         ] {
             assert_eq!(super::has_computed_name(name, signature), is, "{signature}");
+        }
+    }
+
+    #[test]
+    fn a_plain_class_is_a_holders_whole_value_with_no_base_and_no_type() {
+        for (signature, is) in [
+            ("const Anon = class { run() { return 1; } };", true),
+            ("const Anon = class Inner { a = { b: 1 }; };", true),
+            ("static Part = class { run() { return th", true),
+            ("const Anon = class extends Base { run() {} };", false),
+            ("const Anon = class Inner extends Base { run() {} };", false),
+            ("const Anon = class implements Shape { run() {} };", false),
+            ("const Anon: new () => Shape = class { run() {} };", false),
+            ("const parts = { Inner: class { run() {} } };", false),
+            ("const made = new (class { run() {} })();", false),
+            ("let later", false),
+        ] {
+            assert_eq!(super::holds_plain_class(signature), is, "{signature}");
         }
     }
 

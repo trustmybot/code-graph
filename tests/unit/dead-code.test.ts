@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import type { Actor } from "../../src/index.ts";
 import { errorsOf, runCli } from "./rust-cli.ts";
-import { buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
+import { buildLayer, deadCode, type DeadCodeAnswer, type DeadCodeRow, EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, impact, layerRow, lookupSymbol, OlderExtractorError, openGraphDb, openGraphDbReadOnly, upsertArea } from "../../src/index.ts";
 import { createServer } from "../../src/mcp/index.ts";
 import { gitRepo } from "../lib/project.ts";
 import { MAIN_LAYER } from "../lib/values.ts";
@@ -518,6 +518,39 @@ describe("overrides called through their base", () => {
       const unused = names(answer.rows, "unused");
       expect(unused).toContain("Owner.run");
       expect(unused).not.toContain("Helper.run");
+    });
+
+    // As with a class declaration, code that reads the class calls none of its methods; a function
+    // in a table, a constructor and a class a base or an interface may call stay with their holder.
+    test(`a reader of a const that holds a class is no caller of the class's methods (${strategy})`, async () => {
+      const classRepo = path.join(scratch, `held-class-${strategy}`);
+      gitRepo(classRepo, {
+        "src/held.ts": [
+          "export class Base { start(): void { this.hook(); } hook(): void {} }",
+          "export const Anon = class {",
+          "  constructor() {}",
+          "  run(): number { return 1; }",
+          "  idle(): number { return 2; }",
+          "  [Symbol.iterator]() {}",
+          "};",
+          "export const Heir = class extends Base {",
+          "  hook(): void {}",
+          "};",
+          "export const table = { pick(): number { return 3; } };",
+          "",
+        ].join("\n"),
+        "src/reader.ts": ['import { Anon, Heir, table } from "./held";', "export function read() { return [Anon, Heir, table]; }", "export function use() { return new Anon().run(); }", "read();", "use();", ""].join("\n"),
+      });
+      const err: string[] = [];
+      expect(await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: classRepo })).toBe(0);
+      expect(errorsOf(err)).toBe("");
+      const db = openGraphDb(classRepo);
+      try {
+        expect(names(deadCode(db, MAIN_LAYER, { limit: 100 }).rows, "unused").filter((name) => !name.startsWith("Base"))).toEqual(["idle"]);
+        expect(impact(db, MAIN_LAYER, "idle")).toMatchObject({ symbol: { qualifiedName: "idle" }, callers: [], total: 0 });
+      } finally {
+        db.close();
+      }
     });
   }
 });
