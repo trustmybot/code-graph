@@ -72,7 +72,7 @@ fn is_decorator_name(attribute: Node<'_>) -> bool {
 
 /// Whether a name is written to, itself or as an item of a tuple or list of targets, or is a
 /// parameter.
-fn is_target(node: Node<'_>) -> bool {
+pub fn is_target(node: Node<'_>) -> bool {
     let mut child = node;
     let parent = ancestors(node).find(|p| {
         let group = TARGET_GROUPS.contains(&p.kind()) || p.kind() == "dictionary_splat_pattern";

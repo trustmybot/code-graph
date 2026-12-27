@@ -146,6 +146,8 @@ pub struct ExtractedSymbol {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
     /// The members a TypeScript or JavaScript type declares that hold no function (`data`).
+    /// In Python, the names of a class, none of them in `fields`, whose read gives no plain method:
+    /// its accessors, and the names its methods bind on `self` or `cls`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Vec<String>>,
     /// 1 on the getter of an accessor that has a setter too (`getter`).

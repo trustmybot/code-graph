@@ -84,6 +84,8 @@ fn copy_path(rel: &str, taken: &HashSet<String>) -> String {
 /// The build's sink, told of the scripts by their names in the repo.
 struct InRepo<'a> {
     scripts: &'a Scripts,
+    /// The build's accesses, those of a file the tool is not given included.
+    accesses: &'a [ToolCall],
     sink: &'a mut dyn ToolSink,
 }
 
@@ -101,7 +103,12 @@ impl ToolSink for InRepo<'_> {
         self.sink.made(nodes);
     }
     fn accessed(&mut self, answers: Vec<AccessAnswer>) {
-        self.sink.accessed(answers);
+        let mut answers = answers.into_iter();
+        let of = |access: &ToolCall| match self.scripts.is_left(&access.path) {
+            true => AccessAnswer::default(),
+            false => answers.next().unwrap_or_default(),
+        };
+        self.sink.accessed(self.accesses.iter().map(of).collect());
     }
 }
 
@@ -137,12 +144,16 @@ pub(crate) fn answer_with_scripts(
         read: input.read,
         nodes: input.nodes.iter().map(node).collect(),
         calls: input.calls.iter().filter(is_given).map(call).collect(),
-        // Python's tools answer for no field.
+        // Python's tools answer for no field, but for a method read where a field may be.
         fields: None,
-        accesses: None,
+        accesses: input
+            .accesses
+            .as_ref()
+            .map(|all| all.iter().filter(is_given).map(call).collect()),
     };
     let mut in_repo = InRepo {
         scripts: &scripts,
+        accesses: input.accesses.as_deref().unwrap_or_default(),
         sink,
     };
     let answered = answer(&given, &mut in_repo).map_err(|message| scripts.in_repo(&message))?;
@@ -291,5 +302,46 @@ mod tests {
                 copy.rsplit_once('/').map(|p| p.0)
             );
         }
+    }
+
+    #[test]
+    fn an_access_in_a_script_left_out_has_an_empty_answer_and_the_rest_keep_theirs() {
+        #[derive(Default)]
+        struct Methods(Vec<Vec<usize>>);
+        impl ToolSink for Methods {
+            fn accessed(&mut self, answers: Vec<AccessAnswer>) {
+                self.0 = answers.into_iter().map(|a| a.methods).collect();
+            }
+        }
+        let rels = ["run", "serve", "serve.py"];
+        let read = |rel: &&str| ToolCall {
+            path: rel.to_string(),
+            pos: 0,
+            name: "f".to_string(),
+            in_macro: false,
+            read: true,
+        };
+        let input = ToolInput {
+            files: files(&rels),
+            configs: Vec::new(),
+            read: &|_| None,
+            nodes: Vec::new(),
+            calls: Vec::new(),
+            fields: None,
+            accesses: Some(rels.iter().map(read).collect()),
+        };
+        let mut told = Methods::default();
+        answer_with_scripts(&input, &mut told, |given, sink| {
+            let asked = given.accesses.as_deref().unwrap_or_default();
+            assert!(asked.iter().all(|a| a.path.ends_with(".py")));
+            let answer = |n: usize| AccessAnswer {
+                methods: vec![n],
+                ..AccessAnswer::default()
+            };
+            sink.accessed((0..asked.len()).map(answer).collect());
+            Ok(Answered::Answers(Vec::new()))
+        })
+        .expect("answers");
+        assert_eq!(told.0, [vec![0], vec![], vec![1]]);
     }
 }

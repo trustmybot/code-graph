@@ -33,7 +33,8 @@ pub struct ToolCall {
     )]
     pub in_macro: bool,
     /// Set on a member read as a value and not called, which is answered as a call of it is, but an
-    /// accessor's getter alone, and `NotACall` for a member that holds no function.
+    /// accessor's getter alone, and `NotACall` for a member that holds no function; among the
+    /// accesses, on one that reads a field and writes none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read: bool,
 }
@@ -48,11 +49,14 @@ pub struct ToolField {
 }
 
 /// The tool's answer for one access: the fields it proves the access reaches and the accessors it
-/// proves the access runs instead, by index; both empty when it proves neither.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+/// proves the access runs instead, by index; and the methods, no accessor among them, it proves a read
+/// to give as a value. All empty when it proves none.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct AccessAnswer {
     pub fields: Vec<usize>,
     pub accessors: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub methods: Vec<usize>,
 }
 
 /// Why an unresolved call has no target, from the tool's own facts at the call: one closed set for

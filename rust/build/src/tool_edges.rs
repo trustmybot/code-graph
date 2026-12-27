@@ -122,11 +122,12 @@ fn own_name(qualified_name: &str) -> &str {
 }
 
 /// A tool's answer for an access of a field, by symbol rows: the fields it reaches and the
-/// accessors it runs instead, or the type a use of a type names.
+/// accessors it runs instead, or the type a use of a type names; and the methods a read of it gives.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldAccess {
     pub fields: Vec<usize>,
     pub accessors: Vec<usize>,
+    pub methods: Vec<usize>,
 }
 
 /// What the tools answered for a commit: each call's answer and each access's, by the edge's row in
@@ -784,7 +785,7 @@ pub(crate) fn tool_edges(
                         pos: pos as u32,
                         name: edge.dst_name.clone(),
                         in_macro: false,
-                        read: false,
+                        read: edge.kind == FIELD_EDGES[0],
                     });
                     access_rows.push((edge_offset + i, &edge.kind));
                 }
@@ -914,13 +915,15 @@ pub(crate) fn tool_edges(
         for (i, answer) in access_answers.into_iter().enumerate() {
             if let Some(&(row, kind)) = access_rows.get(i) {
                 // javac is given no library, so what it cannot tell is left to name-based resolution,
-                // and so is `Outer.Inner`, written as a field's read is, when it names a type.
+                // and so is `Outer.Inner`, written as a field's read is, when it names a type. Python's
+                // tools answer for the methods read alone, and leave the rest to it.
                 let named = if kind == TYPE_USE {
                     &answer.accessors
                 } else {
                     &answer.fields
                 };
-                if named.is_empty() && langs.contains(&"java") {
+                let by_name = langs.contains(&"java") || langs.contains(&"python");
+                if named.is_empty() && answer.methods.is_empty() && by_name {
                     continue;
                 }
                 accesses.insert(
@@ -928,6 +931,7 @@ pub(crate) fn tool_edges(
                     FieldAccess {
                         fields: answer.fields.iter().map(|f| field_rows[*f]).collect(),
                         accessors: answer.accessors.iter().map(|n| node_rows[*n]).collect(),
+                        methods: answer.methods.iter().map(|n| node_rows[*n]).collect(),
                     },
                 );
             }
@@ -988,6 +992,7 @@ pub(crate) fn tool_edges(
                 FieldAccess {
                     fields: access.fields.into_iter().map(row).collect(),
                     accessors: access.accessors.into_iter().map(row).collect(),
+                    methods: access.methods.into_iter().map(row).collect(),
                 },
             )
         })

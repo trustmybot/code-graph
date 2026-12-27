@@ -123,7 +123,9 @@ pub struct Candidate {
     /// The names a class binds to anything but a method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
-    /// The members a TypeScript or JavaScript type declares that hold no function.
+    /// The members a TypeScript or JavaScript type declares that hold no function; in Python, the
+    /// names of a class, none of them in `fields`, whose read, with no call, gives no plain method:
+    /// an accessor, or a name a method binds on `self` or `cls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Vec<String>>,
     /// 1 on the getter of an accessor that has a setter too.
@@ -399,6 +401,12 @@ impl Member {
 /// Whether a class binds `name` to anything but a method.
 fn binds(cls: &Candidate, name: &str) -> bool {
     cls.fields.iter().flatten().any(|n| n == name)
+}
+
+/// Whether a read of `name` on a Python class or its object may give anything but a plain method the
+/// class defines.
+fn reads_no_method(cls: &Candidate, name: &str) -> bool {
+    binds(cls, name) || cls.data.iter().flatten().any(|n| n == name)
 }
 
 /// The one item of a list, else None: two that share a name prove neither.
@@ -1584,6 +1592,46 @@ impl Resolver {
             None => self.own_field(cls, name),
             Some(_) => None,
         })
+    }
+
+    /// The method an attribute of a Python object read with no call gives, `self.handler`, on the
+    /// proof a call of it needs: a method that is no accessor, of the first class in the lookup order
+    /// that has the name.
+    pub fn method_read(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        if !self.is_python(from) || edge.bound.as_deref() == Some("value") {
+            return None;
+        }
+        let name = edge.dst_name.as_str();
+        let own = |cls: &Candidate| {
+            if reads_no_method(cls, name) {
+                return Member::Unproven;
+            }
+            match self.own_methods(cls, name)[..] {
+                [] => Member::Absent,
+                [one] => Member::Found(one),
+                _ => Member::Unproven,
+            }
+        };
+        if let Some(held) = self.receiver(from, edge).ok()? {
+            return own(self.held_class(&held)?).id();
+        }
+        let hint = edge.hint.as_deref()?;
+        let cls = self.class_of(from, hint, Some(edge.line)).ok()??;
+        match edge.bound.as_deref() {
+            Some("self") => self.inherited(cls, own).id(),
+            None => own(cls).id(),
+            Some(_) => None,
+        }
+    }
+
+    /// Whether a symbol is a method its class gives a read of its name as a value.
+    pub fn is_plain_method(&self, id: u64) -> bool {
+        self.candidate(id)
+            .filter(|c| c.kind == labels::METHOD)
+            .and_then(|c| Some((c, self.candidate(c.parent?)?)))
+            .is_some_and(|(method, cls)| {
+                !reads_no_method(cls, &short_name(&method.kind, &method.qualified_name))
+            })
     }
 
     /// Whether a symbol of the repo, a member or not, is named `name`.
@@ -3605,5 +3653,50 @@ mod tests {
         assert_eq!(r.method_of(last, "m", false), Member::Found(201));
         assert_eq!(r.field_of(last, "x"), Member::Found(202));
         assert_eq!(r.method_of(last, "nobody", false), Member::Absent);
+    }
+
+    #[test]
+    fn a_python_method_read_as_a_value_is_the_one_a_call_there_runs() {
+        let class = |id: u64, name: &str, bases: &[&str], data: &[&str]| Candidate {
+            makes_objects: Some(1),
+            bases: Some(bases.iter().map(|b| b.to_string()).collect()),
+            data: Some(data.iter().map(|d| d.to_string()).collect()),
+            ..candidate(id, "a.py", labels::TYPE, name)
+        };
+        let method = |id: u64, name: &str, parent: u64| Candidate {
+            parent: Some(parent),
+            ..candidate(id, "a.py", labels::METHOD, name)
+        };
+        let of = resolver(
+            vec![
+                class(0, "A", &[], &["total"]),
+                method(1, "A.run", 0),
+                method(2, "A.total", 0),
+                class(3, "B", &["A"], &[]),
+                class(4, "C", &["A"], &["run"]),
+                class(5, "D", &["Outside"], &[]),
+            ],
+            &[],
+        );
+        let read = |name: &str, class: &str, bound: Option<&str>| {
+            let edge = ExtractedEdge {
+                kind: FIELD_EDGES[0].to_string(),
+                dst_name: name.to_string(),
+                line: 9,
+                hint: Some(class.to_string()),
+                bound: bound.map(str::to_string),
+                ..ExtractedEdge::default()
+            };
+            of.method_read("a.py", &edge)
+        };
+        assert_eq!(read("run", "A", Some("self")), Some(1));
+        assert_eq!(read("run", "B", Some("self")), Some(1));
+        assert_eq!(read("run", "A", None), Some(1));
+        assert_eq!(read("run", "B", None), None);
+        assert_eq!(read("run", "C", Some("self")), None);
+        assert_eq!(read("run", "D", Some("self")), None);
+        assert_eq!(read("total", "B", Some("self")), None);
+        assert_eq!(read("run", "A", Some("value")), None);
+        assert!(of.is_plain_method(1) && !of.is_plain_method(2) && !of.is_plain_method(0));
     }
 }

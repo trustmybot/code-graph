@@ -1111,7 +1111,8 @@ fn apply_layer(
             continue;
         }
         if let Some(field_kind) = FIELD_EDGES.iter().copied().find(|k| *k == kind) {
-            if let Some(access) = accessed(index, edge) {
+            let access = accessed(index, edge);
+            if let Some(access) = access.filter(|a| a.methods.is_empty()) {
                 // The tool's answer decides an access it answered: each field it reaches, and each
                 // accessor it runs instead, as a call.
                 for dst in &access.fields {
@@ -1126,15 +1127,40 @@ fn apply_layer(
                 }
             } else if let Some(proof) =
                 own_proof(*symbol_index, edge).or_else(|| resolver.resolve(file, edge))
-                && field_edge(
-                    *symbol_index,
-                    field_kind,
-                    proof.dst as usize,
-                    edge,
-                    NAME_BASED,
-                )?
             {
-                written += 1;
+                let dst = proof.dst as usize;
+                if field_edge(*symbol_index, field_kind, dst, edge, NAME_BASED)? {
+                    written += 1;
+                }
+            } else if field_kind == FIELD_EDGES[0] {
+                // A read that names no field may give a method as a value, which is a use of it.
+                let typed: Vec<u64> = access
+                    .iter()
+                    .flat_map(|a| a.methods.iter().map(|dst| *dst as u64))
+                    .collect();
+                let (methods, provenance) = if typed.is_empty() {
+                    let named = resolver.method_read(file, edge);
+                    (named.into_iter().collect(), NAME_BASED)
+                } else {
+                    (typed, TYPE_BASED)
+                };
+                for dst in methods {
+                    if !resolver.is_plain_method(dst) || !value_reads.insert((*symbol_index, dst)) {
+                        continue;
+                    }
+                    written += 1;
+                    write::write_edge(
+                        db,
+                        layer,
+                        &EdgeRow {
+                            dst_id: Some(ids[dst as usize]),
+                            kind: VALUE_REFERENCE.to_string(),
+                            resolution: "exact".to_string(),
+                            strategy: Some(provenance.to_string()),
+                            ..edge_row(*symbol_index, edge)
+                        },
+                    )?;
+                }
             }
             continue;
         }

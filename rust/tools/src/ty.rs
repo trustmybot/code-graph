@@ -47,9 +47,9 @@ use std::sync::LazyLock;
 use tree_sitter::{Node, Parser};
 
 use crate::contract::{
-    Answered, BuiltWith, FoundCopy, LanguageTool, Opened, OpenedTool, ProgramCopy, ReleaseArchive,
-    ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease, ToolSink,
-    UnresolvedReason,
+    AccessAnswer, Answered, BuiltWith, FoundCopy, LanguageTool, Opened, OpenedTool, ProgramCopy,
+    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease,
+    ToolSink, UnresolvedReason,
 };
 use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, at_least, version_numbers};
@@ -63,7 +63,7 @@ use crate::python_env::{
 };
 use crate::python_init::Constructions;
 use crate::python_scripts::answer_with_scripts;
-use crate::python_types::{ClassId, PythonModules, PythonTool, PythonTypes, RunAgain};
+use crate::python_types::{ClassId, Nodes, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::python_values::{Infer, answer_values};
 use crate::running::output_of;
 use crate::scratch::{ScratchPlace, plain};
@@ -620,46 +620,6 @@ struct AtCall<'a> {
     definition: Option<Vec<Goal>>,
     type_definition: Option<Vec<Goal>>,
     hover: Option<&'a str>,
-}
-
-/// A node of the graph: its index, its first line and its last.
-type Lines = (usize, u32, u32);
-
-/// The nodes of the graph by file and name.
-struct Nodes<'a> {
-    by_name: HashMap<(&'a str, &'a str), Vec<Lines>>,
-}
-
-impl<'a> Nodes<'a> {
-    fn new(nodes: &'a [ToolNode]) -> Self {
-        let mut by_name: HashMap<(&str, &str), Vec<Lines>> = HashMap::new();
-        for (i, n) in nodes.iter().enumerate() {
-            by_name
-                .entry((&n.path, &n.name))
-                .or_default()
-                .push((i, n.start, n.end));
-        }
-        Nodes { by_name }
-    }
-
-    /// The innermost nodes of a name, in a file, whose lines hold a line; several alike: no proof
-    /// picks one.
-    fn innermost(&self, file: &str, name: &str, line: u32) -> Vec<usize> {
-        let fit: Vec<&Lines> = self
-            .by_name
-            .get(&(file, name))
-            .into_iter()
-            .flatten()
-            .filter(|n| n.1 <= line && n.2 >= line)
-            .collect();
-        let Some(size) = fit.iter().map(|n| n.2 - n.1).min() else {
-            return Vec::new();
-        };
-        fit.iter()
-            .filter(|n| n.2 - n.1 == size)
-            .map(|n| n.0)
-            .collect()
-    }
 }
 
 fn unresolved(reason: UnresolvedReason) -> ToolAnswer {
@@ -1715,16 +1675,8 @@ impl TyTypes {
         }
     }
 
-    /// The answers for the calls from ty's definitions at each call's name in this state; `proven`
-    /// gates each constructor by the constructions (python_init.rs). A call ty ended before it had
-    /// answered whole is a tool error, and is listed.
-    fn answer_in(
-        &self,
-        nodes: &[ToolNode],
-        calls: &[ToolCall],
-        constructions: &Constructions,
-    ) -> Result<CallsAnswered, String> {
-        // Each call's place: its line and UTF-16 column.
+    /// The place of each of `calls` that ty is asked at, its line and UTF-16 column, by its index.
+    fn places_of(&self, calls: &[ToolCall]) -> Vec<(usize, At)> {
         let line_starts: Vec<Vec<usize>> = self
             .texts
             .iter()
@@ -1751,6 +1703,66 @@ impl TyTypes {
             let line = starts.partition_point(|s| *s <= call.pos as usize) - 1;
             asked.push((i, (f, line as u32, call.pos - starts[line] as u32)));
         }
+        asked
+    }
+
+    /// The answers for the graph's accesses: a read whose every definition ty gives is a method of
+    /// the repo, and no accessor, gives those methods. One that names no method of the repo is not
+    /// asked about. None where ty ended before it had answered.
+    fn answer_accesses(&self, nodes: &[ToolNode], accesses: &[ToolCall]) -> Vec<AccessAnswer> {
+        let defs = self.repo.sources.iter().flat_map(|s| s.defs.values());
+        let methods: HashSet<&str> = defs
+            .filter(|d| d.class.is_some() && !d.property)
+            .map(|d| d.name.as_str())
+            .collect();
+        let mut asked = self.places_of(accesses);
+        asked.retain(|(i, _)| accesses[*i].read && methods.contains(accesses[*i].name.as_str()));
+        let by_name = Nodes::new(nodes);
+        let mut out = vec![AccessAnswer::default(); accesses.len()];
+        for asked in asked.chunks(CALLS_AT_ONCE) {
+            let places: Vec<(&'static str, At)> =
+                asked.iter().map(|(_, at)| (DEFINITION, *at)).collect();
+            let Ok(definitions) = self.ask_each(&places) else {
+                return out;
+            };
+            for ((i, _), definition) in asked.iter().zip(definitions) {
+                let goals = definition.and_then(|d| self.goals(&d)).unwrap_or_default();
+                let found = goals
+                    .iter()
+                    .map(|goal| self.method_at(goal, &accesses[*i].name, &by_name))
+                    .collect::<Option<Vec<usize>>>();
+                let mut found = found.unwrap_or_default();
+                found.sort_unstable();
+                found.dedup();
+                out[*i].methods = found;
+            }
+        }
+        out
+    }
+
+    /// The one node of the method `name`, no accessor, whose `def` a definition of ty's is.
+    fn method_at(&self, goal: &Goal, name: &str, nodes: &Nodes) -> Option<usize> {
+        let def = self.repo.written(self.repo.def(goal)?);
+        let facts = self.repo.def_facts(def);
+        if facts.class.is_none() || facts.property || facts.name != name {
+            return None;
+        }
+        match nodes.innermost(&self.rels[def.0], name, def.1)[..] {
+            [node] => Some(node),
+            _ => None,
+        }
+    }
+
+    /// The answers for the calls from ty's definitions at each call's name in this state; `proven`
+    /// gates each constructor by the constructions (python_init.rs). A call ty ended before it had
+    /// answered whole is a tool error, and is listed.
+    fn answer_in(
+        &self,
+        nodes: &[ToolNode],
+        calls: &[ToolCall],
+        constructions: &Constructions,
+    ) -> Result<CallsAnswered, String> {
+        let asked = self.places_of(calls);
         let by_name = Nodes::new(nodes);
         let rels: Vec<&str> = self.rels.iter().map(String::as_str).collect();
         let proven = |class, by, new| self.proven(constructions, class, by, new);
@@ -2387,6 +2399,14 @@ fn run_in(
             "{why} before code-graph's rules for fixtures, values and overlays had every answer, so those cut short add none: {} unresolved in all",
             counted(open, "call")
         ));
+    }
+    if let Some(accesses) = input.accesses.as_deref().filter(|_| runs) {
+        sink.accessed(types.answer_accesses(&input.nodes, accesses));
+        if let Some(why) = types.server.borrow_mut().take_lost() {
+            sink.note(&format!(
+                "{why} before it had answered every method read as a value, so name-based resolution for the rest"
+            ));
+        }
     }
     Ok(answers)
 }

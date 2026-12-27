@@ -26,9 +26,9 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use crate::contract::{
-    Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool, ProgramCopy,
-    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease,
-    ToolSink, UnresolvedReason,
+    AccessAnswer, Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
+    ProgramCopy, ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode,
+    ToolRelease, ToolSink, UnresolvedReason,
 };
 use crate::environment::ProcessEnv;
 use crate::go::folders_of;
@@ -41,7 +41,7 @@ use crate::python_env::{
 use crate::python_ignored::lay_out;
 use crate::python_init::Constructions;
 use crate::python_scripts::answer_with_scripts;
-use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
+use crate::python_types::{Nodes, PythonModules, PythonTool, PythonTypes, RunAgain};
 use crate::running::output_of;
 use crate::scratch::{ScratchPlace, plain};
 use crate::spawn::{absolute, command_in, command_in_own_folder, spawn_failure};
@@ -308,11 +308,13 @@ enum SiteKind {
 }
 
 /// A call site of a file, as characters of its text: where the call starts and ends, what it is,
-/// and its targets, none when Pyrefly leaves it unresolved.
+/// whether its attribute holds data or is an accessor, and its targets, none when Pyrefly leaves it
+/// unresolved.
 struct Site {
     start: usize,
     end: usize,
     kind: SiteKind,
+    data: bool,
     targets: Vec<Target>,
 }
 
@@ -828,6 +830,8 @@ fn sites_of(graphs: &Value, text: &Text) -> Vec<Site> {
                 start,
                 end,
                 kind,
+                data: value.pointer("/AttributeAccess/is_attribute") == Some(&Value::Bool(true))
+                    || value.pointer("/AttributeAccess/property_getters").is_some(),
                 targets,
             });
         }
@@ -1210,6 +1214,71 @@ pub fn answer_calls(
                 name_end,
                 site.is_some(),
             ))
+        })
+        .collect()
+}
+
+/// The answers for the graph's accesses: a read of an attribute that holds no data gives each method of
+/// the repo of its name that Pyrefly says a call of it would run.
+fn answer_accesses(
+    nodes: &[ToolNode],
+    accesses: &[ToolCall],
+    files: &[(String, String)],
+    report: &Report,
+) -> Vec<AccessAnswer> {
+    let by_name = Nodes::new(nodes);
+    let read: HashSet<&str> = accesses
+        .iter()
+        .filter(|a| a.read)
+        .map(|a| a.path.as_str())
+        .collect();
+    let texts: HashMap<&str, Text> = files
+        .iter()
+        .filter(|(rel, _)| read.contains(rel.as_str()))
+        .map(|(rel, text)| (rel.as_str(), Text::new(text)))
+        .collect();
+    let mut ends: HashMap<(&str, usize), Vec<&Site>> = HashMap::new();
+    for (rel, sites) in &report.sites {
+        for site in sites.iter().filter(|s| s.kind == SiteKind::Value) {
+            ends.entry((rel, site.end)).or_default().push(site);
+        }
+    }
+    let method = |target: &Target, name: &str| -> Option<usize> {
+        let def = report.defs.get(&(target.module, target.function.clone()))?;
+        let file = report.modules.get(&target.module)?;
+        if def.class.is_none() || def.name != name {
+            return None;
+        }
+        match by_name.innermost(file, name, def.line?)[..] {
+            [node] => Some(node),
+            _ => None,
+        }
+    };
+    let methods = |access: &ToolCall| -> Option<Vec<usize>> {
+        let start = texts.get(access.path.as_str())?.of_unit(access.pos)?;
+        let end = start + access.name.chars().count();
+        let site = ends
+            .get(&(access.path.as_str(), end))?
+            .iter()
+            .filter(|s| s.start < start)
+            .max_by_key(|s| s.start)?;
+        if site.data {
+            return None;
+        }
+        let mut found: Vec<usize> = site
+            .targets
+            .iter()
+            .map(|t| method(t, &access.name))
+            .collect::<Option<_>>()?;
+        found.sort_unstable();
+        found.dedup();
+        Some(found)
+    };
+    accesses
+        .iter()
+        .map(|access| AccessAnswer {
+            methods: methods(access).filter(|_| access.read).unwrap_or_default(),
+            ..AccessAnswer::default()
         })
         .collect()
 }
@@ -2026,6 +2095,14 @@ impl OpenedPyrefly {
             ));
         }
         sink.read_from(&checked.site_packages);
+        if let Some(accesses) = &input.accesses {
+            sink.accessed(answer_accesses(
+                &input.nodes,
+                accesses,
+                &input.files,
+                &checked.report,
+            ));
+        }
         let constructions = if modules.construction {
             Constructions::read(&input.files, &checked.report)
         } else {
@@ -2241,6 +2318,7 @@ pub static PYREFLY_TOOL: LazyLock<PyreflyTool> = LazyLock::new(|| PyreflyTool {
 mod tests {
     use super::*;
     use crate::go::new_folder;
+    use serde_json::json;
 
     #[test]
     fn supported_pyreflys_start_at_1_5() {
@@ -2330,6 +2408,7 @@ mod tests {
                 start,
                 end: use_.rfind(')').unwrap() + 1,
                 kind: SiteKind::Call,
+                data: false,
                 targets: vec![Target {
                     module: 0,
                     function: "json".to_string(),
@@ -2907,5 +2986,56 @@ mod tests {
         assert!(by_project.outside.contains("other"));
         assert_eq!(plain.sites["app.py"][0].targets[0].module, 2);
         assert_eq!(plain.class_of_type("ext.C"), None);
+    }
+
+    #[test]
+    fn a_read_gives_the_method_a_call_would_run_unless_the_attribute_holds_data() {
+        let text = "class A:\n    def run(self): pass\n\na.run\n";
+        let start = text.rfind("run").unwrap();
+        let files = [("a.py".to_string(), text.to_string())];
+        let nodes = [ToolNode {
+            path: "a.py".to_string(),
+            name: "run".to_string(),
+            start: 2,
+            end: 2,
+        }];
+        let read = |read: bool| ToolCall {
+            path: "a.py".to_string(),
+            pos: start as u32,
+            name: "run".to_string(),
+            in_macro: false,
+            read,
+        };
+        let methods = |more: Value| {
+            let mut access = json!({"if_called": {"call_targets": [{"target": {"Function": {"module_id": 0, "function_id": "F:0"}}}]}});
+            for (key, value) in more.as_object().unwrap() {
+                access[key] = value.clone();
+            }
+            let graphs = json!({"call_graphs": {"MTL": {"4:1-4:6": {"AttributeAccess": access}}}});
+            let mut report = Report {
+                modules: HashMap::from([(0, "a.py".to_string())]),
+                ..Report::default()
+            };
+            let sites = sites_of(&graphs, &Text::new(text));
+            report.defs.insert(
+                (0, sites[0].targets[0].function.clone()),
+                Def {
+                    name: "run".to_string(),
+                    line: Some(2),
+                    class: Some((0, 0)),
+                    overrides: None,
+                },
+            );
+            report.sites.insert("a.py".to_string(), sites);
+            let asked = [read(true), read(false)];
+            answer_accesses(&nodes, &asked, &files, &report)
+                .into_iter()
+                .map(|a| a.methods)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(methods(json!({})), [vec![0], vec![]]);
+        let none = [Vec::<usize>::new(), Vec::new()];
+        assert_eq!(methods(json!({"is_attribute": true})), none);
+        assert_eq!(methods(json!({"property_getters": []})), none);
     }
 }

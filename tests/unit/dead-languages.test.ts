@@ -169,6 +169,17 @@ const PYTHON: Record<string, string> = {
   "pkg/sub/__init__.py": lines("from .impl import deep"),
   "pkg/sub/impl.py": lines("def deep(): return 1"),
   "pkg/plain.py": lines("from .core import imported"),
+  "app/hooks.py": lines(
+    "def register(run): run()",
+    "class Hooks:",
+    "    def __init_subclass__(cls):",
+    "        cls.kept = cls.assigned",
+    "    def argument(self): return 1",
+    "    def assigned(self): return 2",
+    "    def ignored(self): return 3",
+    "    def start(self): register(self.argument)",
+    "Hooks().start()",
+  ),
   "app/usepkg.py": lines("from pkg import used", "used()"),
 };
 
@@ -189,6 +200,11 @@ inBoth("python", PYTHON, { runs: true, required: true, name: "pyrefly" }, (layer
   test("a use of a declared method uses each method that implements it, a generic base's too", () => {
     each(["Disk.load", "Typed.load", "Square.area"], (name) => expect(listed(layer)).not.toContain(name));
     expect(unused(layer)).toEqual(expect.arrayContaining(["Disk.idle", "Disk.coded", "Disk.extra", "Square.unasked", "Loose.area"]));
+  });
+
+  test("a method only read as a value, on self or on cls, is used; one nobody uses stays unused", () => {
+    each(["Hooks.argument", "Hooks.assigned"], (name) => expect(listed(layer)).not.toContain(name));
+    expect(reached(layer, "Hooks.ignored")).toBe("unused");
   });
 
   test("a name only a package's __init__ imports is re-export-only", () => {

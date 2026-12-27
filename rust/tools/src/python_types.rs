@@ -97,6 +97,46 @@ pub trait PythonTypes {
     }
 }
 
+/// A node of the graph: its index, its first line and its last.
+type Lines = (usize, u32, u32);
+
+/// The nodes of the graph by file and name.
+pub(crate) struct Nodes<'a> {
+    by_name: HashMap<(&'a str, &'a str), Vec<Lines>>,
+}
+
+impl<'a> Nodes<'a> {
+    pub(crate) fn new(nodes: &'a [ToolNode]) -> Self {
+        let mut by_name: HashMap<(&str, &str), Vec<Lines>> = HashMap::new();
+        for (i, n) in nodes.iter().enumerate() {
+            by_name
+                .entry((&n.path, &n.name))
+                .or_default()
+                .push((i, n.start, n.end));
+        }
+        Nodes { by_name }
+    }
+
+    /// The innermost nodes of a name, in a file, whose lines hold a line; several alike: no proof
+    /// picks one.
+    pub(crate) fn innermost(&self, file: &str, name: &str, line: u32) -> Vec<usize> {
+        let fit: Vec<&Lines> = self
+            .by_name
+            .get(&(file, name))
+            .into_iter()
+            .flatten()
+            .filter(|n| n.1 <= line && n.2 >= line)
+            .collect();
+        let Some(size) = fit.iter().map(|n| n.2 - n.1).min() else {
+            return Vec::new();
+        };
+        fit.iter()
+            .filter(|n| n.2 - n.1 == size)
+            .map(|n| n.0)
+            .collect()
+    }
+}
+
 /// The second run: runs the tool again on the files given, an overlay of the repo's, and gives its
 /// answers.
 pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Box<dyn PythonTypes>, String>;

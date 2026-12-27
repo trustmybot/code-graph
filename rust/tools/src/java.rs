@@ -333,6 +333,7 @@ fn answer_names(
             AccessAnswer {
                 fields: field.into_iter().collect(),
                 accessors: node.into_iter().collect(),
+                methods: Vec::new(),
             }
         })
         .collect()
