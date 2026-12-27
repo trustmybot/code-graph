@@ -27,7 +27,7 @@ import { languageTexts, withGraph } from "../../benchmark/graph.ts";
 import { scoreRuntime } from "../../benchmark/python.ts";
 import { readRuntime, runtimeKeysNeed } from "../../benchmark/python_runtime.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
-import { pyrefly } from "./pyrefly-tool.ts";
+import { pyrefly, UNJUDGED_CEILING } from "./pyrefly-tool.ts";
 import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
@@ -1200,35 +1200,42 @@ const MUST_PRECISION_FLOOR = 0.98;
 
 const PYTHON_FILES: ReadonlySet<SourceLanguage> = new Set(["python"]);
 
+/** A repo's runtime recall, `n` of `of`, and its must edges: right, contradicted, and left out of the precision as unjudged. */
+type RuntimeCounts = { repo: string; n: number; of: number; right: number; contradicted: number; unjudged: number };
+
 /**
  * Each repo's runtime score with Pyrefly's answers, for the pooled one. A must edge to a class the
- * runtime cannot name, one whose construction runs no `__init__` or `__new__` of the repo, is not
- * judged: the runtime sees such a construction start nothing of the repo, right or wrong. `folders` are the
- * repos' checkouts, in order.
+ * runtime cannot name is not judged, and counted in `unjudged`: a class whose construction runs no
+ * `__init__` or `__new__` of the repo, which the runtime sees start nothing of the repo, right or
+ * wrong; and a class defined in a function that inherits an `__init__` or `__new__` of the repo,
+ * whose construction the runtime sees start that one, with nothing that names the class. `folders`
+ * are the repos' checkouts, in order.
  */
-async function pyreflyRuntimeScores(folders: string[]): Promise<{ repo: string; n: number; of: number; right: number; contradicted: number }[]> {
-  const scores: { repo: string; n: number; of: number; right: number; contradicted: number }[] = [];
+async function pyreflyRuntimeScores(folders: string[]): Promise<RuntimeCounts[]> {
+  const scores: RuntimeCounts[] = [];
   for (const [i, repo] of RUNTIME_REPOS.entries()) {
     const folder = folders[i]!;
     const runtime = readRuntime(repo.name, repo.commit);
     if ("error" in runtime) throw new Error(runtime.error);
     const score = await withGraph(folder, repo.commit, { strategy: "type-based" }, (db) => scoreRuntime(db, runtime, languageTexts(folder, repo.commit, PYTHON_FILES)));
-    scores.push({ repo: repo.name, n: score.recall.n, of: score.recall.of, right: score.must.asJudged.right, contradicted: score.must.asJudged.contradicted - score.must.withMay.notJudged.unnamedClass });
+    const unjudged = score.must.withMay.notJudged.unnamedClass;
+    scores.push({ repo: repo.name, n: score.recall.n, of: score.recall.of, right: score.must.asJudged.right, contradicted: score.must.asJudged.contradicted - unjudged, unjudged });
   }
   return scores;
 }
 
 describe("the recall gate on the 11 Python runtime keys", () => {
-  const name = `pooled runtime recall is at least ${RECALL_FLOOR * 100}% and must precision at least ${MUST_PRECISION_FLOOR * 100}%`;
+  const name = `pooled runtime recall is at least ${RECALL_FLOOR * 100}% and must precision at least ${MUST_PRECISION_FLOOR * 100}%, with at most ${UNJUDGED_CEILING} must edges unjudged`;
   pinnedTest(name, RUNTIME_REPOS.map((repo) => ({ repo, needs: [runtimeKeysNeed(repo)] })), async (...folders) => {
     const scores = await pyreflyRuntimeScores(folders);
     expect(scores).toHaveLength(RUNTIME_REPOS.length);
-    const sum = (key: "n" | "of" | "right" | "contradicted"): number => scores.reduce((a, s) => a + s[key], 0);
+    const sum = (key: Exclude<keyof RuntimeCounts, "repo">): number => scores.reduce((a, s) => a + s[key], 0);
     const recall = sum("n") / sum("of");
     const precision = sum("right") / (sum("right") + sum("contradicted"));
-    console.log(scores.map((s) => `${s.repo}: recall ${s.n}/${s.of}, must ${s.right} right ${s.contradicted} contradicted`).join("\n"));
-    console.log(`pooled: recall ${(recall * 100).toFixed(1)}%, must precision ${(precision * 100).toFixed(1)}%`);
+    console.log(scores.map((s) => `${s.repo}: recall ${s.n}/${s.of}, must ${s.right} right ${s.contradicted} contradicted ${s.unjudged} unjudged`).join("\n"));
+    console.log(`pooled: recall ${(recall * 100).toFixed(1)}%, must precision ${(precision * 100).toFixed(1)}%, ${sum("unjudged")} must edges unjudged`);
     expect(recall).toBeGreaterThanOrEqual(RECALL_FLOOR);
     expect(precision).toBeGreaterThanOrEqual(MUST_PRECISION_FLOOR);
+    expect(sum("unjudged")).toBeLessThanOrEqual(UNJUDGED_CEILING);
   }, 3_600_000);
 });

@@ -33,7 +33,7 @@ import { contentsOf, fileJournalMode, schemaOf } from "./graph-db.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { statsNative } from "../../../src/native/index.ts";
-import { pyrefly } from "./pyrefly-tool.ts";
+import { pyrefly, UNJUDGED_CEILING } from "./pyrefly-tool.ts";
 import { scrubbed } from "./saved-inputs.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
 import { privateStateDir, stateScrubbed } from "../../lib/private-folder.ts";
@@ -800,11 +800,12 @@ describe("the benchmark's pinned repos, type-based", () => {
     pinned("starlette", "https://github.com/Kludex/starlette.git", "8aa828ceaff764a2e57932fb42fdf105a47c4c83"),
   ];
   const PYTHON_FILES = new Set(["python"]) as Parameters<typeof languageTexts>[2];
-  pinnedTest("Python on the Rust graph: pooled runtime recall at least 82.6% and must precision at least 98.0%", RUNTIME_REPOS.map((repo) => ({ repo, needs: [runtimeKeysNeed(repo)] })), (...folders) => {
+  pinnedTest("Python on the Rust graph: pooled runtime recall at least 82.6% and must precision at least 98.0%, with few must edges unjudged", RUNTIME_REPOS.map((repo) => ({ repo, needs: [runtimeKeysNeed(repo)] })), (...folders) => {
     let n = 0;
     let of = 0;
     let right = 0;
     let contradicted = 0;
+    let unjudged = 0;
     const report: string[] = [];
     for (const [i, repo] of RUNTIME_REPOS.entries()) {
       const folder = folders[i]!;
@@ -819,18 +820,21 @@ describe("the benchmark's pinned repos, type-based", () => {
         n += score.recall.n;
         of += score.recall.of;
         right += score.must.asJudged.right;
-        // A class whose construction runs nothing of the repo is one the runtime cannot name: not judged.
-        const seen = score.must.asJudged.contradicted - score.must.withMay.notJudged.unnamedClass;
+        // A must edge to a class the runtime cannot name is not judged (python-tools.test.ts).
+        const unnamed = score.must.withMay.notJudged.unnamedClass;
+        const seen = score.must.asJudged.contradicted - unnamed;
+        unjudged += unnamed;
         contradicted += seen;
-        report.push(`${repo.name}: recall ${score.recall.n}/${score.recall.of}, must ${score.must.asJudged.right} right ${seen} contradicted`);
+        report.push(`${repo.name}: recall ${score.recall.n}/${score.recall.of}, must ${score.must.asJudged.right} right ${seen} contradicted ${unnamed} unjudged`);
       } finally {
         db.close();
       }
     }
     const recall = n / of;
     const precision = right / (right + contradicted);
-    console.log(`${report.join("\n")}\npooled: recall ${(recall * 100).toFixed(1)}%, must precision ${(precision * 100).toFixed(1)}%`);
+    console.log(`${report.join("\n")}\npooled: recall ${(recall * 100).toFixed(1)}%, must precision ${(precision * 100).toFixed(1)}%, ${unjudged} must edges unjudged`);
     expect(recall).toBeGreaterThanOrEqual(0.826);
     expect(precision).toBeGreaterThanOrEqual(0.98);
+    expect(unjudged).toBeLessThanOrEqual(UNJUDGED_CEILING);
   }, 3_600_000);
 });
