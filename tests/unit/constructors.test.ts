@@ -177,11 +177,25 @@ const CPP = (project: string) => ({
     " public:",
     "  Unused();",
     "};",
+    "class Wid {",
+    " public:",
+    "  Wid();",
+    "  Wid(int n);",
+    "  void grow();",
+    "};",
+    "class Dec {",
+    " public:",
+    "  Dec();",
+    "  Dec(int n);",
+    "  void grow();",
+    "};",
     "}",
   ),
-  "own.cc": lines('#include "own.h"', "namespace n {", "void helper() {}", "Own::Own(int n) { helper(); }", "Many::Many() { helper(); }", "Many::Many(int n) {}", "Unused::Unused() {}", "}"),
+  "own.cc": lines('#include "own.h"', "namespace n {", "void helper() {}", "Own::Own(int n) { helper(); }", "Many::Many() { helper(); }", "Many::Many(int n) {}", "Unused::Unused() {}",
+    "Wid::Wid(int n) { grow(); }", "void Wid::grow() {}", "Dec::Dec(int n) { grow(); }", "void Dec::grow() {}", "}", "using namespace n;", "Wid::Wid() {}"),
   "use.cc": lines('#include "own.h"', "namespace n {", "Own* makeOwn() { return new Own(1); }", "Kid* makeKid() { return new Kid(1); }", "Many* makeMany() { return new Many(3); }",
-    "Own* takeOwn(int n) { return new Own(n); }", "Copied* makeCopied() { return new Copied(1); }", "Copied* copy(const Copied& c) { return new Copied(c); }", "}"),
+    "Own* takeOwn(int n) { return new Own(n); }", "Copied* makeCopied() { return new Copied(1); }", "Copied* copy(const Copied& c) { return new Copied(c); }",
+    "Wid* mkWid() { return new Wid(); }", "Dec* mkDec() { return new Dec(); }", "}"),
   "compile_commands.json": JSON.stringify(["own.cc", "use.cc"].map((file) => ({ directory: project, file, command: `clang++ -std=c++17 -c ${file}` }))),
 });
 
@@ -194,15 +208,25 @@ over("C++ by name", CPP, "name-based", (db) => {
 
 if (HAS_CLANGD) {
   over("C++ by type", CPP, "type-based", (db) => {
-    test("impact goes through a constructor defined apart from its class, a deleted one counting for none", () => {
-      expect(callers(db(), "n.helper")).toEqual({ "n.Own.Own": [1, "n.helper"], "n.Many.Many": [1, "n.helper"], "n.makeOwn": [2, "n.Own.Own"], "n.makeKid": [2, "n.Own.Own"], "n.takeOwn": [2, "n.Own.Own"], "n.Copied.Copied": [1, "n.helper"], "n.makeCopied": [2, "n.Copied.Copied"] });
+    test("a construction is a possible caller of a constructor, one defined apart from its class or inherited included, never a proven one", () => {
+      expect(callers(db(), "n.helper")).toEqual({ "n.Own.Own": [1, "n.helper"], "n.Many.Many": [1, "n.helper"], "n.Copied.Copied": [1, "n.helper"] });
+      const one = "possible, 1 of 2";
+      expect(possible(db(), "n.helper")).toEqual({ "n.makeOwn": one, "n.makeKid": one, "n.takeOwn": one, "n.makeMany": one, "n.makeCopied": one, "n.copy": one });
     });
 
-    test("a construction by one argument that may be of the class is a possible caller, unless the class declares its copy constructor", () => {
-      expect(possible(db(), "n.helper")).toEqual({ "n.makeMany": "possible, 1 of 2", "n.copy": "possible, 1 of 2" });
+    for (const [make, name, where] of [["n.mkWid", "n.Wid", "defined under using namespace"], ["n.mkDec", "n.Dec", "only declared"]] as const) {
+      test(`a construction that runs a constructor ${where} is no proven caller of the class's other one`, () => {
+        expect(steps(db(), make, `${name}.grow`)).toEqual([]);
+        expect(callers(db(), `${name}.grow`)).toEqual({ [`${name}.${name.slice(2)}`]: [1, `${name}.grow`] });
+        const other = card(db(), `${name}.${name.slice(2)}`);
+        expect([other.callers, other.possibleCallers].map((rows) => rows.map((r) => r.qualifiedName))).toEqual([[], [make]]);
+      });
+    }
+
+    test("the cards list the constructions of a class as possible on both sides", () => {
       expect(steps(db(), "n.copy", "n.helper")).toEqual([]);
       const copied = card(db(), "n.Copied.Copied");
-      expect([copied.callers, copied.possibleCallers].map((rows) => rows.map((r) => r.qualifiedName))).toEqual([["n.makeCopied"], ["n.copy"]]);
+      expect([copied.callers, copied.possibleCallers].map((rows) => rows.map((r) => r.qualifiedName))).toEqual([[], ["n.makeCopied", "n.copy"]]);
       const copy = card(db(), "n.copy");
       expect([copy.callees.map((c) => c.target?.qualifiedName), copy.possibleCallees.map((c) => c.qualifiedName)]).toEqual([["n.Copied"], ["n.Copied.Copied"]]);
     });

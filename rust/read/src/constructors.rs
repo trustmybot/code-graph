@@ -23,27 +23,34 @@ pub(crate) const MAY_COPY: &str = "e.hint IS '<may-copy>'";
 const LINKED_BY_THE_GRAPH: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang = 'python')";
 
 /// A constructor that a construction of `class` runs, one of `of` it may run; `copied` when the class
-/// has a copy constructor besides, which C++ gives a class that declares none.
+/// has a copy constructor besides, which C++ gives a class that declares none; `all_known` when `of`
+/// counts every constructor of the class.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Run {
     pub(crate) constructor: i64,
     pub(crate) class: i64,
     pub(crate) of: i64,
     pub(crate) copied: bool,
+    pub(crate) all_known: bool,
 }
 
 impl Run {
-    /// How many constructors this is one of for a construction that is a copy or not (`MAY_COPY`).
+    /// How many constructors this is one of for a construction that is a copy or not (`MAY_COPY`): one
+    /// alone, which proves the construction runs it, only where all of them are known.
     pub(crate) fn one_of(&self, may_copy: bool) -> i64 {
-        self.of + i64::from(may_copy && self.copied)
+        let of = self.of + i64::from(may_copy && self.copied);
+        of.max(if self.all_known { 1 } else { 2 })
     }
 }
 
 /// The constructors of a class: those tied to it, and how many it has, with those it only may have.
+/// In C++ more may exist than the graph holds: it has no symbol for one that is only declared, and
+/// stores one defined under `using namespace` by another name.
 #[derive(Default)]
 struct Own {
     ids: Vec<i64>,
     count: i64,
+    all_known: bool,
 }
 
 /// The constructors of each class that has one, and the classes that declare a copy or a move
@@ -149,19 +156,20 @@ fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<Constr
     if classes.is_empty() {
         return Ok(Constructors::default());
     }
-    let asked: Vec<(i64, String, String, Option<String>)> = db
+    let asked: Vec<(i64, String, String, Option<String>, bool)> = db
         .prepare_cached(
             // The signature of a Java record, whose canonical constructor may not be written.
-            "SELECT id, layer, qualified_name, iif(path LIKE '%.java' AND ' ' || signature LIKE '% record %', signature, NULL)
+            "SELECT id, layer, qualified_name, iif(path LIKE '%.java' AND ' ' || signature LIKE '% record %', signature, NULL),
+              NOT EXISTS (SELECT 1 FROM files f WHERE f.layer = symbols.layer AND f.path = symbols.path AND f.lang IN ('c', 'cpp'))
             FROM symbols WHERE id IN (SELECT value FROM json_each(?))",
         )?
         .query_map([json_ids(classes)], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let named: Vec<(i64, &str, String)> = asked
         .iter()
-        .map(|(id, layer, name, _)| {
+        .map(|(id, layer, name, ..)| {
             let own = name.rsplit('.').next().unwrap_or(name);
             (*id, layer.as_str(), format!("{name}.{own}"))
         })
@@ -181,9 +189,13 @@ fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<Constr
         })?
         .collect::<rusqlite::Result<_>>()?;
     of_classes.sort_unstable();
+    let all_known: HashSet<i64> = asked
+        .iter()
+        .filter_map(|(id, .., all_known)| all_known.then_some(*id))
+        .collect();
     let records: HashMap<i64, String> = asked
         .into_iter()
-        .filter_map(|(id, _, _, record)| Some((id, record?)))
+        .filter_map(|(id, _, _, record, _)| Some((id, record?)))
         .collect();
     let ids: Vec<i64> = of_classes.iter().map(|(_, id, ..)| *id).collect();
     let tied = classes_of_constructors(db, &ids)?;
@@ -212,6 +224,9 @@ fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<Constr
     }
     for (class, _) in implicit.into_iter().filter(|(_, implicit)| *implicit) {
         own.entry(class).or_default().count += 1;
+    }
+    for (class, own) in &mut own {
+        own.all_known = all_known.contains(class);
     }
     Ok(Constructors {
         of: own,
@@ -294,6 +309,7 @@ pub(crate) fn run_by(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
             class,
             of: own.count,
             copied: !copy_declared.contains(&class),
+            all_known: own.all_known,
         }));
     }
     Ok(runs)
@@ -329,6 +345,7 @@ pub(crate) fn run_in(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
                     of: own.count,
                     // Each class is looked at itself first, before any above it.
                     copied: !copy_declared.contains(&class),
+                    all_known: own.all_known,
                 }));
             }
         }
@@ -418,6 +435,7 @@ mod tests {
             class,
             of,
             copied: true,
+            all_known: true,
         }
     }
 
@@ -455,14 +473,23 @@ mod tests {
         );
         let mut runs = run_by(&db, &[2]).unwrap();
         runs.sort_by_key(|run| run.class);
-        assert_eq!(runs[0], run(2, 1, 1));
+        let own = Run {
+            all_known: false,
+            ..run(2, 1, 1)
+        };
+        assert_eq!(runs[0], own);
         let below = Run {
             copied: false,
+            all_known: false,
             ..run(2, 3, 1)
         };
         assert_eq!(runs[1], below);
         assert_eq!(run_in(&db, &[3]).unwrap(), [below]);
-        assert_eq!((runs[0].one_of(true), runs[1].one_of(true)), (2, 1));
+        // The one constructor known is never the one a C++ construction is proven to run.
+        assert_eq!((runs[0].one_of(true), runs[1].one_of(true)), (2, 2));
+        assert_eq!((runs[0].one_of(false), run(2, 1, 1).one_of(false)), (2, 1));
+        let several = Run { of: 2, ..own };
+        assert_eq!((several.one_of(false), several.one_of(true)), (2, 3));
     }
 
     #[test]
@@ -561,6 +588,7 @@ mod tests {
         );
         let sole = Run {
             copied: false,
+            all_known: false,
             ..run(2, 1, 1)
         };
         assert_eq!(run_by(&db, &[2, 3, 5]).unwrap(), [sole]);

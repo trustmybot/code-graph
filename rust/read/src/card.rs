@@ -666,7 +666,7 @@ fn may_constructions_into(
     while let Some(row) = rows.next()? {
         let mut possible = may_edge_ref(row)?;
         let class: i64 = row.get(8)?;
-        possible.candidates *= runs[&class][0].of;
+        possible.candidates *= runs[&class][0].one_of(false);
         refs.push(possible);
     }
     Ok(refs)
