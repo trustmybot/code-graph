@@ -8,6 +8,27 @@ const NOTE_SEPARATOR: &str = "; ";
 pub const NAME_BASED_FALLBACK: &str = ", so name-based resolution";
 /// How the note part of the languages with no tool ends.
 pub const NO_LANGUAGE_TOOL: &str = ": no language tool, so name-based resolution";
+/// What the note part of languages whose tool answered nothing says of the tool, before the reason.
+const TOOL_ANSWERED_NOTHING: [&str; 2] = [" cannot run (", " failed ("];
+
+/// The languages a note part says were resolved by name alone, as `files.lang` names them: those
+/// with no tool, and those whose tool could not run or failed. Empty for any other part, as one on
+/// a few files a tool was not given.
+pub fn languages_by_name(part: &str) -> Vec<&str> {
+    let Some((languages, said)) = part.split_once(": ") else {
+        return Vec::new();
+    };
+    let by_name = part.ends_with(NO_LANGUAGE_TOOL)
+        || part.ends_with(NAME_BASED_FALLBACK)
+            && TOOL_ANSWERED_NOTHING
+                .iter()
+                .any(|words| said.contains(words));
+    if by_name {
+        languages.split(", ").collect()
+    } else {
+        Vec::new()
+    }
+}
 
 /// A terminal escape sequence (ECMA-48), whole: a control sequence such as `ESC[31m`, a control
 /// string such as a title or a link up to its terminator, or a shorter one such as `ESC(B`. A note
@@ -125,10 +146,36 @@ pub fn informational_note_parts(
 
 #[cfg(test)]
 mod tests {
-    use super::{informational_note_parts, note_parts, one_line};
+    use super::{informational_note_parts, languages_by_name, note_parts, one_line};
 
     fn strings(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn a_part_names_the_languages_resolved_by_name_alone() {
+        let languages = |part| languages_by_name(part).join(" ");
+        assert_eq!(
+            languages("bash, perl: no language tool, so name-based resolution"),
+            "bash perl"
+        );
+        assert_eq!(
+            languages(
+                "typescript, tsx: the TypeScript compiler cannot run (it is missing: x), so name-based resolution"
+            ),
+            "typescript tsx"
+        );
+        assert_eq!(
+            languages("python: Pyrefly (found) failed (it crashed), so name-based resolution"),
+            "python"
+        );
+        for part in [
+            "python: 1 script with no .py ending, such as serve, is beside a module of the same name, so name-based resolution",
+            "python: the user's own Pyrefly, so type-based resolution",
+            "an older build's prose",
+        ] {
+            assert_eq!(languages(part), "");
+        }
     }
 
     #[test]
