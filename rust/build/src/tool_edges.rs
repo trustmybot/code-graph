@@ -13,6 +13,7 @@ use crate::languages::{LANGUAGES, file_languages, module_of_languages};
 use crate::layer::{Extraction, FilePlan, Planned, Symbol};
 use crate::{MAX_PARSE_BYTES, left_out_rule};
 use code_graph_extract::TOO_DEEP;
+use code_graph_extract::contract::TYPE_USE;
 use code_graph_extract::holds_no_code;
 use code_graph_linguist::{Attributes, linguist};
 use code_graph_read::js_text::locale_compare;
@@ -116,7 +117,7 @@ fn own_name(qualified_name: &str) -> &str {
 }
 
 /// A tool's answer for an access of a field, by symbol rows: the fields it reaches and the
-/// accessors it runs instead.
+/// accessors it runs instead, or the type a use of a type names.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldAccess {
     pub fields: Vec<usize>,
@@ -710,7 +711,7 @@ pub(crate) fn tool_edges(
         let mut fields: Vec<ToolField> = Vec::new();
         let mut field_rows: Vec<usize> = Vec::new();
         let mut field_accesses: Vec<ToolCall> = Vec::new();
-        let mut access_rows: Vec<usize> = Vec::new();
+        let mut access_rows: Vec<(usize, &str)> = Vec::new();
         for &(index, symbol_offset, edge_offset) in &rows {
             let plan = &plans[index];
             let Some(extraction) = &plan.extraction else {
@@ -749,7 +750,9 @@ pub(crate) fn tool_edges(
                 let Some(pos) = edge.pos else {
                     continue;
                 };
-                if FIELD_EDGES.contains(&edge.kind.as_str()) {
+                if FIELD_EDGES.contains(&edge.kind.as_str())
+                    || edge.kind == TYPE_USE && edge.target.is_none()
+                {
                     field_accesses.push(ToolCall {
                         path: file.clone(),
                         pos: pos as u32,
@@ -757,7 +760,7 @@ pub(crate) fn tool_edges(
                         in_macro: false,
                         read: false,
                     });
-                    access_rows.push(edge_offset + i);
+                    access_rows.push((edge_offset + i, &edge.kind));
                 }
                 let read = reads_member(file, edge);
                 if edge.call != Some(1) && !read {
@@ -883,7 +886,17 @@ pub(crate) fn tool_edges(
             }
         }
         for (i, answer) in access_answers.into_iter().enumerate() {
-            if let Some(&row) = access_rows.get(i) {
+            if let Some(&(row, kind)) = access_rows.get(i) {
+                // javac is given no library, so what it cannot tell is left to name-based resolution,
+                // and so is `Outer.Inner`, written as a field's read is, when it names a type.
+                let named = if kind == TYPE_USE {
+                    &answer.accessors
+                } else {
+                    &answer.fields
+                };
+                if named.is_empty() && langs.contains(&"java") {
+                    continue;
+                }
                 accesses.insert(
                     row,
                     FieldAccess {

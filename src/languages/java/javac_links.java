@@ -8,7 +8,8 @@
 // taken for an answer:
 //
 //   {"file": file, "calls": [{"file", "pos", "line", "name", "callee", "answer"}]}
-//                                                 every call of one file, once the file is answered
+//                                                 every call of one file, once the file is answered,
+//                                                 with "names" beside it (below)
 //   {"file": file, "lost": error}                 a file it failed at: no call of it has an answer
 //   {"may": what, "error": error}                 a question for may edges it failed at
 //   {"failed": error}                             it gives up, and no answer stands
@@ -38,6 +39,15 @@
 //                                               the adapter failed at the call
 // and a call answered "repo" or "external" may add "may": [{"file", "name", "start", "end"}, ...],
 // the repo's methods that may run instead of the one javac names (below).
+//
+// "names" are the names in the file that mean a type or a constant of the repo, a static final field
+// or an enum constant, each by where its last part is written:
+//   {"pos", "type": {"file", "name", "start", "end"}}   a type, by its declaration
+//   {"pos", "constant": {"file", "holder", "name"}}     a constant, by its type as the graph names it
+// A name that is not listed has no answer: it means anything else, javac reports an error at it, or
+// what it means rests on a type or an import javac cannot find, which may give a nearer meaning (JLS
+// 6.4.1, 6.4.2): the supertype of a class around it, a static import, or a supertype of the type
+// before the dot.
 //
 // How javac is run (javac's documented options):
 // - Annotation processing is off (-proc:none): no code of the repo, or of anyone else, runs.
@@ -544,7 +554,14 @@ public final class javac_links {
         List<long[]> fileErrors = errors.getOrDefault(file, List.of());
         String wholeFile = topLevel.get(cu).stream().anyMatch(twice::contains) ? "two files declare a class this file declares" : answerer.taintedBy(cu, fileErrors);
         boolean staticImportFailed = cu.getImports().stream().anyMatch(i -> i.isStatic() && overlaps(sp, cu, i, fileErrors));
-        line = "\"calls\":[" + String.join(",", answerer.calls(cu, file, fileErrors, wholeFile, staticImportFailed)) + "]}";
+        line = "\"calls\":[" + String.join(",", answerer.calls(cu, file, fileErrors, wholeFile, staticImportFailed)) + "]";
+        // Names add to a file's calls, which stand when javac fails here.
+        try {
+          line += wholeFile == null ? answerer.names(cu, fileErrors) : "";
+        } catch (Throwable t) {
+          rethrowFatal(t);
+        }
+        line += "}";
       } catch (Throwable t) {
         rethrowFatal(t);
         line = "\"lost\":" + quote(errorText(t)) + "}";
@@ -758,6 +775,114 @@ public final class javac_links {
         }
       }.scan(cu, null);
       return out;
+    }
+
+    /** The file's "names" field: the names in it that javac proves to mean a type or a constant of the repo. */
+    String names(CompilationUnitTree cu, List<long[]> fileErrors) throws IOException {
+      List<String> names = new ArrayList<>();
+      String text = cu.getSourceFile().getCharContent(true).toString();
+      Set<String> failedStatics = new HashSet<>();
+      Set<String> foundStatics = new HashSet<>();
+      for (ImportTree i : cu.getImports()) {
+        if (i.isStatic() && i.getQualifiedIdentifier() instanceof MemberSelectTree) (overlaps(sp, cu, i, fileErrors) ? failedStatics : foundStatics).add(((MemberSelectTree) i.getQualifiedIdentifier()).getIdentifier().toString());
+      }
+      new TreePathScanner<Void, Void>() {
+        void answer(String name, long at) {
+          // A name javac makes up, such as the type of a `var`, is written nowhere.
+          if (!writtenAt(text, at, name) || fileErrors.stream().anyMatch(r -> r[0] < at + name.length() && r[1] > at)) return;
+          Element e = trees.getElement(getCurrentPath());
+          if (e == null || hasError(e.asType()) && e instanceof TypeElement || !provenName(getCurrentPath(), e, failedStatics, foundStatics)) return;
+          boolean constant = e.getKind() == ElementKind.ENUM_CONSTANT || e.getKind() == ElementKind.FIELD && e.getModifiers().contains(Modifier.STATIC) && e.getModifiers().contains(Modifier.FINAL);
+          String decl = constant || e instanceof TypeElement ? repoDeclaration(e) : null;
+          if (decl == null) return;
+          if (constant) names.add("{\"pos\":" + at + ",\"constant\":{\"file\":" + quote(fileOf(e)) + ",\"holder\":" + quote(holderOf(e)) + ",\"name\":" + quote(name) + "}}");
+          else names.add("{\"pos\":" + at + ",\"type\":" + decl + "}");
+        }
+
+        @Override
+        public Void visitImport(ImportTree t, Void v) {
+          return null;
+        }
+
+        @Override
+        public Void visitIdentifier(IdentifierTree t, Void v) {
+          answer(t.getName().toString(), sp.getStartPosition(cu, t));
+          return super.visitIdentifier(t, v);
+        }
+
+        @Override
+        public Void visitMemberSelect(MemberSelectTree t, Void v) {
+          String name = t.getIdentifier().toString();
+          answer(name, sp.getEndPosition(cu, t) - name.length());
+          return super.visitMemberSelect(t, v);
+        }
+      }.scan(cu, null);
+      return ",\"names\":[" + String.join(",", names) + "]";
+    }
+
+    /**
+     * Whether nothing javac cannot find may give the name at `path`, which it takes for `e`, another
+     * meaning. The first name of `a.b.C` is looked up as a variable, a type and a package (JLS 6.5.2),
+     * and each name after it as a member of what is before it.
+     */
+    boolean provenName(TreePath path, Element e, Set<String> failedStatics, Set<String> foundStatics) {
+      Tree t = path.getLeaf();
+      if (t instanceof MemberSelectTree) {
+        ExpressionTree before = ((MemberSelectTree) t).getExpression();
+        TreePath at = new TreePath(path, before);
+        Element holder = trees.getElement(at);
+        if (holder instanceof PackageElement) return before instanceof MemberSelectTree || provenName(at, holder, failedStatics, foundStatics);
+        TypeMirror type = holder instanceof TypeElement ? holder.asType() : trees.getTypeMirror(at);
+        if (type == null || restsOnError(type)) return false;
+        return !(before instanceof IdentifierTree || before instanceof MemberSelectTree) || holder != null && provenName(at, holder, failedStatics, foundStatics);
+      }
+      if (!(t instanceof IdentifierTree)) return false;
+      Tree user = path.getParentPath().getLeaf();
+      // The selector's type alone gives a `case` label's enum constant its meaning (14.11.1).
+      if (e.getKind() == ElementKind.ENUM_CONSTANT && user.getKind().name().contains("CASE")) return true;
+      boolean qualifies = user instanceof MemberSelectTree || user instanceof MemberReferenceTree && ((MemberReferenceTree) user).getQualifierExpression() == t;
+      String name = ((IdentifierTree) t).getName().toString();
+      boolean member = false;
+      Tree inner = t;
+      for (TreePath p = path; p != null; inner = p.getLeaf(), p = p.getParentPath()) {
+        // What a class writes before its members is in the scope around it (6.3).
+        if (!(p.getLeaf() instanceof ClassTree) || !((ClassTree) p.getLeaf()).getMembers().contains(inner)) continue;
+        Element c = trees.getElement(p);
+        if (!(c instanceof TypeElement)) return false;
+        // A type or a variable declared in the class is nearer than what the class inherits, but a
+        // variable of a type's name comes before the type wherever it is declared (6.4.2).
+        boolean variable = e instanceof VariableElement || !qualifies;
+        if (variable && declaredIn(e, c)) {
+          member = true;
+          break;
+        }
+        if (restsOnError(c.asType())) return false;
+        if (variable && isMemberOf(c, e.getEnclosingElement())) {
+          member = true;
+          break;
+        }
+      }
+      if (member || failedStatics.contains(name)) return member;
+      // A variable an import of it alone gives is nearer than one an on-demand import may (6.4.1).
+      return !failedStatics.contains("*") || (e instanceof VariableElement ? foundStatics.contains(name) : !qualifies);
+    }
+
+    /** Whether a declaration is written in the class `c`, at any depth. */
+    static boolean declaredIn(Element e, Element c) {
+      for (Element at = e.getEnclosingElement(); at != null; at = at.getEnclosingElement()) if (at.equals(c)) return true;
+      return false;
+    }
+
+    String fileOf(Element e) {
+      return relative(root, trees.getPath(e).getCompilationUnit().getSourceFile());
+    }
+
+    /** The type that declares a field, as the graph names it: through the types it is a member of, less its package. */
+    static String holderOf(Element field) {
+      Element holder = field.getEnclosingElement();
+      String name = holder.getSimpleName().toString();
+      for (Element at = holder.getEnclosingElement(); at instanceof TypeElement && !at.getSimpleName().toString().isEmpty(); at = at.getEnclosingElement()) name = at.getSimpleName() + "." + name;
+      return name;
     }
 
     String invocation(TreePath path, MethodInvocationTree t, String callee, boolean staticImportFailed) {

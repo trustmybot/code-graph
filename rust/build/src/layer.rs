@@ -1018,6 +1018,12 @@ fn apply_layer(
         reason: None,
         type_only: edge.type_only == Some(1),
     };
+    // The tool's answer for an access or a use of a type, but for one that may mean what a file it was
+    // not given declares.
+    let accessed = |index: usize, edge: &ExtractedEdge| {
+        let answer = by_tool.accesses.get(&index);
+        answer.filter(|_| !resolver.may_mean_unread(edge))
+    };
     // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are
     // one edge, and in a language that has one for each field read, so are those on every line.
     let mut field_edges: HashSet<(usize, &str, usize, u32)> = HashSet::new();
@@ -1075,7 +1081,7 @@ fn apply_layer(
             continue;
         }
         if let Some(field_kind) = FIELD_EDGES.iter().copied().find(|k| *k == kind) {
-            if let Some(access) = by_tool.accesses.get(&index) {
+            if let Some(access) = accessed(index, edge) {
                 // The tool's answer decides an access it answered: each field it reaches, and each
                 // accessor it runs instead, as a call.
                 for dst in &access.fields {
@@ -1218,7 +1224,16 @@ fn apply_layer(
                 }
                 continue;
             }
-            if let Some(proof) = own.or_else(|| resolver.resolve(file, edge))
+            // What the language's tool says a use of a type names stands, and that it names none.
+            let named = accessed(index, edge).filter(|_| own.is_none());
+            let proof = match named {
+                Some(named) => named.accessors.first().map(|dst| ResolvedTarget {
+                    dst: *dst as u64,
+                    how: How::Exact,
+                }),
+                None => own.or_else(|| resolver.resolve(file, edge)),
+            };
+            if let Some(proof) = proof
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
@@ -1237,6 +1252,14 @@ fn apply_layer(
                         } else {
                             edge.hint.clone()
                         },
+                        strategy: Some(
+                            if named.is_some() {
+                                TYPE_BASED
+                            } else {
+                                NAME_BASED
+                            }
+                            .to_string(),
+                        ),
                         ..edge_row(*symbol_index, edge)
                     },
                 )?;
