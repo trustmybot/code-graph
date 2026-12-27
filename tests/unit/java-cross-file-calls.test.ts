@@ -128,6 +128,26 @@ const LINKED: Record<string, Reader> = {
     text: "class Use extends Shape.Sub { }\nclass Reads { int f() { return Shape.Sub.K + Shape.Sub.help(1); } }",
     edges: ["Reads.f calls Shape/Sub.java Sub.help", "Reads.f reads_field Shape/Sub.java Sub.K", "Use uses_type Shape/Sub.java Sub"],
   },
+  "a method of a type beside an on-demand static import of a type with no variable of the name": {
+    imports: "import app.a.Tools;\nimport static app.a.Tools.*;",
+    text: "class Use { int f() { return Tools.help(1); } }",
+    edges: [`Use.f ${HELP}`],
+  },
+  "a statically imported method in an anonymous class of a type that does not have it": {
+    imports: "import static app.a.Tools.help;",
+    text: "class Use { Object f() { return new Object() { int g() { return help(1); } }; } }",
+    edges: [`g ${HELP}`],
+  },
+  "a creation of an inherited member type, before an imported type": {
+    imports: "import app.a.Tools;\nimport app.other.Holds;",
+    text: "class Use extends Holds { Object g() { return new Tools(); } }",
+    edges: ["Use uses_type app/other/Holds.java Holds", "Use.g calls app/other/Holds.java Holds.Tools"],
+  },
+  "a method of an inherited member type, before a package of its name": {
+    imports: "import app.other.Up;\nimport java.util.*;",
+    text: "class Use extends Up { int f() { return app.a.Tools.help(1); } }",
+    edges: ["Use uses_type app/other/Up.java Up", "Use.f calls app/other/Up.java Up.app.a.Tools.help"],
+  },
 };
 
 const NOT_LINKED: Record<string, Omit<Reader, "edges"> & { edges?: string[] }> = {
@@ -146,7 +166,7 @@ const NOT_LINKED: Record<string, Omit<Reader, "edges"> & { edges?: string[] }> =
   "a type of a library": { imports: "import lib.Tools;\nimport static lib.Tools.help;", text: "class Use { int f() { return Tools.help(1) + help(1); } Object g() { return new Tools(); } }" },
   "a type two on-demand imports give": { imports: "import app.a.*;\nimport app.other.*;", text: "class Use { int f() { return Tools.help(1); } Object g() { return new Tools(); } }" },
   "a method two single static imports take from two types": { imports: "import static app.a.Tools.help;\nimport static app.other.Tools.help;", text: "class Use { int f() { return help(1); } }" },
-  "a method an on-demand static import gives, and one of a type in such a file": { imports: "import app.a.Tools;\nimport static app.a.Tools.*;", text: "class Use { int f() { return help(1) + Tools.help(1); } }" },
+  "a method an on-demand static import gives, and one of a type such an import of a library may hide": { imports: "import app.a.Tools;\nimport static app.a.Tools.*;\nimport static lib.Vars.*;", text: "class Use { int f() { return help(1) + Tools.help(1); } }" },
   "a method of a type around the call is nearer than a static import": {
     imports: "import static app.a.Tools.help;",
     text: "class Use { int help(int x, int y) { return x; } int help(int x) { return x; } int f() { return help(1); } class In { int g() { return help(1); } } }",
@@ -161,16 +181,15 @@ const NOT_LINKED: Record<string, Omit<Reader, "edges"> & { edges?: string[] }> =
     text: "class Use extends Runs { int f() { return help(1) + Tools.help(1); } Object g() { return new Tools(); } }",
     edges: ["Use uses_type app/other/Runs.java Runs"],
   },
-  "an anonymous class may inherit one": { imports: "import static app.a.Tools.help;", text: "class Use { Object f() { return new Object() { int g() { return help(1); } }; } }" },
+  "an anonymous class may inherit one": { imports: "import static app.a.Tools.help;", text: "class Use { Object f() { return new Thread() { int g() { return help(1); } }; } }" },
   "an inherited member type hides an imported type": {
     imports: "import app.a.Tools;\nimport app.other.Holds;",
-    text: "class Use extends Holds { int f() { return Tools.help(1); } Object g() { return new Tools(); } }",
+    text: "class Use extends Holds { int f() { return Tools.help(1); } }",
     edges: ["Use uses_type app/other/Holds.java Holds"],
   },
-  "a member type, declared or inherited, hides a package of its name": {
-    imports: "import app.other.Up;\nimport java.util.*;",
-    text: "class Use extends Up { int f() { return app.a.Tools.help(1); } }\nclass Holds { static class app { static class a { static class Tools { static int help(int x) { return x; } } } } int f() { return app.a.Tools.help(1); } }",
-    edges: ["Use uses_type app/other/Up.java Up"],
+  "a member type hides a package of its name": {
+    imports: "import java.util.*;",
+    text: "class Holds { static class app { static class a { static class Tools { static int help(int x) { return x; } } } } int f() { return app.a.Tools.help(1); } }",
   },
   "a type parameter hides an imported type": { imports: "import app.a.Tools;", text: "class Use<Tools> { int f() { return Tools.help(1); } }" },
   "a name before a dot is no package inside the file's own": {

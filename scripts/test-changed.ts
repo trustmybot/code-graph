@@ -21,7 +21,7 @@ import { cargoOrExit, runCargo } from "./build-native.ts";
 
 const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
-const JAVA_TOOL = ["java-tool", "java-may-edges"];
+const JAVA_TOOL = ["java-tool", "java-may-edges", "java-type-uses", "java-cross-file-reads"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
 /** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
