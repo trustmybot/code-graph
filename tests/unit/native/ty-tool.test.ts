@@ -11,9 +11,9 @@
 // never skip, without one. Each test asserts its case is present.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, type BuildStats, type CopyPlaces } from "../../../src/index.ts";
 import type { ToolAnswer, ToolCall, ToolNode } from "../../../src/languages/contract.ts";
@@ -23,6 +23,7 @@ import { openSqlite } from "../../lib/graph-file.ts";
 import type { BuildRun } from "./build-types-run.ts";
 import { ensureNativeAddon, lines } from "./parity.ts";
 import { pyrefly } from "./pyrefly-tool.ts";
+import { tyProgram } from "./ty-program.ts";
 import { privateStateDir } from "../../lib/private-folder.ts";
 
 setDefaultTimeout(300_000);
@@ -97,37 +98,12 @@ let scratch: string;
 let stateDir: string;
 let ty: string;
 
-/** The user's own ty at 1.5.0 or later in one of its usual places; "" when none is. */
-function ownTy(): string {
-  const candidates = [
-    Bun.which("ty") ?? "",
-    path.join(homedir(), ".local", "bin", "ty"),
-    "/opt/homebrew/bin/ty",
-    "/usr/local/bin/ty",
-    process.env.CODE_GRAPH_STATE_DIR ? path.join(process.env.CODE_GRAPH_STATE_DIR, "tools", "ty", "bin", "ty") : "",
-    path.join(homedir(), ".local", "state", "code-graph", "tools", "ty", "bin", "ty"),
-  ];
-  for (const candidate of candidates) {
-    if (candidate === "" || !existsSync(candidate)) continue;
-    const version = spawnSync(candidate, ["--version"], { encoding: "utf8" });
-    const numbers = /^ty (\d+)\.(\d+)\.(\d+)/.exec(version.stdout ?? "");
-    if (version.status === 0 && numbers && Number(numbers[1]) * 1e6 + Number(numbers[2]) * 1e3 + Number(numbers[3]) >= 1_005_000) return candidate;
-  }
-  return "";
-}
-
 beforeAll(async () => {
   ensureNativeAddon();
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-ty-")));
   stateDir = privateStateDir();
   mkdirSync(path.join(stateDir, "tools"), { recursive: true });
-  ty = ownTy();
-  if (ty === "") {
-    // No ty of the user's: code-graph's pinned 1.5.0, downloaded from PyPI and checked against the pin.
-    const installed = JSON.parse(await addon().toolsInstallNamed("ty", JSON.stringify({ searchPath: path.join(scratch, "empty"), stateDir }), null)) as { installed?: string; failed?: string };
-    if (installed.installed === undefined) throw new Error(`no ty 1.5.0 or later found, and code-graph's install of its pinned ty failed: ${installed.failed}`);
-    ty = installed.installed;
-  }
+  ty = await tyProgram(stateDir);
 });
 afterAll(() => {
   rmSync(scratch, { recursive: true, force: true });

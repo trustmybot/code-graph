@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::parse::{Blank, ConditionalReading, kind_of};
+use super::type_uses::{Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
 use crate::contract::{ExtractedSymbol, labels};
 use crate::js::{is_space, trim};
@@ -46,7 +47,7 @@ const TRANSPARENT_WRAPPERS: &[&str] = &[
 ];
 
 /// A class (C++ [class.pre]), a structure or a union (C11 6.7.2.1), and an enumeration (C11 6.7.2.2; [dcl.enum]).
-const TYPE_SPECIFIERS: &[&str] = &[
+pub(super) const TYPE_SPECIFIERS: &[&str] = &[
     "class_specifier",
     "struct_specifier",
     "union_specifier",
@@ -54,7 +55,7 @@ const TYPE_SPECIFIERS: &[&str] = &[
 ];
 
 /// The preprocessor's conditional groups (C11 6.10.1).
-const CONDITIONAL_GROUPS: &[&str] = &[
+pub(super) const CONDITIONAL_GROUPS: &[&str] = &[
     "preproc_if",
     "preproc_ifdef",
     "preproc_else",
@@ -71,7 +72,7 @@ const CAST_KEYWORDS: &[&str] = &[
 ];
 
 /// The declarations that bind a name in a block or a parameter list (C11 6.2.1 p4; [basic.scope.block]).
-const DECLARATION_HOLDERS: &[&str] = &[
+pub(super) const DECLARATION_HOLDERS: &[&str] = &[
     "parameter_declaration",
     "optional_parameter_declaration",
     "variadic_parameter_declaration",
@@ -208,7 +209,7 @@ fn without_inline(p: &str) -> &str {
 }
 
 /// The last part of a name, or `''`.
-fn last_part(n: Node<'_>, src: &Source16) -> String {
+pub(super) fn last_part(n: Node<'_>, src: &Source16) -> String {
     parts_of(n, src).0.pop().unwrap_or_default()
 }
 
@@ -316,6 +317,8 @@ struct Ctx {
     cls: Option<usize>,
     fn_: Option<usize>,
     local: bool,
+    /// The symbol that writes a type there, when it is not `scope`.
+    type_owner: Option<usize>,
 }
 
 /// A call waiting for the rules once every declaration is known.
@@ -341,6 +344,9 @@ struct Family<'t, 's> {
     out_of_line: HashMap<String, Vec<(usize, Node<'t>)>>,
     ns_entries: HashMap<String, Vec<NsEntry<'t>>>,
     pending: Vec<Pending<'t>>,
+    /// The row of each type with a body, by its node.
+    type_rows: HashMap<usize, usize>,
+    type_uses: Vec<TypeUse<'t>>,
 }
 
 /// `extractFamily`: the nodes and calls of a C or C++ file, by its dialect's rules, into `out`.
@@ -365,6 +371,8 @@ pub fn extract_family(
         out_of_line: HashMap::new(),
         ns_entries: HashMap::new(),
         pending: Vec::new(),
+        type_rows: HashMap::new(),
+        type_uses: Vec::new(),
     };
     let ctx = Ctx {
         prefix: Vec::new(),
@@ -376,9 +384,21 @@ pub fn extract_family(
         cls: None,
         fn_: None,
         local: false,
+        type_owner: None,
     };
     family.visit_children(root, &ctx, None);
-    family.calls(root, &reading.dropped);
+    let macros = family.macros(root, &reading.dropped);
+    family.calls(&macros);
+    let reader = Reader {
+        cpp,
+        src,
+        opened_by: &reading.opened_by,
+        rows: &family.type_rows,
+        macros: &macros,
+        root,
+    };
+    reader.write_uses(family.type_uses, family.out);
+    reader.write_facts(family.out);
 }
 
 impl<'t> Family<'t, '_> {
@@ -550,6 +570,7 @@ impl<'t> Family<'t, '_> {
             exported,
             reach,
         );
+        self.type_rows.insert(node.id(), symbol);
         if self.cpp && node.kind() != "enum_specifier" {
             self.out.symbol_mut(symbol).makes_objects = Some(1);
         }
@@ -563,6 +584,7 @@ impl<'t> Family<'t, '_> {
             container: symbol,
             scope: symbol,
             owner: symbol,
+            type_owner: None,
             ..ctx.clone()
         };
         if node.kind() == "enum_specifier" {
@@ -586,6 +608,9 @@ impl<'t> Family<'t, '_> {
                 } else if !ctx.local {
                     self.add_entry(&ctx.ns, &n, Self::other_entry(e));
                 }
+            }
+            if let Some(base) = node.child_by_field_name("base") {
+                self.visit(base, &inner, None);
             }
             self.visit_children(body, &inner, None);
             return;
@@ -628,7 +653,17 @@ impl<'t> Family<'t, '_> {
             ..inner
         };
         for c in named(node) {
-            if c != body {
+            if c.kind() == "base_class_clause" {
+                // The class writes the types it is made from; what runs there is the code's around it.
+                self.visit(
+                    c,
+                    &Ctx {
+                        type_owner: Some(symbol),
+                        ..ctx.clone()
+                    },
+                    None,
+                );
+            } else if c != body {
                 self.visit(c, ctx, None);
             }
         }
@@ -1078,6 +1113,24 @@ impl<'t> Family<'t, '_> {
                     }
                 }
             }
+            "type_identifier" => self.type_uses.push(TypeUse {
+                owner: ctx.type_owner.unwrap_or(ctx.scope),
+                at: node,
+            }),
+            // `sizeof(foo)` may be of a type or of a value: only a type is found by the name.
+            "sizeof_expression" => {
+                let inner = node
+                    .child_by_field_name("value")
+                    .filter(|v| v.kind() == "parenthesized_expression")
+                    .and_then(|v| v.named_child(0))
+                    .filter(|v| v.kind() == "identifier");
+                if let Some(at) = inner {
+                    self.type_uses.push(TypeUse {
+                        owner: ctx.scope,
+                        at,
+                    });
+                }
+            }
             "lambda_expression" => {
                 // A lambda ([expr.prim.lambda]) is a function with no name, owned by the nearest named node.
                 let symbol = ExtractedSymbol {
@@ -1342,8 +1395,8 @@ impl<'t> Family<'t, '_> {
         }
     }
 
-    /// The calls of the file, each with the target the rules prove.
-    fn calls(&mut self, root: Node<'t>, dropped: &HashSet<String>) {
+    /// The names the file defines as macros.
+    fn macros(&self, root: Node<'t>, dropped: &HashSet<String>) -> HashSet<String> {
         let mut macros: HashSet<String> = HashSet::new();
         for m in descendants_of_type(root, &["preproc_def", "preproc_function_def"]) {
             if let Some(name) = m.child_by_field_name("name") {
@@ -1355,10 +1408,15 @@ impl<'t> Family<'t, '_> {
         }
         // A macro a blanked group defines is still the file's: the compiler may read that group instead.
         macros.extend(dropped.iter().cloned());
+        macros
+    }
+
+    /// The calls of the file, each with the target the rules prove.
+    fn calls(&mut self, macros: &HashSet<String>) {
         let mut bound: HashMap<usize, HashSet<String>> = HashMap::new();
         let pending = std::mem::take(&mut self.pending);
         for p in pending {
-            let target = self.target_of(p.call, p.name, p.fn_, &macros, &mut bound);
+            let target = self.target_of(p.call, p.name, p.fn_, macros, &mut bound);
             let at = CallAt {
                 hint: p.hint,
                 bound: Some("value"),
@@ -1373,7 +1431,7 @@ impl<'t> Family<'t, '_> {
 }
 
 /// `inMacroArguments`: whether the call is written in the arguments of one of the file's macros.
-fn in_macro_arguments(call: Node<'_>, macros: &HashSet<String>, src: &Source16) -> bool {
+pub(super) fn in_macro_arguments(call: Node<'_>, macros: &HashSet<String>, src: &Source16) -> bool {
     for at in ancestors(call) {
         if at.kind() == "argument_list" {
             let callee = at

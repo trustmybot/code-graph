@@ -28,6 +28,7 @@ use crate::contract::{
     ReleaseAsset, ToolCopy, ToolInput, ToolRelease, ToolSink,
 };
 use crate::kit::{self, CopyPlaces, at_least, join, version_numbers};
+use crate::quoted::cut;
 use crate::running::output_of;
 use crate::scratch::{ScratchPlace, folder_to_ask_in};
 use crate::spawn::{command_on, program_path, set_search_path, spawn_failure};
@@ -560,17 +561,13 @@ static PANIC_END: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^\s*(stack backtrace:|[0-9]+:\s|note: run with `RUST_BACKTRACE=)")
         .expect("a valid pattern")
 });
-/// The longest a failure's reason may be, in UTF-16 code units.
+/// The longest a failure's reason may be, in UTF-16 code units, a long path in it counted as a short one.
 const MAX_REASON_CHARS: usize = 500;
 
 /// A failure's reason cut to MAX_REASON_CHARS.
 fn capped(reason: String) -> String {
-    let units: Vec<u16> = reason.encode_utf16().collect();
-    if units.len() > MAX_REASON_CHARS {
-        format!(
-            "{}…",
-            String::from_utf16_lossy(&units[..MAX_REASON_CHARS - 1])
-        )
+    if cut(&reason, MAX_REASON_CHARS).len() < reason.len() {
+        format!("{}…", cut(&reason, MAX_REASON_CHARS - 1))
     } else {
         reason
     }

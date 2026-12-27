@@ -32,6 +32,8 @@ pub struct LanguageServer {
     stdin: Option<ChildStdin>,
     incoming: Receiver<Value>,
     next: u64,
+    /// The latest diagnostics of each document, by its path: the server may percent-encode a URI's
+    /// characters otherwise than the client did.
     diagnostics: HashMap<String, Vec<Value>>,
     /// Each error the server asked to show the user, by its text.
     shown_errors: Vec<String>,
@@ -204,7 +206,7 @@ impl LanguageServer {
                     .and_then(|p| p.get("diagnostics"))
                     .and_then(Value::as_array);
                 if let (Some(uri), Some(list)) = (uri, list) {
-                    self.diagnostics.insert(uri.to_string(), list.clone());
+                    self.diagnostics.insert(uri_path(uri), list.clone());
                 }
             }
             (Some("window/showMessage"), None) => {
@@ -380,13 +382,14 @@ impl LanguageServer {
         timeout: Duration,
         file: &str,
     ) -> Result<Vec<Value>, String> {
-        self.diagnostics.remove(uri);
+        let document = uri_path(uri);
+        self.diagnostics.remove(&document);
         self.notify(
             "textDocument/didOpen",
             json!({ "textDocument": { "uri": uri, "languageId": language_id, "version": 1, "text": text } }),
         )?;
         let deadline = Instant::now() + timeout;
-        while !self.diagnostics.contains_key(uri) {
+        while !self.diagnostics.contains_key(&document) {
             match self.receive(Some(deadline))? {
                 Some(message) => {
                     if message.get("method").is_some() {
@@ -403,7 +406,7 @@ impl LanguageServer {
                 }
             }
         }
-        Ok(self.diagnostics.get(uri).cloned().unwrap_or_default())
+        Ok(self.diagnostics.get(&document).cloned().unwrap_or_default())
     }
 
     /// Shuts the server down, asking first when it still runs, and stops it.
@@ -538,6 +541,36 @@ mod tests {
         server.close();
         let why = start().request_all(&requests, 64).unwrap_err();
         assert!(why.starts_with("x stopped ("), "{why}");
+    }
+
+    /// A server may percent-encode more or fewer of a URI's characters than the client did (RFC 3986),
+    /// as clangd does a `+`, a `(` or an `@`: the document is the same.
+    #[cfg(unix)]
+    #[test]
+    fn a_document_opened_is_known_by_its_path_however_the_server_encodes_its_uri() {
+        let path = "/a b/c++ (x)/@y/z,1.cc";
+        for uri in [
+            "file:///a%20b/c%2B%2B%20%28x%29/%40y/z%2C1.cc",
+            "file:///a%20b/c%2b%2b%20%28x%29/%40y/z%2c1.cc",
+            "file:///a%20b/c++%20(x)/@y/z,1.cc",
+        ] {
+            let body = json!({
+                "method": "textDocument/publishDiagnostics",
+                "params": { "uri": uri, "diagnostics": [7] },
+            })
+            .to_string();
+            let script = format!(
+                "read -r line; printf 'Content-Length: {}\\r\\n\\r\\n%s' '{body}'; exec sleep 20",
+                body.len()
+            );
+            let args = ["-c".to_string(), script];
+            let mut server =
+                LanguageServer::start("x", "/bin/sh", &args, Path::new("/"), &[]).unwrap();
+            let limit = Duration::from_secs(5);
+            let told = server.open(&file_uri(path), "cpp", "", limit, path);
+            assert_eq!(told, Ok(vec![json!(7)]), "{uri}");
+            server.child.kill();
+        }
     }
 
     #[test]

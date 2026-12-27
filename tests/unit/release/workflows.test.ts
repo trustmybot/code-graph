@@ -1,17 +1,20 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { PINNED_HONO } from "../../lib/pinned-repo.ts";
 import { REPO_ROOT } from "../../lib/paths.ts";
 import { platformFiles } from "../../../scripts/build-package.ts";
-import { needsOf } from "../../../scripts/test-changed.ts";
+import { cliBinaryPath, HANDED_OVER_ENV } from "../../../scripts/build-native.ts";
+import { jobsFor, needsOf } from "../../../scripts/test-changed.ts";
 import { archiveName, INSTALL_POWERSHELL_SCRIPT, INSTALL_SCRIPT } from "../../../scripts/release-assets.ts";
+import { nativeAddonPath } from "../../../src/native/index.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
 setDefaultTimeout(30_000);
 
-type Step = { uses?: string; run?: string; "working-directory"?: string; with?: Record<string, unknown>; env?: Record<string, string> };
+type Step = { id?: string; if?: string; uses?: string; run?: string; "working-directory"?: string; with?: Record<string, unknown>; env?: Record<string, string> };
 /** A job runs its own steps, or calls a reusable workflow with `uses` and `with`. */
 type Job = {
   needs?: string | string[];
@@ -42,6 +45,9 @@ const ALLOWED_ACTION = /^((actions\/[\w.-]+|oven-sh\/setup-bun)@|\.\/\.github\/w
 
 /** The composite action that installs every language tool `bun test` runs. */
 const TEST_TOOLS = "./.github/actions/test-tools";
+
+/** The composite action that installs the pinned Rust and restores the dependencies' builds. */
+const CARGO_CACHE = "./.github/actions/cargo-cache";
 
 /** The reusable workflow that builds the six platform packages. */
 const BUILD_PACKAGES = "./.github/workflows/build-packages.yml";
@@ -77,11 +83,81 @@ describe("ci.yml", () => {
     expect(ci.on.push).toEqual({ branches: ["dev", "main"] });
   });
 
-  test("has one job, named test, the check the rulesets require, on Linux", () => {
-    expect(Object.keys(ci.jobs)).toEqual(["test"]);
-    expect((ci.jobs.test as Job & { "runs-on"?: string; name?: string })["runs-on"]).toBe("ubuntu-latest");
-    expect((ci.jobs.test as Job & { name?: string }).name).toBeUndefined();
-    expect(ci.jobs.test!.if).toBeUndefined();
+  type CiJob = Job & { "runs-on"?: string; name?: string; outputs?: Record<string, string>; strategy?: { matrix: Record<string, unknown>; "fail-fast"?: boolean } };
+  const jobs = ci.jobs as Record<string, CiJob>;
+  /** The index of the first step of a job that uses `action`. */
+  const using = (job: CiJob, action: string): number => job.steps.findIndex((step) => step.uses?.startsWith(action));
+  const inOrder = (order: number[]): void => {
+    expect(order.every((index) => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+  };
+
+  test("the job named test, the check the rulesets require, always runs, waits for every other job, and no other takes its name", () => {
+    const { test: gate, ...others } = jobs;
+    expect(gate!.if).toBe("always()");
+    expect(gate!.name).toBeUndefined();
+    expect([gate!.needs].flat().sort()).toEqual(Object.keys(others).sort());
+    for (const job of Object.values(others)) expect(job.name ?? "").not.toMatch(/^test$/);
+    for (const job of Object.values(jobs)) expect(job["runs-on"]).toBe("ubuntu-latest");
+  });
+
+  describe("the test job passes only when each job that had something to run succeeded", () => {
+    const step = jobs.test!.steps[0]!;
+    type Run = { event: string; results: Record<string, string>; picked: Record<string, string> };
+    /** Whether the job passes, its own shell step run with the values GitHub would give it. */
+    const passes = ({ event, results, picked }: Run): boolean => {
+      const values = { "github.event_name": event, ...Object.fromEntries(Object.entries(results).map(([job, result]) => [`needs.${job}.result`, result])), ...Object.fromEntries(["core", "cargo", "tests"].map((name) => [`needs.pick.outputs.${name}`, picked[name] ?? ""])) };
+      const env = Object.fromEntries(Object.entries(step.env!).map(([name, value]) => [name, fill(value, values)]));
+      const ran = spawnSync("bash", ["-e", "-c", step.run!], { env: { PATH: process.env.PATH, ...env }, encoding: "utf8" });
+      expect([0, 1]).toContain(ran.status!);
+      return ran.status === 0;
+    };
+    const ALL: Run = { event: "pull_request", results: { static: "success", pick: "success", core: "success", crates: "success", shard: "success" }, picked: { core: "true", cargo: "true", tests: "true" } };
+    const but = (run: Run, results: Record<string, string>, picked: Record<string, string> = {}): Run => ({ ...run, results: { ...run.results, ...results }, picked: { ...run.picked, ...picked } });
+    const PUSH: Run = { event: "push", results: { static: "success", pick: "skipped", core: "skipped", crates: "skipped", shard: "skipped" }, picked: {} };
+
+    test("all succeeded", () => {
+      expect(passes(ALL)).toBe(true);
+    });
+
+    test("a job was skipped because nothing was picked for it", () => {
+      expect(passes(but(ALL, { crates: "skipped" }, { cargo: "false" }))).toBe(true);
+      expect(passes(but(ALL, { core: "skipped" }, { core: "false" }))).toBe(true);
+      expect(passes(but(ALL, { core: "skipped", crates: "skipped", shard: "skipped" }, { core: "false", cargo: "false", tests: "false" }))).toBe(true);
+      expect(passes(PUSH)).toBe(true);
+    });
+
+    for (const job of Object.keys(ALL.results)) {
+      test(`${job} failed, was cancelled, or was skipped although it had something to run`, () => {
+        for (const result of ["failure", "cancelled", "skipped"]) expect({ result, passes: passes(but(ALL, { [job]: result })) }).toEqual({ result, passes: false });
+      });
+    }
+
+    test("the pick failed, so nothing says what the skipped jobs had to run; or it passed without saying", () => {
+      const skipped = { core: "skipped", crates: "skipped", shard: "skipped" };
+      const unsaid = { core: "", cargo: "", tests: "" };
+      expect(passes(but(ALL, { pick: "failure", ...skipped }, unsaid))).toBe(false);
+      expect(passes(but(ALL, skipped, unsaid))).toBe(false);
+    });
+
+    test("static checks failed on a push, or a job ran that should not have", () => {
+      expect(passes(but(PUSH, { static: "failure" }))).toBe(false);
+      expect(passes(but(PUSH, { shard: "failure" }))).toBe(false);
+    });
+  });
+
+  test("a newer push to a pull request cancels its older run, and a push to dev or main cancels none, waiting ones included", () => {
+    const { group, "cancel-in-progress": cancel } = (ci as Workflow & { concurrency: Record<string, string> }).concurrency;
+    const run = (event: string, id: number, number: number | null) => {
+      const values = { "github.event_name": event, "github.run_id": id, "github.event.pull_request.number": number };
+      return { group: fill(group!, values), cancels: fill(cancel!, values) };
+    };
+    expect(run("pull_request", 1, 41)).toEqual({ group: "ci-41", cancels: "true" });
+    expect(run("pull_request", 2, 41)).toEqual(run("pull_request", 1, 41));
+    expect(run("pull_request", 3, 42).group).not.toBe("ci-41");
+    // GitHub drops a waiting run of the same group even when none is cancelled, so each push has its own group.
+    expect(run("push", 1000, null)).toEqual({ group: "ci-1000", cancels: "false" });
+    expect(run("push", 1001, null).group).toBe("ci-1001");
   });
 
   test("uses only GitHub-owned actions, oven-sh/setup-bun and the repo's own reusable workflow, the ones the repo's Actions policy allows", () => {
@@ -98,24 +174,87 @@ describe("ci.yml", () => {
     expect(pin.toolchain.components).toEqual(expect.arrayContaining(["clippy", "rustfmt"]));
   });
 
-  /** The step index of the first step that uses `action`. */
-  const stepUsing = (action: string): number => ci.jobs.test!.steps.findIndex((step) => step.uses?.startsWith(action));
-
-  test("a pull request picks its tests, installs what they need, then runs them", () => {
-    const job = ci.jobs.test!;
-    const order = [stepRunning(job, 'bun run test:changed "$BASE" --list'), stepUsing(TEST_TOOLS), stepUsing("actions/cache@"), stepRunning(job, 'bun run test:changed "$BASE"')];
-    expect(order.every((index) => index >= 0)).toBe(true);
-    expect([...order].sort((a, b) => a - b)).toEqual(order);
-    for (const index of [order[0]!, order[3]!]) expect(job.steps[index]!.env!.BASE).toBe("origin/${{ github.base_ref }}");
-    // The base branch is fetched, or the merge base is not found.
-    expect(job.steps[stepUsing("actions/checkout@")]!.with).toEqual({ "fetch-depth": 0 });
+  test("the pick hands every output of the script to the jobs after it", () => {
+    const pick = jobs.pick!;
+    expect(pick.if).toBe("github.event_name == 'pull_request'");
+    expect(pick.steps[stepRunning(pick, 'bun run test:changed "$BASE" --list')]!.id).toBe("pick");
+    const nothing = { crates: new Set<string>(), tests: new Map(), untested: [] };
+    const written = Object.keys({ ...needsOf(nothing, REPO_ROOT), ...jobsFor(nothing) });
+    expect(pick.outputs).toEqual(Object.fromEntries(written.map((name) => [name, `\${{ steps.pick.outputs.${name} }}`])));
   });
 
-  test("the job passes the test tools action each tool the picked tests can need, and no other", () => {
-    const outputs = ci.jobs.test!.steps[stepUsing(TEST_TOOLS)]!.with!;
+  test("each job that reads the change has the base branch, or the merge base is not found", () => {
+    const reading = Object.values(jobs).filter((job) => runs(job).some((run) => run.startsWith("bun run test:changed")));
+    expect(reading).toHaveLength(3);
+    for (const job of reading) {
+      expect(job.steps[using(job, "actions/checkout@")]!.with).toEqual({ "fetch-depth": 0 });
+      expect(job.steps.find((step) => step.run?.startsWith("bun run test:changed"))!.env!.BASE).toBe("origin/${{ github.base_ref }}");
+    }
+  });
+
+  test("the crates and the shards get each tool the picked tests can need, and no other", () => {
     const inputs = Object.keys((Bun.YAML.parse(readFileSync(path.join(REPO_ROOT, TEST_TOOLS, "action.yml"), "utf8")) as { inputs: Record<string, unknown> }).inputs);
-    expect(outputs).toEqual(Object.fromEntries(inputs.map((tool) => [tool, `\${{ steps.pick.outputs.${tool} }}`])));
+    for (const job of [jobs.crates!, jobs.shard!]) expect(job.steps[using(job, TEST_TOOLS)]!.with!).toEqual(Object.fromEntries(inputs.map((tool) => [tool, `\${{ needs.pick.outputs.${tool} }}`])));
     expect(Object.keys(needsOf({ crates: new Set(), tests: new Map(), untested: [] }, REPO_ROOT)).sort()).toEqual([...inputs, "hono"].sort());
+  });
+
+  test("the shards are the pick's, each told its own name, and one that fails stops no other", () => {
+    const shard = jobs.shard!;
+    expect(shard.strategy).toEqual({ "fail-fast": false, matrix: { shard: "${{ fromJSON(needs.pick.outputs.shards) }}" } });
+    const run = shard.steps[stepRunning(shard, 'bun run test:changed "$BASE" --shard "$SHARD"')]!;
+    expect(run.env).toEqual({ BASE: "origin/${{ github.base_ref }}", SHARD: "${{ matrix.shard }}", [HANDED_OVER_ENV]: "1", CODE_GRAPH_PINNED_HONO: "${{ runner.temp }}/pinned/hono", CODE_GRAPH_REQUIRE_JDK: "1" });
+  });
+
+  test("one job builds the Rust core and hands it over, and a shard makes it runnable and fresh before its tests, which may build nothing", () => {
+    expect(Object.keys(jobs).filter((id) => runs(jobs[id]!).some((run) => /build:(native|cli|package)|cargo build/.test(run)))).toEqual(["core"]);
+    const upload = jobs.core!.steps[using(jobs.core!, "actions/upload-artifact@")]!;
+    expect(upload.with).toMatchObject({ name: "rust-core", path: "src/native/*.node\nrust/target/release/code-graph\n", "if-no-files-found": "error" });
+    // Where the build puts them, and the tests look for them.
+    expect(path.relative(REPO_ROOT, cliBinaryPath(undefined, "linux"))).toBe("rust/target/release/code-graph");
+    expect(new Bun.Glob("src/native/*.node").match(path.relative(REPO_ROOT, nativeAddonPath("linux", "x64")))).toBe(true);
+    const shard = jobs.shard!;
+    const fresh = shard.steps.findIndex((step) => step.run === "chmod +x rust/target/release/code-graph\ntouch src/native/*.node rust/target/release/code-graph\n");
+    const download = using(shard, "actions/download-artifact@");
+    expect(shard.steps[download]!.with).toEqual({ name: "rust-core" });
+    inOrder([using(shard, "actions/checkout@"), using(shard, TEST_TOOLS), download, fresh, stepRunning(shard, 'bun run test:changed "$BASE" --shard "$SHARD"')]);
+    for (const index of [download, fresh]) expect(shard.steps[index]!.if).toBe("needs.pick.outputs.core == 'true'");
+  });
+
+  test("the shards run after the core, and without it only when no picked test needs it", () => {
+    const starts = (core: string, picked: string, tests = "true") => evaluate(jobs.shard!.if!, { "needs.pick.outputs.tests": tests, "needs.core.result": core, "needs.pick.outputs.core": picked });
+    expect([jobs.shard!.needs].flat()).toEqual(["pick", "core"]);
+    expect(starts("success", "true")).toBe(true);
+    expect(starts("skipped", "false")).toBe(true);
+    for (const result of ["failure", "cancelled", "skipped"]) expect(starts(result, "true")).toBe(false);
+    expect(starts("success", "true", "false")).toBe(false);
+  });
+
+  test("only the core job of a pull request builds with the quick profile: the packages that ship keep the repo's own", () => {
+    const profiled = readdirSync(WORKFLOWS).filter((name) => text(name).includes("CARGO_PROFILE_"));
+    expect(profiled).toEqual(["ci.yml"]);
+    expect(Object.keys(jobs).filter((id) => Object.keys(jobs[id]!.env ?? {}).some((name) => name.startsWith("CARGO_PROFILE_")))).toEqual(["core"]);
+  });
+
+  test("the cache holds the dependencies' builds alone, by image, profile, pinned toolchain and Cargo.lock", () => {
+    const action = Bun.YAML.parse(readFileSync(path.join(REPO_ROOT, CARGO_CACHE, "action.yml"), "utf8")) as CompositeAction;
+    const cache = action.runs.steps.find((step) => step.uses?.startsWith("actions/cache@"))!;
+    const { key, "restore-keys": fallback } = cache.with as Record<string, string>;
+    for (const part of ["steps.runner.outputs.image", "inputs.profile", "'rust/rust-toolchain.toml'", "'rust/Cargo.toml'", "'rust/Cargo.lock'"]) {
+      expect(key).toContain(part);
+      expect(fallback).toContain(part);
+    }
+    // Every other cache of the workflow is hono's.
+    const caching = Object.entries(jobs).filter(([, job]) => using(job, CARGO_CACHE) >= 0);
+    expect(caching.map(([id]) => id)).toEqual(["core", "crates"]);
+    expect(new Set(caching.map(([, job]) => job.steps[using(job, CARGO_CACHE)]!.with!.profile)).size).toBe(2);
+    for (const [id, job] of caching) {
+      // The cache is saved when the job ends, so what its last step removes is not in it.
+      const last = job.steps.at(-1)!;
+      expect(last.run).toMatch(id === "core" ? /^cargo clean --release \$\(/ : /^cargo clean \$\(/);
+      expect(last.run).toContain("select(.source == null)");
+      expect(last["working-directory"]).toBe("rust");
+      expect(last.if).toBeUndefined();
+    }
   });
 
   test("caches hono at the commit the tests pin", () => {
@@ -194,6 +333,13 @@ describe("the test tools action", () => {
       if (step.uses) expect(step.uses).toMatch(/^actions\/[\w.-]+@/);
       else expect(step.shell).toBe("bash");
     }
+  });
+
+  test("the cargo cache action uses only actions/* and shell steps, and installs the pinned toolchain first", () => {
+    const { using, steps } = (Bun.YAML.parse(readFileSync(path.join(REPO_ROOT, CARGO_CACHE, "action.yml"), "utf8")) as CompositeAction).runs;
+    expect(using).toBe("composite");
+    for (const step of steps) expect(step.uses ?? step.shell).toMatch(/^(actions\/[\w.-]+@.*|bash)$/);
+    expect(rustInstall({ steps })).toBe(0);
   });
 
   test("sets up corretto 27, Go 1.27 and Python 3.13 with Pyrefly 1.5.3, the versions the frozen answers were made with", () => {
@@ -322,7 +468,7 @@ describe("build-packages.yml", () => {
 });
 
 type Values = Record<string, unknown>;
-type RawJob = Job & { "runs-on"?: string; container?: string; strategy?: { matrix?: Record<string, unknown[]> } };
+type RawJob = Job & { "runs-on"?: string; container?: string; strategy?: { matrix?: Record<string, unknown[] | string> } };
 /** One job as an event starts it: on one machine, with the commands whose conditions hold. */
 type StartedJob = { workflow: string; job: string; machine: string; container: string; target?: string; commands: string[] };
 
@@ -332,7 +478,8 @@ function evaluate(expression: string, values: Values): unknown {
     if (!(name in values)) throw new Error(`no value for ${name} in \`${expression}\``);
     return JSON.stringify(values[name]);
   });
-  return new Function(`return (${literal});`)();
+  // No job of the run is cancelled here; the test job's own cases say what a cancelled one does.
+  return new Function("always", "cancelled", "fromJSON", `return (${literal});`)(() => true, () => false, JSON.parse);
 }
 const fill = (text: string, values: Values): string => text.replace(/\$\{\{\s*(.+?)\s*\}\}/g, (_, expression: string) => String(evaluate(expression, values)));
 const named = (scope: string, entries: Values): Values => Object.fromEntries(Object.entries(entries).map(([key, value]) => [`${scope}.${key}`, value]));
@@ -355,7 +502,8 @@ function startedJobs(workflow: string, values: Values, caller?: string): Started
       const given = Object.fromEntries(Object.entries(inputs).map(([key, input]) => [key, job.with?.[key] ?? input.default]));
       return startedJobs(called, { ...values, ...named("inputs", given) }, name).map((started) => ({ ...started, workflow }));
     }
-    return combinations(job.strategy?.matrix).map((entry) => {
+    const lists = job.strategy?.matrix && Object.fromEntries(Object.entries(job.strategy.matrix).map(([key, list]) => [key, typeof list === "string" ? (evaluate(/^\$\{\{(.+)\}\}$/.exec(list)![1]!, values) as unknown[]) : list]));
+    return combinations(lists).map((entry) => {
       const local: Values = { ...values, ...named("matrix", entry) };
       const machine = fill(job["runs-on"]!, local);
       local["runner.os"] = machine.startsWith("macos") ? "macOS" : machine.startsWith("windows") ? "Windows" : "Linux";
@@ -379,9 +527,12 @@ const jobsOf = (starts: (workflow: Workflow) => boolean, values: Values): Starte
     .filter((name) => name.endsWith(".yml") && starts(parse(name)))
     .flatMap((name) => startedJobs(name, values));
 
+/** A pull request whose change reaches something for every job of ci.yml. */
+const PICKED: Values = { "needs.core.result": "success", "needs.pick.outputs.shards": '["1/2","2/2"]', ...Object.fromEntries(["core", "cargo", "tests", "hono"].map((name) => [`needs.pick.outputs.${name}`, "true"])) };
+
 const EVENTS = {
-  "a pull request": jobsOf((workflow) => "pull_request" in workflow.on || "pull_request_target" in workflow.on, { "github.ref": "refs/pull/1/merge", "github.event_name": "pull_request", "steps.pick.outputs.hono": "true" }),
-  "a push to dev": jobsOf((workflow) => startsOnPush(workflow, "branches", "dev"), { "github.ref": "refs/heads/dev", "github.event_name": "push", "steps.pick.outputs.hono": "" }),
+  "a pull request": jobsOf((workflow) => "pull_request" in workflow.on || "pull_request_target" in workflow.on, { "github.ref": "refs/pull/1/merge", "github.event_name": "pull_request", ...PICKED }),
+  "a push to dev": jobsOf((workflow) => startsOnPush(workflow, "branches", "dev"), { "github.ref": "refs/heads/dev", "github.event_name": "push", "needs.core.result": "skipped", "needs.pick.outputs.core": "", "needs.pick.outputs.cargo": "", "needs.pick.outputs.tests": "" }),
   "an rc tag": jobsOf((workflow) => startsOnPush(workflow, "tags", "v1.0.0-rc.1"), { "github.ref": "refs/tags/v1.0.0-rc.1", "needs.version.outputs.channel": "rc" }),
 };
 
@@ -401,7 +552,7 @@ describe("what each event runs, and where", () => {
   const buildsOnly = (command: string): boolean => BUILD_COMMANDS.includes(command) || command.startsWith("apk add ");
 
   test("a pull request starts Linux jobs only, none in a container", () => {
-    expect(EVENTS["a pull request"].map(({ workflow, job, machine }) => `${workflow}:${job} on ${machine}`)).toEqual(["ci.yml:test on ubuntu-latest"]);
+    expect(EVENTS["a pull request"].map(({ workflow, job, machine }) => `${workflow}:${job} on ${machine}`)).toEqual(["static", "pick", "core", "crates", "shard", "shard", "test"].map((job) => `ci.yml:${job} on ubuntu-latest`));
     expect(EVENTS["a pull request"].every(onPlainLinux)).toBe(true);
   });
 
@@ -426,19 +577,25 @@ describe("what each event runs, and where", () => {
     "bun tests/lint/links.ts",
   ];
 
+  /** What a job split off a pull request's run needs for itself, and checks no code: the hand-over, the cache and the gate. */
+  const isHousekeeping = (command: string): boolean => /^(chmod \+x rust\/target|cargo clean |failed=0\n)/.test(command);
+
   test("a push to dev runs static checks and lint only: no test of the code, no build of the Rust core, no language tool", () => {
-    expect(EVENTS["a push to dev"].filter((job) => job.workflow === "ci.yml").map((job) => job.commands)).toEqual([STATIC]);
+const jobs = EVENTS["a push to dev"].filter((job) => job.workflow === "ci.yml");
+    expect(jobs.map((job) => job.job)).toEqual(["static", "test"]);
+    expect(jobs[0]!.commands).toEqual(STATIC);
     const { scripts } = JSON.parse(readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { scripts: Record<string, string> };
     expect(scripts["test:lint"]).toBe("bun test --config=tests/lint/bunfig.toml tests/lint");
     expect(readFileSync(path.join(REPO_ROOT, "tests", "lint", "bunfig.toml"), "utf8")).toContain('preload = ["./tests/lib/isolate-state.ts"]');
-    // The steps a push skips: each that uses an action after the checks.
-    const conditions = parse("ci.yml").jobs.test!.steps.filter((step) => step.uses === TEST_TOOLS || step.uses?.startsWith("actions/cache@")).map((step) => (step as { if?: string }).if);
-    expect(conditions).toEqual(["github.event_name == 'pull_request'", "steps.pick.outputs.hono == 'true'"]);
   });
 
   test("a pull request runs the same, then the tests its change reaches and never the whole suite", () => {
-    const [job] = EVENTS["a pull request"];
-    expect(job!.commands).toEqual([...STATIC, 'bun run test:changed "$BASE" --list', 'bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"', 'bun run test:changed "$BASE"']);
+    const commands = (id: string) => EVENTS["a pull request"].find((job) => job.job === id)!.commands.filter((command) => command !== "bun install --frozen-lockfile" && !isHousekeeping(command));
+    expect(EVENTS["a pull request"][0]!.commands).toEqual(STATIC);
+    expect(commands("pick")).toEqual(['bun run test:changed "$BASE" --list']);
+    expect(commands("core")).toEqual(["bun run build:native"]);
+    expect(commands("crates")).toEqual(['bun run test:changed "$BASE" --crates']);
+    expect(commands("shard")).toEqual(['bun tests/lib/pinned-repo.ts "$RUNNER_TEMP/pinned/hono"', 'bun run test:changed "$BASE" --shard "$SHARD"']);
   });
 
   test("a push to dev builds all six packages and runs only the Linux glibc ones", () => {
@@ -464,8 +621,8 @@ describe("what each event runs, and where", () => {
   test("an rc tag runs every command a pull request runs, or the wider one that holds it", () => {
     const tagged = new Set(EVENTS["an rc tag"].flatMap((job) => job.commands));
     // The formatter runs in test:rust (scripts/test-rust.ts), tests/lint in `bun test`, and what test:changed picks is part of both.
-    const wider: Record<string, string> = { "cargo fmt --all --check": "bun run test:rust", "bun run test:lint": "bun test", 'bun run test:changed "$BASE" --list': "bun test", 'bun run test:changed "$BASE"': "bun test" };
-    expect(EVENTS["a pull request"].flatMap((job) => job.commands).filter((command) => !tagged.has(wider[command] ?? command))).toEqual([]);
+    const wider: Record<string, string> = { "cargo fmt --all --check": "bun run test:rust", "bun run test:lint": "bun test", 'bun run test:changed "$BASE" --list': "bun test", 'bun run test:changed "$BASE" --crates': "bun run test:rust", 'bun run test:changed "$BASE" --shard "$SHARD"': "bun test" };
+    expect(EVENTS["a pull request"].flatMap((job) => job.commands).filter((command) => !isHousekeeping(command) && !tagged.has(wider[command] ?? command))).toEqual([]);
   });
 
   test("an rc tag builds all six packages, and runs and smoke-tests every one but darwin-arm64", () => {

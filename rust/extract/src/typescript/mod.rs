@@ -10,6 +10,7 @@ mod function_values;
 pub mod globals;
 mod load;
 mod module_reads;
+mod passed_sql;
 pub mod paths;
 mod repair;
 mod scope;
@@ -31,7 +32,7 @@ use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
 use crate::settings::keys::setting_name;
 use crate::sql::{
-    SQL_ARGUMENT_NAMES, SQL_HOLE, StringPiece, language_marked_lines, names_sql,
+    SQL_ARGUMENT_NAMES, SQL_HOLE, StringPiece, language_marked_lines, names_sql, pieces_hold_token,
     sql_in_filled_code, starts_like_statement,
 };
 use crate::tree16::{
@@ -2781,7 +2782,24 @@ impl<'t> Walk<'t, '_> {
         let called = marked == Some(true) || goes_to_sql_call(node, src, &self.sql_bound);
         let constants = &self.constants;
         let filled = string_pieces(node, src, &mut |identifier| constants.fill(identifier));
-        sql_in_filled_code(&filled.unwrap_or(holed), scope, called, &mut self.out);
+        let pieces = filled.unwrap_or(holed);
+        let passed = passed_sql::passed_string(node, self.typed)
+            .filter(|_| !called && !pieces_hold_token(&pieces));
+        match passed {
+            Some(passed) => self.out.passed_string(&passed, |out| {
+                sql_in_filled_code(&pieces, scope, true, out);
+            }),
+            None => sql_in_filled_code(&pieces, scope, called, &mut self.out),
+        }
+    }
+
+    /// Marks each function that hands a parameter unchanged to a database call.
+    fn keep_sql_params(&mut self, root: Node<'t>) {
+        for (function, params) in passed_sql::sql_params(root, self.src) {
+            if let Some(row) = self.out.row_of(&function_key(function)) {
+                self.out.symbol_mut(row).sql_params = Some(params);
+            }
+        }
     }
 }
 
@@ -2876,6 +2894,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     };
     walk.visit(root, &top);
     walk.write_type_uses(root);
+    walk.keep_sql_params(root);
     let own_exports = exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads);
     let in_place = own_exports.iter().filter_map(|(_, own)| match own {
         exports::Own::Function(at) => Some(*at),

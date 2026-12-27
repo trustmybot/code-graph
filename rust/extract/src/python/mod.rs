@@ -4,9 +4,11 @@
 pub mod builtins;
 mod flow;
 mod holders;
+mod passed_sql;
 mod reads;
 mod scopes;
 mod strings;
+mod type_uses;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -22,7 +24,9 @@ use crate::contract::{
 use crate::js::{DOC_MAX, clip, one_line};
 use crate::kit::{hash_file_row, member_hint};
 use crate::md5_hex::md5_hex;
-use crate::sql::{SQL_ARGUMENT_NAMES, language_marked_lines, names_sql, sql_in_code};
+use crate::sql::{
+    SQL_ARGUMENT_NAMES, has_sql_only_token, language_marked_lines, names_sql, sql_in_code,
+};
 use crate::tree16::{
     self, COMMENT_TYPES, Source16, ancestors, children, descendants_of_type, doc_of, end,
     field_children, named, normalized_hash, signature_of, start, start_line,
@@ -37,6 +41,7 @@ use scopes::{
     scope_bindings, target_names, with_targets,
 };
 use strings::{joins_strings, string_value};
+use type_uses::TypeUse;
 
 /// The longest text a call whose callee is no name is named by (`CALLEE_TEXT_MAX`).
 const CALLEE_TEXT_MAX: usize = 80;
@@ -659,6 +664,11 @@ fn is_sql_call(call: Node<'_>, src: &Source16) -> bool {
     called_name(call, src).is_some_and(|n| PYTHON_SQL_CALLS.contains(&n.as_str()))
 }
 
+/// The key of the symbol of the definition at `anchor`, its first decorator's place.
+fn definition_key(anchor: Node<'_>) -> String {
+    format!("def\u{0}{}", start(anchor))
+}
+
 /// The name a call calls: a plain name, or an attribute's own name.
 fn called_name(call: Node<'_>, src: &Source16) -> Option<String> {
     let function = call.child_by_field_name("function")?;
@@ -936,6 +946,10 @@ struct Py<'t> {
     sql_bound: HashSet<String>,
     /// The lines a `language=` comment marks, each with whether it marks SQL.
     language_marked: HashMap<u32, bool>,
+    /// The row of each class, by the line it starts on and its name.
+    class_rows: HashMap<(u32, String), usize>,
+    /// The names in types, written once the walk has made every symbol (`Py::write_type_uses`).
+    type_uses: Vec<TypeUse<'t>>,
 }
 
 impl<'t> Py<'t> {
@@ -1599,8 +1613,17 @@ impl<'t> Py<'t> {
                 reach: reach.map(str::to_string),
                 ..Default::default()
             },
-            Some(format!("def\u{0}{}", start(anchor))),
+            Some(definition_key(anchor)),
         )
+    }
+
+    /// Marks each function that hands a parameter unchanged to a database call.
+    fn keep_sql_params(&mut self) {
+        for (function, params) in passed_sql::sql_params(self) {
+            if let Some(row) = self.out.row_of(&definition_key(anchor_of(function))) {
+                self.out.symbol_mut(row).sql_params = Some(params);
+            }
+        }
     }
 
     /// `globalVariable`: a global variable node for a name `stmt` binds, up to the end of `last`.
@@ -2252,6 +2275,7 @@ impl<'t> Py<'t> {
             }
             _ => {}
         }
+        self.keep_types_of(node, at.scope);
         if (t == "string" || joins_strings(Some(node), self.src))
             && !joins_strings(node.parent(), self.src)
             && let Some(text) = string_value(node, self.src)?
@@ -2261,7 +2285,14 @@ impl<'t> Py<'t> {
             if marked != Some(false) {
                 let called =
                     marked == Some(true) || goes_to_sql_call(node, self.src, &self.sql_bound);
-                sql_in_code(&text, next.scope, first, last, called, &mut self.out);
+                let passed = passed_sql::passed_string(node, self.src)
+                    .filter(|_| !called && !has_sql_only_token(&text));
+                match passed {
+                    Some(passed) => self.out.passed_string(&passed, |out| {
+                        sql_in_code(&text, next.scope, first, last, true, out);
+                    }),
+                    None => sql_in_code(&text, next.scope, first, last, called, &mut self.out),
+                }
             }
         }
         for c in named(node) {
@@ -2302,7 +2333,11 @@ impl<'t> Py<'t> {
             reach,
         );
         self.out.symbol_mut(id).makes_objects = Some(1);
+        if let Some(n) = n {
+            self.class_rows.insert((start_line(anchor_of(node)), n), id);
+        }
         self.class_bases(node, id);
+        self.keep_class_types(node, id);
         let bindings = self.bindings_of(node);
         let fields = py_fields(node, &bindings, self.src);
         if !fields.is_empty() {
@@ -2399,6 +2434,7 @@ impl<'t> Py<'t> {
             next.container = id;
             next.owner = id;
         }
+        self.keep_signature_types(node, next.scope);
     }
 
     /// `runs`: the node of a definition that runs; stubs that no definition follows are one node.
@@ -2523,6 +2559,8 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         attribute_defaults: RefCell::default(),
         sql_bound: sql_bound_names(root, &source),
         language_marked: language_marked_lines(src),
+        class_rows: HashMap::new(),
+        type_uses: Vec::new(),
     };
     py.module_once = module_bindings_once(root, &source, &|d| py.is_stub(d));
     py.several_names = Several::of(root, &source, &|d| py.is_stub(d), &py.rebound);
@@ -2538,6 +2576,8 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         in_function: false,
     };
     py.visit(root, &at)?;
+    py.keep_sql_params();
+    py.write_type_uses();
     Ok(py.out.finish())
 }
 

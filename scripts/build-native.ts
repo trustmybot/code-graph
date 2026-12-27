@@ -132,8 +132,21 @@ export function builtLibrary(platform: string = process.platform): string {
   }
 }
 
+/**
+ * Set where the build is handed over ready made, as in ci.yml's shards: a build started there would
+ * mean the hand-over failed, so it ends with why instead of taking minutes unseen.
+ */
+export const HANDED_OVER_ENV = "CODE_GRAPH_HANDED_OVER_BUILD";
+
+function refuseWhenHandedOver(what: string): void {
+  if (!process.env[HANDED_OVER_ENV]) return;
+  console.error(`${what} is missing or older than its Rust sources, and ${HANDED_OVER_ENV} says it was handed over ready made; hand it over again, or unset ${HANDED_OVER_ENV} to build it here`);
+  process.exit(1);
+}
+
 /** Builds the addon in release mode and copies it to where src/native/index.ts loads it. */
 export function buildNative(): void {
+  refuseWhenHandedOver(path.basename(nativeAddonPath()));
   const cargo = cargoOrExit();
   runCargo(cargo, ["build", "--release", "--locked"]);
   const built = path.join(RUST_WORKSPACE, "target", "release", builtLibrary());
@@ -144,6 +157,7 @@ export function buildNative(): void {
 
 /** Builds the standalone code-graph binary in release mode, where cliBinaryPath() names it. */
 export function buildCli(): void {
+  refuseWhenHandedOver(path.basename(cliBinaryPath()));
   const cargo = cargoOrExit();
   runCargo(cargo, ["build", "--release", "--locked", "-p", "code-graph-cli"]);
   console.log(`${path.relative(path.resolve(import.meta.dir, ".."), cliBinaryPath())}: built`);

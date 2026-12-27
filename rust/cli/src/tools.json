@@ -117,12 +117,12 @@
         },
         "area": {
           "type": "string",
-          "description": "Only this area and those nested in it; your anchors stay.",
+          "description": "Only this area and those nested in it; your anchors stay, and so do the tests that cover what is found, whatever their area.",
           "pattern": "\\S"
         },
         "skip_areas": {
           "type": "array",
-          "description": "Leave out these areas, such as [\"tests\"]; your anchors stay.",
+          "description": "Leave out these areas, their tests too, such as [\"tests\"]; your anchors stay.",
           "items": {
             "type": "string",
             "pattern": "\\S"

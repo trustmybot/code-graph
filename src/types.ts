@@ -1348,7 +1348,7 @@ export type SymbolCard = {
   memberCallers?: MemberCallerRow[];
   /**
    * The code that uses it as a type, one row per symbol, by proven `uses_type` edges: a type named in
-   * an annotation, a type argument or another type's body, or a value named by a `typeof` there.
+   * an annotation, a signature, a field, a type argument or another type's body, or a value named by a `typeof` there.
    * Apart from `callers` and never counted in them; absent when there is none.
    */
   typeUsers?: RefRow[];

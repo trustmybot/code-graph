@@ -1,7 +1,8 @@
 //! Chains of SQL operands. The parser reads `a AND b AND ...`, `1 + 1 + ...` and `SELECT ... UNION
 //! SELECT ...` in a loop, past its own limit on nesting, into a tree one level deeper per operator,
 //! which it then walks and drops by recursion. So the depth of that tree is measured on the text,
-//! before the parser reads it.
+//! before the parser reads it. The same walk settles what the parser's tokenizer cannot: the data of
+//! more than one `COPY ... FROM STDIN` written on one line, and psql's `\copy`, which is no SQL.
 use std::borrow::Cow;
 
 use crate::depth::MAX_DEPTH;
@@ -21,6 +22,8 @@ const AFTER_BLOCKS: [&str; 9] = [
     "WORK",
     "DISTRIBUTED",
 ];
+/// psql's command that copies a table's rows, as it is written.
+const COPY_COMMAND: &str = "\\copy";
 /// How many strings may hold one another, each read as SQL of its own.
 const MAX_STRINGS: usize = 8;
 
@@ -292,6 +295,11 @@ fn token(text: &str, at: usize) -> (Token, usize) {
     }
 }
 
+/// Where the token at `at` ends.
+fn token_end(text: &str, at: usize) -> usize {
+    token(text, at).1
+}
+
 /// Whether nothing but whitespace and comments stands between `at` and the end of its line.
 fn ends_line(text: &str, mut at: usize) -> bool {
     while at < text.len() {
@@ -428,6 +436,53 @@ impl Reading {
     }
 }
 
+/// Whether the psql command that starts at `at` is a `\copy`; psql reads its commands' names in lower
+/// case alone.
+fn is_copy_command(text: &str, at: usize) -> bool {
+    text[at..]
+        .strip_prefix(COPY_COMMAND)
+        .is_some_and(|rest| !rest.starts_with(is_word_char))
+}
+
+/// Where the line of `text` that `at` is on ends, before its line break.
+fn line_end(text: &str, at: usize) -> usize {
+    text[at..].find(['\n', '\r']).map_or(text.len(), |n| at + n)
+}
+
+/// Whether the `\copy` that is `command` reads its rows from the lines after it.
+fn copies_from_stdin(command: &str) -> bool {
+    let mut copy = Copy::default();
+    let mut at = 1;
+    while at < command.len() {
+        let (token, end) = token(command, at);
+        if !matches!(token, Token::Newline | Token::Blank) {
+            copy.note(&command[at..end]);
+        }
+        at = end;
+    }
+    copy.copies && copy.from_stdin
+}
+
+/// Writes whitespace over `from..to` of `text` in `out`, its line ends kept, each character as one of
+/// the same length in UTF-8 and in UTF-16, so that every offset is kept.
+fn erase(out: &mut Option<Vec<u8>>, text: &str, from: usize, to: usize) {
+    let out = out.get_or_insert_with(|| text.as_bytes().to_vec());
+    let mut at = from;
+    for c in text[from..to].chars() {
+        let space = match c.len_utf8() {
+            1 => " ",
+            2 => "\u{A0}",
+            3 => "\u{2003}",
+            _ => "\u{A0}\u{A0}",
+        };
+        let end = at + c.len_utf8();
+        if !matches!(c, '\n' | '\r') {
+            out[at..end].copy_from_slice(space.as_bytes());
+        }
+        at = end;
+    }
+}
+
 /// Blanks `from..to` of `text` in `out`; only a byte that is a character of its own is written over.
 fn blank(out: &mut Option<Vec<u8>>, text: &str, from: usize, to: usize) {
     let out = out.get_or_insert_with(|| text.as_bytes().to_vec());
@@ -439,15 +494,23 @@ fn blank(out: &mut Option<Vec<u8>>, text: &str, from: usize, to: usize) {
 /// `text` as the parser may read it: a statement whose operands make a tree deeper than `MAX_DEPTH`
 /// is made unreadable from there and its rest blanked, as the parser takes time in the square of the
 /// tokens on a line. A function's body given as a string that holds such a statement is blanked
-/// alone. Nothing else changes, and every offset is kept.
+/// alone. A `\copy` ends at its line's end, as psql reads it: it is left as a statement no dialect
+/// reads, and its data as none. Of the data of several COPYs on one line, all but the last `\.` is
+/// blanked, as the tokenizer takes the lines up to the first one for the data of the first COPY alone.
+/// Nothing else changes, and every offset is kept.
 pub fn bounded(text: &str) -> Cow<'_, str> {
-    if text.len() <= MAX_DEPTH {
+    if text.len() <= MAX_DEPTH && !text.contains(COPY_COMMAND) && !may_copy_twice(text) {
         return Cow::Borrowed(text);
     }
     match scan(text, 0) {
         (_, None) => Cow::Borrowed(text),
         (_, Some(out)) => Cow::Owned(String::from_utf8(out).unwrap_or_default()),
     }
+}
+
+/// Whether a short text may hold two `COPY ... FROM STDIN`: it names STDIN more than once.
+fn may_copy_twice(text: &str) -> bool {
+    text.to_ascii_uppercase().matches("STDIN").count() > 1
 }
 
 /// The height of the highest tree in the string whose text is `text`, `strings` strings deep.
@@ -470,8 +533,8 @@ fn scan(text: &str, strings: usize) -> (usize, Option<Vec<u8>>) {
     let mut highest = 0;
     let mut reading = Reading::new();
     let mut copy = Copy::default();
-    // Whether the data of a COPY starts on the next line.
-    let mut data_next = false;
+    // How many COPYs of this line have their data on the lines after it.
+    let mut data_next = 0;
     // Whether a line ended since the last token.
     let mut new_line = true;
     // Whether the last token stands before a function's body, which may be a string.
@@ -487,15 +550,39 @@ fn scan(text: &str, strings: usize) -> (usize, Option<Vec<u8>>) {
             if reading.blanking {
                 blank(&mut out, text, at, end);
             }
-            if data_next && matches!(token, Token::Newline) {
-                data_next = false;
-                let (data, after) = copy_data(text, i);
+            if data_next > 0 && matches!(token, Token::Newline) {
+                let (mut data, mut after) = copy_data(text, i);
+                for _ in 1..data_next {
+                    if after == text.len() {
+                        break;
+                    }
+                    (data, after) = copy_data(text, token_end(text, after));
+                    erase(&mut out, text, i, data);
+                }
+                data_next = 0;
                 // A statement that starts before the data and goes on after it holds the data as SQL.
                 if copy.started {
                     blank(&mut out, text, i, data);
                 }
                 i = after;
             }
+            continue;
+        }
+        if written == "\\" && !reading.started && is_copy_command(text, at) {
+            let command = line_end(text, at);
+            i = command;
+            if copies_from_stdin(&text[at..command]) && command < text.len() {
+                i = copy_data(text, token_end(text, command)).1;
+            }
+            erase(&mut out, text, end, i);
+            // The `;` ends the command, which is one statement not read.
+            if let Some(out) = &mut out {
+                out[end] = b';';
+            }
+            reading = Reading::new();
+            copy = Copy::default();
+            new_line = false;
+            before_body = false;
             continue;
         }
         let separates = (written == "/" || written.eq_ignore_ascii_case("GO"))
@@ -508,7 +595,7 @@ fn scan(text: &str, strings: usize) -> (usize, Option<Vec<u8>>) {
                 .iter()
                 .any(|w| w.eq_ignore_ascii_case(written));
         if written == ";" {
-            data_next |= copy.copies && copy.from_stdin;
+            data_next += usize::from(copy.copies && copy.from_stdin);
             copy = Copy::default();
         } else {
             copy.note(written);
@@ -739,10 +826,144 @@ mod tests {
             "COPY t FROM stdin; SELECT 1;\n{}\\.\n{after}",
             rows(1500)
         )));
-        assert!(is_kept(&format!(
-            "\\copy t from stdin\n{}\\.\n{after}",
-            rows(1500)
-        )));
+        let command = format!("\\copy t from stdin\n{}\\.\n{after}", rows(1500));
+        assert_eq!(tables(command), (names(&["last", "last", "v"]), 1));
+    }
+
+    fn names(all: &[&str]) -> Vec<String> {
+        all.iter().map(|n| (*n).to_string()).collect()
+    }
+
+    #[test]
+    fn the_statements_on_the_line_of_a_copy_and_after_its_data_are_read() {
+        // Rows whose text is SQL, an open quote or longer in UTF-8 than in UTF-16.
+        for data in ["1\tx\n", "", "it's\n", "DROP TABLE no;\n", "é😀\u{2003}'\n"] {
+            for line in ["\n", "\r\n"] {
+                let read = |text: &str| tables(text.replace('\n', line));
+                assert_eq!(
+                    read(&format!(
+                        "COPY t FROM stdin; SELECT 1 FROM a;\n{data}\\.\nSELECT 1 FROM b;\n"
+                    )),
+                    (names(&["t", "a", "b"]), 0),
+                    "{data}"
+                );
+                // The statement on the COPY's line ends after the data.
+                assert_eq!(
+                    read(&format!(
+                        "COPY t FROM stdin; SELECT 1\n{data}\\.\nFROM a; SELECT 1 FROM b;"
+                    )),
+                    (names(&["t", "a", "b"]), 0),
+                    "{data}"
+                );
+                assert_eq!(
+                    read(&format!(
+                        "COPY t FROM stdin; COPY u FROM stdin; SELECT 1 FROM a;\n{data}\\.\n{data}\\.\nSELECT 1 FROM b;"
+                    )),
+                    (names(&["t", "u", "a", "b"]), 0),
+                    "{data}"
+                );
+                // The rows never end, so all that follows is data.
+                assert_eq!(
+                    read(&format!("COPY t FROM stdin; SELECT 1 FROM a;\n{data}")),
+                    (names(&["t", "a"]), 0),
+                    "{data}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_copy_command_of_psql_ends_at_its_line_s_end() {
+        for data in ["1\tx\n", "", "it's\n", "DROP TABLE no;\n", "é😀\u{2003}'\n"] {
+            for command in [
+                "\\copy t from stdin",
+                "  \\copy t (a, b) FROM STDIN with (format csv, quote '\"');",
+                "SELECT 1 FROM a; \\copy t from stdin delimiter ''' ",
+            ] {
+                for line in ["\n", "\r\n"] {
+                    let text = format!("{command}\n{data}\\.\nSELECT 1 FROM b;\n");
+                    let (read, not_read) = tables(text.replace('\n', line));
+                    assert_eq!(
+                        (read.last(), not_read),
+                        (Some(&"b".to_string()), 1),
+                        "{text}"
+                    );
+                    assert!(!read.contains(&"no".to_string()), "{text}");
+                }
+            }
+        }
+        // One with no rows in the text, and one in a string or a comment, which is no command.
+        for (text, not_read) in [
+            ("\\copy t from 'a.csv' csv\nSELECT 1 FROM b;", 1),
+            (
+                "\\copy (select 1 from stdin) to 'it.csv'\nSELECT 1 FROM b;",
+                1,
+            ),
+            ("\\copy t to stdout\nSELECT 1 FROM b;", 1),
+            ("/*\n\\copy t from stdin\n*/ SELECT 1 FROM b;", 0),
+        ] {
+            assert_eq!(tables(text.into()), (names(&["b"]), not_read), "{text}");
+        }
+        let text = "SELECT '\n\\copy t from stdin\n' FROM b;";
+        assert!(is_kept(text));
+        assert_eq!(tables(text.into()), (names(&["b"]), 0));
+    }
+
+    #[test]
+    fn each_statement_says_where_its_own_text_is() {
+        let text =
+            "COPY t FROM stdin; SELECT 'é😀';\né😀\n\\.\n\\copy u from stdin\n😀é\n\\.\nSELECT 2;";
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let own: Vec<String> = statements(&bounded(text))
+            .iter()
+            .map(|s| String::from_utf16_lossy(&units[s.from..s.to]))
+            .collect();
+        assert_eq!(own, ["COPY t FROM stdin", "SELECT 'é😀'", "\\", "SELECT 2"]);
+    }
+
+    #[test]
+    fn no_order_of_the_pieces_of_a_copy_stops_the_parser() {
+        let pieces = [
+            "COPY t FROM stdin",
+            "COPY t FROM",
+            " stdin",
+            ";",
+            "; ",
+            "\n",
+            "\r\n",
+            "\\.",
+            "\\.\n",
+            "\\copy t from stdin",
+            "\\copy",
+            "\\",
+            "SELECT 1",
+            "é😀",
+            "'",
+            "\"",
+            "$$",
+            "/*",
+            "*/",
+            "--",
+            "/",
+            "GO",
+            "/*!50110 ",
+            "BEGIN",
+            "END",
+            "CREATE PROCEDURE p AS ",
+            "(",
+            ")",
+            "1\tx",
+        ]
+        .map(String::from);
+        let mut numbers = Numbers(13);
+        for _ in 0..4000 {
+            let text: String = (0..12).map(|_| numbers.one_of(&pieces)).collect();
+            for read in [&*bounded(&text), &*text] {
+                for s in sql_tables::analyze(read, SQL_HOLE, None).lines() {
+                    assert!(s.starts_with('['), "{text}");
+                }
+            }
+        }
     }
 
     #[test]

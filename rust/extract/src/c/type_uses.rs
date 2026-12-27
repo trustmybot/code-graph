@@ -1,0 +1,911 @@
+//! The uses of a type a C or C++ file writes, and what the file declares that such a name may mean.
+//! A name of a block is settled here, by the scopes of the function around it (C11 6.2.1;
+//! [basic.scope.block]). Any other may be the file's own or a header's it includes, so the edge says
+//! what is written and where, and `HeaderFacts` what a file declares: the resolver looks the one up in
+//! the other (rust/resolve/src/resolver/c_types.rs).
+use std::collections::{HashMap, HashSet};
+
+use tree_sitter::Node;
+
+use super::family::{
+    CONDITIONAL_GROUPS, DECLARATION_HOLDERS, TYPE_SPECIFIERS, declared, in_macro_arguments,
+    last_part, parts_of,
+};
+use super::parse::{Blank, kind_of};
+use crate::collector::Collector;
+use crate::contract::{
+    CDeclared, CInclude, CName, CNameIs, CUse, ExtractedEdge, ExtractedExport, HeaderFacts,
+    TYPE_USE,
+};
+use crate::js::one_line;
+use crate::tree16::{
+    Source16, ancestors, children, descendants_of_type, field_children, named, start, start_line,
+};
+
+/// A type's name the walk met, and the symbol that owns it.
+pub(super) struct TypeUse<'t> {
+    pub owner: usize,
+    pub at: Node<'t>,
+}
+
+/// The nodes a name in a block is seen in, from where it is declared on.
+const BLOCKS: &[&str] = &[
+    "compound_statement",
+    "for_statement",
+    "for_range_loop",
+    "if_statement",
+    "while_statement",
+    "switch_statement",
+    "catch_clause",
+    "lambda_expression",
+    "field_declaration_list",
+    "function_definition",
+];
+
+/// The nodes a type specifier with no body declares a type in, when no declarator follows it.
+const STATEMENT_HOLDERS: &[&str] = &[
+    "translation_unit",
+    "declaration_list",
+    "compound_statement",
+    "field_declaration_list",
+    "linkage_specification",
+    "template_declaration",
+    "friend_declaration",
+];
+
+/// The declarations that hold a type specifier and, it may be, declarators.
+const SPECIFIER_HOLDERS: &[&str] = &["declaration", "field_declaration"];
+
+/// The nodes that hold declarations of the scope they are in.
+const TRANSPARENT: &[&str] = &[
+    "translation_unit",
+    "declaration_list",
+    "linkage_specification",
+    "field_declaration_list",
+];
+
+/// The declarations of a template's parameters that name a type.
+const TYPE_PARAMETERS: &[&str] = &[
+    "type_parameter_declaration",
+    "optional_type_parameter_declaration",
+    "variadic_type_parameter_declaration",
+];
+
+/// The macro a C++ compiler defines, and no C compiler does (C++ [cpp.predefined]).
+const CPLUSPLUS: &str = "__cplusplus";
+
+/// The outermost node of the longer name `node` is the last name of: `a::B<K>` for its `B`.
+fn whole_name(node: Node<'_>) -> Node<'_> {
+    let mut at = node;
+    for parent in ancestors(node) {
+        let is_last = matches!(parent.kind(), "qualified_identifier" | "template_type")
+            && parent.child_by_field_name("name") == Some(at);
+        if !is_last && parent.kind() != "dependent_type" {
+            break;
+        }
+        at = parent;
+    }
+    at
+}
+
+/// The name `node` writes, `tag` when it follows `struct` or another such word.
+fn name_of(node: Node<'_>, tag: bool, src: &Source16) -> CName {
+    let mut at = node;
+    if at.kind() == "dependent_type"
+        && let Some(inner) = named(at).first().copied()
+    {
+        at = inner;
+    }
+    let (path, global) = parts_of(at, src);
+    CName { path, global, tag }
+}
+
+/// Whether a type specifier with no body declares its type, `struct foo;`, and does not use it.
+fn declares(specifier: Node<'_>) -> bool {
+    let Some(parent) = specifier.parent() else {
+        return false;
+    };
+    if SPECIFIER_HOLDERS.contains(&parent.kind()) {
+        return field_children(parent, "declarator").is_empty();
+    }
+    STATEMENT_HOLDERS.contains(&parent.kind()) || CONDITIONAL_GROUPS.contains(&parent.kind())
+}
+
+/// Whether a type's name `node` declares it, or names a parameter of a template.
+fn names_itself(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return true;
+    };
+    let is = |field: &str| parent.child_by_field_name(field) == Some(node);
+    match parent.kind() {
+        kind if kind.ends_with("_declarator") => true,
+        "type_definition" => !is("type"),
+        "alias_declaration" | "concept_definition" => is("name"),
+        "optional_type_parameter_declaration" => !is("default_type"),
+        kind if TYPE_PARAMETERS.contains(&kind) => true,
+        "namespace_alias_definition" | "ERROR" => true,
+        _ => false,
+    }
+}
+
+/// Whether `at` is in the parameters of what is written as a function with no return type and is no
+/// constructor, destructor or conversion: each other one states its type (C11 6.9.1; [dcl.fct]), so
+/// `TEST(Shop, Opens) { … }` calls a macro, which may make anything of what it is given.
+fn in_macro_head(at: Node<'_>, src: &Source16) -> bool {
+    for list in ancestors(at) {
+        let declarator = if list.kind() == "parameter_list" {
+            list.parent().filter(|d| d.kind() == "function_declarator")
+        } else {
+            None
+        };
+        let Some(declarator) = declarator else {
+            continue;
+        };
+        let holder = ancestors(declarator).find(|p| !p.kind().ends_with("_declarator"));
+        let Some(holder) = holder.filter(|h| {
+            ["function_definition", "declaration", "field_declaration"].contains(&h.kind())
+        }) else {
+            continue;
+        };
+        if holder.child_by_field_name("type").is_some()
+            || named(declarator)
+                .iter()
+                .any(|c| c.kind() == "trailing_return_type")
+        {
+            continue;
+        }
+        let Some(name) = declarator.child_by_field_name("declarator") else {
+            continue;
+        };
+        let mut parts = parts_of(name, src).0;
+        let own = parts.pop().unwrap_or_default();
+        let class = parts.pop().or_else(|| {
+            ancestors(holder)
+                .find(|p| TYPE_SPECIFIERS.contains(&p.kind()))
+                .and_then(|class| class.child_by_field_name("name"))
+                .map(|name| last_part(name, src))
+        });
+        let is_made = own.starts_with('~') || own.starts_with("operator");
+        if !is_made && class.as_ref() != Some(&own) {
+            return true;
+        }
+    }
+    false
+}
+
+/// The conditions around `node`, one text for each `#if` group; an include guard's is none. The parse
+/// left out the directives of the groups in `opened_by`.
+fn conditions(node: Node<'_>, opened_by: &[(Blank, String)], src: &Source16) -> Vec<String> {
+    let mut out = Vec::new();
+    // Whether `node` is in a group after the first of the conditional at hand.
+    let mut in_next = false;
+    for at in ancestors(node) {
+        if !CONDITIONAL_GROUPS.contains(&at.kind()) {
+            continue;
+        }
+        // A conditional's next group is a node of the one before it, whose own code is not around
+        // what that group holds.
+        let negated = in_next;
+        in_next = at.parent().is_some_and(|p| {
+            CONDITIONAL_GROUPS.contains(&p.kind())
+                && p.child_by_field_name("alternative") == Some(at)
+        });
+        if at.kind() != "preproc_else" && !is_guard(at, src) {
+            out.push(condition_of(at, negated, src));
+        }
+    }
+    for ((begin, end), directive) in opened_by {
+        if start(node) >= *begin && start(node) < *end {
+            out.push(condition_opened(directive));
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The condition a group is compiled on, or the one it is not when `negated`.
+fn condition_of(group: Node<'_>, negated: bool, src: &Source16) -> String {
+    let directive = children(group).first().map_or("", |c| c.kind());
+    let field = if directive.ends_with("def") {
+        "name"
+    } else {
+        "condition"
+    };
+    let written = group.child_by_field_name(field).map(|c| src.text(c));
+    condition(directive, &written.unwrap_or_default(), negated)
+}
+
+/// What the directive `directive` says of `written`, or that it does not when `negated`; `#ifdef X`
+/// and `#if defined(X)` have one text.
+fn condition(directive: &str, written: &str, negated: bool) -> String {
+    let written = one_line(written).trim().to_string();
+    let (is_not, name) = match directive {
+        "#ifdef" | "#elifdef" => (false, Some(written.clone())),
+        "#ifndef" | "#elifndef" => (true, Some(written.clone())),
+        _ => {
+            let (is_not, rest) = match written.strip_prefix('!') {
+                Some(rest) => (true, rest),
+                None => (false, written.as_str()),
+            };
+            let name = rest.trim_start().strip_prefix("defined").map(|name| {
+                let name = name.trim();
+                let bare = name.strip_prefix('(').and_then(|n| n.strip_suffix(')'));
+                bare.unwrap_or(name).trim().to_string()
+            });
+            (is_not, name)
+        }
+    };
+    let is_word = |name: &String| name.chars().all(|c| c == '_' || c.is_alphanumeric());
+    match name.filter(is_word) {
+        Some(name) if is_not == negated => format!("defined {name}"),
+        Some(name) => format!("!defined {name}"),
+        None if negated => format!("!({written})"),
+        None => written,
+    }
+}
+
+/// The condition the text of a directive that opens a conditional states, `# ifdef X  // why`.
+fn condition_opened(directive: &str) -> String {
+    let text = directive.trim_start_matches('#').trim_start();
+    let word = text
+        .split(|c: char| !c.is_alphabetic())
+        .next()
+        .unwrap_or(text);
+    let rest = &text[word.len()..];
+    let end = [rest.find("//"), rest.find("/*")]
+        .into_iter()
+        .flatten()
+        .min();
+    condition(
+        &format!("#{word}"),
+        &rest[..end.unwrap_or(rest.len())],
+        false,
+    )
+}
+
+/// Whether a conditional is an include guard: the file's outermost, `#ifndef X` whose first line
+/// defines `X`.
+fn is_guard(group: Node<'_>, src: &Source16) -> bool {
+    let mut parts = named(group).into_iter().filter(|c| c.kind() != "comment");
+    let (Some(name), Some(first)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    kind_of(group.parent()) == "translation_unit"
+        && children(group)
+            .first()
+            .is_some_and(|c| c.kind() == "#ifndef")
+        && first.kind() == "preproc_def"
+        && first
+            .child_by_field_name("name")
+            .is_some_and(|n| src.text(n) == src.text(name))
+}
+
+/// The parts a namespace or a class adds to the scope of what is in its body. A specialization of a
+/// template is a scope of its own, by its whole name.
+fn scope_parts(name: Node<'_>, src: &Source16) -> Vec<String> {
+    if name.kind() == "template_type" {
+        return vec![src.text(name).split_whitespace().collect()];
+    }
+    parts_of(name, src).0
+}
+
+/// `scope` with `parts` inside it.
+fn inside(scope: &str, parts: &[String]) -> String {
+    let around = (!scope.is_empty()).then(|| scope.to_string());
+    let all: Vec<String> = around.into_iter().chain(parts.iter().cloned()).collect();
+    all.join("::")
+}
+
+/// The function's name a function definition writes, itself or in the declarators around it.
+fn function_name(function: Node<'_>) -> Option<Node<'_>> {
+    declared(function.child_by_field_name("declarator")).map(|(name, _)| name)
+}
+
+/// The scope a type written at `node` is looked up from, outside every block: the namespaces and the
+/// classes around it, and in a member's definition outside its class, the class once the name has
+/// said which ([basic.lookup.unqual]). None in a class of a function that has a base, whose members
+/// are not read.
+fn scope_at(node: Node<'_>, src: &Source16) -> Option<String> {
+    let around: Vec<Node<'_>> = ancestors(node).collect();
+    let mut parts: Vec<String> = Vec::new();
+    let mut in_function = false;
+    for (i, at) in around.iter().enumerate().rev() {
+        let child = if i == 0 { node } else { around[i - 1] };
+        match at.kind() {
+            "namespace_definition" => {
+                if let Some(name) = at.child_by_field_name("name") {
+                    parts.extend(parts_of(name, src).0);
+                }
+            }
+            "class_specifier" | "struct_specifier" | "union_specifier"
+                if at.child_by_field_name("body") == Some(child) =>
+            {
+                if in_function {
+                    if named(*at).iter().any(|c| c.kind() == "base_class_clause") {
+                        return None;
+                    }
+                } else if let Some(name) = at.child_by_field_name("name") {
+                    parts.extend(scope_parts(name, src));
+                }
+            }
+            "function_definition" if !in_function => {
+                in_function = true;
+                if let Some(name) = function_name(*at)
+                    && start(name) < start(node)
+                {
+                    let (mut qualifier, global) = parts_of(name, src);
+                    qualifier.pop();
+                    if global {
+                        parts.clear();
+                    }
+                    parts.extend(qualifier);
+                }
+            }
+            "lambda_expression" => in_function = true,
+            _ => {}
+        }
+    }
+    Some(parts.join("::"))
+}
+
+/// Whether a template around `node` has a parameter `name`.
+fn is_template_parameter(node: Node<'_>, name: &str, src: &Source16) -> bool {
+    let holds_parameters = |at: &Node<'_>| {
+        matches!(
+            at.kind(),
+            "template_declaration"
+                | "template_template_parameter_declaration"
+                | "lambda_expression"
+        )
+    };
+    ancestors(node).filter(holds_parameters).any(|at| {
+        named(at)
+            .into_iter()
+            .filter(|c| c.kind() == "template_parameter_list")
+            .flat_map(named)
+            .any(|p| parameter_name(p, src).as_deref() == Some(name))
+    })
+}
+
+/// The name of a template's parameter, one that is a template or a value included.
+fn parameter_name(parameter: Node<'_>, src: &Source16) -> Option<String> {
+    if parameter.kind() == "template_template_parameter_declaration" {
+        let inner = named(parameter)
+            .into_iter()
+            .rfind(|c| TYPE_PARAMETERS.contains(&c.kind()))?;
+        return parameter_name(inner, src);
+    }
+    if TYPE_PARAMETERS.contains(&parameter.kind()) {
+        let name = parameter.child_by_field_name("name").or_else(|| {
+            named(parameter)
+                .into_iter()
+                .find(|c| c.kind() == "type_identifier")
+        })?;
+        return Some(src.text(name));
+    }
+    let (name, _) = declared(parameter.child_by_field_name("declarator"))?;
+    Some(src.text(name))
+}
+
+/// A name a function binds in one of its blocks: where, the block, and its type's node when the name
+/// is that of a type with a body.
+struct Local<'t> {
+    from: usize,
+    block: Node<'t>,
+    is_tag: bool,
+    body_of: Option<Node<'t>>,
+}
+
+type Locals<'t> = HashMap<String, Vec<Local<'t>>>;
+
+/// Every name the blocks and the parameters of a function bind.
+fn locals_of<'t>(function: Node<'t>, src: &Source16) -> Locals<'t> {
+    let mut locals: Locals<'t> = HashMap::new();
+    let mut stack: Vec<(Node<'t>, Node<'t>)> = vec![(function, function)];
+    while let Some((n, block)) = stack.pop() {
+        let mut bind = |name: String, at: Node<'t>, is_tag: bool, body_of: Option<Node<'t>>| {
+            locals.entry(name).or_default().push(Local {
+                from: start(at),
+                block,
+                is_tag,
+                body_of,
+            });
+        };
+        let kind = n.kind();
+        if DECLARATION_HOLDERS.contains(&kind) {
+            let made = n
+                .child_by_field_name("type")
+                .filter(|_| kind == "type_definition")
+                .filter(|t| {
+                    TYPE_SPECIFIERS.contains(&t.kind()) && t.child_by_field_name("body").is_some()
+                });
+            for d in field_children(n, "declarator") {
+                if let Some((name, _)) = declared(Some(d)) {
+                    bind(last_part(name, src), name, false, None);
+                } else {
+                    let plain = d.kind() == "type_identifier";
+                    let names = if plain {
+                        vec![d]
+                    } else {
+                        descendants_of_type(d, &["type_identifier"])
+                    };
+                    if let Some(name) = names.first() {
+                        bind(src.text(*name), *name, false, made.filter(|_| plain));
+                    }
+                }
+            }
+        } else if TYPE_SPECIFIERS.contains(&kind) {
+            let has_body = n.child_by_field_name("body").is_some();
+            if let Some(name) = n.child_by_field_name("name")
+                && (has_body || declares(n))
+            {
+                bind(last_part(name, src), n, true, has_body.then_some(n));
+            }
+        } else if matches!(kind, "enumerator" | "alias_declaration") {
+            if let Some(name) = n.child_by_field_name("name") {
+                bind(src.text(name), name, false, None);
+            }
+        } else if kind == "using_declaration" {
+            let name = named(n)
+                .into_iter()
+                .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
+            if let Some(name) = name {
+                bind(last_part(name, src), name, false, None);
+            }
+        } else if matches!(
+            kind,
+            "structured_binding_declarator" | "lambda_capture_initializer"
+        ) {
+            for c in named(n).into_iter().filter(|c| c.kind() == "identifier") {
+                bind(src.text(c), c, false, None);
+            }
+        }
+        let next = if BLOCKS.contains(&kind) { n } else { block };
+        stack.extend(named(n).into_iter().rev().map(|c| (c, next)));
+    }
+    locals
+}
+
+/// What the function around a use binds its name to.
+enum InBlock {
+    /// A type of the function, by its symbol.
+    Row(usize),
+    /// Something with no symbol, or no type.
+    Hidden,
+    Free,
+}
+
+/// What a file's types and their uses are read from.
+pub(super) struct Reader<'t, 's> {
+    pub cpp: bool,
+    pub src: &'s Source16,
+    pub opened_by: &'s [(Blank, String)],
+    /// The row of each type with a body, by its node.
+    pub rows: &'s HashMap<usize, usize>,
+    /// The names the file defines as macros, those of a group the parse left out included.
+    pub macros: &'s HashSet<String>,
+    pub root: Node<'t>,
+}
+
+impl<'t> Reader<'t, '_> {
+    fn text(&self, n: Node<'_>) -> String {
+        self.src.text(n)
+    }
+
+    /// Writes an edge for each use of a type that may be proven, those of a heritage clause first: one
+    /// edge stands for every use of a type a symbol writes, and says when any of them is heritage.
+    pub fn write_uses(&self, uses: Vec<TypeUse<'t>>, out: &mut Collector) {
+        let mut locals: HashMap<usize, Locals<'t>> = HashMap::new();
+        let mut seen: HashSet<(usize, Option<usize>, Option<CUse>)> = HashSet::new();
+        let mut heritage = Vec::new();
+        let mut others = Vec::new();
+        for TypeUse { owner, at } in uses {
+            let Some((edge, is_heritage)) = self.edge_of(owner, at, &mut locals) else {
+                continue;
+            };
+            let list = if is_heritage {
+                &mut heritage
+            } else {
+                &mut others
+            };
+            list.push(edge);
+        }
+        for edge in heritage.into_iter().chain(others) {
+            if seen.insert((edge.src, edge.target, edge.c.as_deref().cloned())) {
+                out.push_edge(edge);
+            }
+        }
+    }
+
+    /// The edge of a use, and whether a class's base clause writes it.
+    fn edge_of(
+        &self,
+        owner: usize,
+        at: Node<'t>,
+        locals: &mut HashMap<usize, Locals<'t>>,
+    ) -> Option<(ExtractedEdge, bool)> {
+        if names_itself(at) {
+            return None;
+        }
+        let mut whole = whole_name(at);
+        let mut around = whole.parent()?;
+        let is = |around: Node<'_>, whole: Node<'_>, field: &str| {
+            around.child_by_field_name(field) == Some(whole)
+        };
+        let tag = TYPE_SPECIFIERS.contains(&around.kind()) && is(around, whole, "name");
+        if tag {
+            if around.child_by_field_name("body").is_some() || declares(around) {
+                return None;
+            }
+            whole = around;
+            around = whole.parent()?;
+        }
+        match around.kind() {
+            // A call names what `new` makes, and a friend is named by its declaration.
+            "new_expression" if is(around, whole, "type") => return None,
+            "friend_declaration" | "macro_type_specifier" | "ERROR" => return None,
+            // `C<K>::f` names a member: its class is no type written there.
+            "qualified_identifier" if is(around, whole, "scope") => return None,
+            _ => {}
+        }
+        if ancestors(at).any(|p| p.kind() == "macro_type_specifier")
+            || in_macro_arguments(at, self.macros, self.src)
+            || in_macro_head(at, self.src)
+        {
+            return None;
+        }
+        let name = match whole.child_by_field_name("name") {
+            Some(name) if tag => name_of(name, true, self.src),
+            _ => name_of(whole_name(at), false, self.src),
+        };
+        let first = name.path.first().cloned()?;
+        let last = name.path.last().cloned()?;
+        if self.macros.contains(&last) {
+            return None;
+        }
+        let mut edge = ExtractedEdge {
+            src: owner,
+            kind: TYPE_USE.to_string(),
+            dst_name: last,
+            line: start_line(at),
+            ..Default::default()
+        };
+        let is_heritage = around.kind() == "base_class_clause";
+        edge.heritage = is_heritage.then_some(1);
+        if !name.global {
+            if is_template_parameter(at, &first, self.src) {
+                return None;
+            }
+            match self.in_block(at, &name, locals) {
+                InBlock::Hidden => return None,
+                InBlock::Row(row) => {
+                    edge.target = Some(row);
+                    return Some((edge, is_heritage));
+                }
+                InBlock::Free => {}
+            }
+        }
+        edge.c = Some(Box::new(CUse {
+            name,
+            scope: if self.cpp {
+                scope_at(at, self.src)?
+            } else {
+                String::new()
+            },
+            when: conditions(at, self.opened_by, self.src),
+        }));
+        Some((edge, is_heritage))
+    }
+
+    /// What the innermost block around `at` that binds the first part of `name` binds it to.
+    fn in_block(
+        &self,
+        at: Node<'t>,
+        name: &CName,
+        locals: &mut HashMap<usize, Locals<'t>>,
+    ) -> InBlock {
+        let around: Vec<Node<'t>> = ancestors(at).collect();
+        let function = around
+            .iter()
+            .rfind(|p| matches!(p.kind(), "function_definition" | "lambda_expression"));
+        let Some(function) = function else {
+            return InBlock::Free;
+        };
+        let known = locals
+            .entry(function.id())
+            .or_insert_with(|| locals_of(*function, self.src));
+        let nearest = known
+            .get(&name.path[0])
+            .into_iter()
+            .flatten()
+            .filter(|l| l.from <= start(at) && (l.is_tag || !name.tag) && around.contains(&l.block))
+            // In C a tag is told apart from every other name (C11 6.2.3).
+            .filter(|l| self.cpp || l.is_tag == name.tag)
+            .max_by_key(|l| (start(l.block), l.from));
+        let Some(nearest) = nearest else {
+            return InBlock::Free;
+        };
+        let row = nearest
+            .body_of
+            .filter(|_| name.path.len() == 1)
+            .and_then(|node| self.rows.get(&node.id()));
+        row.map_or(InBlock::Hidden, |row| InBlock::Row(*row))
+    }
+
+    /// Writes what the file declares, for its own uses and those of each file that includes it.
+    pub fn write_facts(&self, out: &mut Collector) {
+        let mut facts = HeaderFacts {
+            cpp: self.cpp,
+            ..Default::default()
+        };
+        for include in descendants_of_type(self.root, &["preproc_include"]) {
+            let Some(path) = include.child_by_field_name("path") else {
+                continue;
+            };
+            let written = self.text(path);
+            let system = path.kind() == "system_lib_string";
+            if !system && path.kind() != "string_literal" {
+                continue;
+            }
+            facts.includes.push(CInclude {
+                path: written.trim_matches(['"', '<', '>', ' ']).to_string(),
+                system,
+                when: conditions(include, self.opened_by, self.src),
+            });
+        }
+        for define in descendants_of_type(self.root, &["preproc_def"]) {
+            let is_word = define
+                .child_by_field_name("value")
+                .map(|v| self.text(v))
+                .is_some_and(|v| {
+                    v.trim_start()
+                        .starts_with(|c: char| c == '_' || c.is_alphabetic())
+                });
+            if let Some(name) = define.child_by_field_name("name").filter(|_| is_word) {
+                facts.macros.push(self.text(name));
+            }
+        }
+        self.declare(self.root, "", &mut facts);
+        if facts.includes.is_empty() && facts.names.is_empty() && facts.nominated.is_empty() {
+            return;
+        }
+        out.export(ExtractedExport::Header(Box::new(facts)));
+    }
+
+    /// Keeps `name`, declared in `scope` at `node`.
+    fn keep(&self, node: Node<'_>, scope: &str, name: &str, is: CNameIs, facts: &mut HeaderFacts) {
+        if name.is_empty() {
+            return;
+        }
+        facts.names.push(CDeclared {
+            scope: scope.to_string(),
+            name: name.to_string(),
+            is,
+            when: conditions(node, self.opened_by, self.src),
+        });
+    }
+
+    /// Keeps each type `node` declares in `scope`, those of its own body included.
+    fn declare(&self, node: Node<'t>, scope: &str, facts: &mut HeaderFacts) {
+        match node.kind() {
+            kind if TRANSPARENT.contains(&kind) || CONDITIONAL_GROUPS.contains(&kind) => {
+                for c in named(node) {
+                    self.declare(c, scope, facts);
+                }
+            }
+            // C has one scope outside its functions, so what the parser cannot place there loses none.
+            "ERROR" if !self.cpp => {
+                for c in named(node) {
+                    self.declare(c, scope, facts);
+                }
+            }
+            "template_declaration" => {
+                for c in named(node) {
+                    if c.kind() != "template_parameter_list" {
+                        self.declare(c, scope, facts);
+                    }
+                }
+            }
+            "namespace_definition" => self.declare_namespace(node, scope, facts),
+            kind if TYPE_SPECIFIERS.contains(&kind) => self.declare_type(node, scope, facts),
+            "declaration" | "field_declaration" => {
+                if let Some(ty) = node.child_by_field_name("type")
+                    && TYPE_SPECIFIERS.contains(&ty.kind())
+                {
+                    self.declare_type(ty, scope, facts);
+                }
+            }
+            "type_definition" => self.declare_typedef(node, scope, facts),
+            "alias_declaration" => {
+                let ty = node.child_by_field_name("type");
+                let is_template = kind_of(node.parent()) == "template_declaration";
+                let same = ty
+                    .filter(|_| !is_template)
+                    .filter(|t| t.child_by_field_name("declarator").is_none())
+                    .and_then(|t| t.child_by_field_name("type"))
+                    .and_then(|t| self.plain_name(t));
+                if let Some(name) = node.child_by_field_name("name") {
+                    let is = same.map_or(CNameIs::Derived, CNameIs::Same);
+                    self.keep(node, scope, &self.text(name), is, facts);
+                }
+            }
+            "using_declaration" => self.declare_using(node, scope, facts),
+            "namespace_alias_definition" => {
+                let parts = named(node);
+                if let [name, target] = parts[..] {
+                    let is = CNameIs::Same(name_of(target, false, self.src));
+                    self.keep(node, scope, &self.text(name), is, facts);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn declare_namespace(&self, node: Node<'t>, scope: &str, facts: &mut HeaderFacts) {
+        let Some(body) = node.child_by_field_name("body") else {
+            return;
+        };
+        let Some(name) = node.child_by_field_name("name") else {
+            // The names of an unnamed namespace are seen in the scope around it ([namespace.unnamed]).
+            self.declare(body, scope, facts);
+            return;
+        };
+        let parts = parts_of(name, self.src).0;
+        let mut at = scope.to_string();
+        for part in &parts {
+            self.keep(node, &at, part, CNameIs::Namespace, facts);
+            at = inside(&at, std::slice::from_ref(part));
+        }
+        if children(node).iter().any(|c| c.kind() == "inline") {
+            let target = CName {
+                path: at.split("::").map(str::to_string).collect(),
+                global: true,
+                tag: false,
+            };
+            facts.nominated.push((scope.to_string(), target));
+        }
+        self.declare(body, &at, facts);
+    }
+
+    fn declare_type(&self, node: Node<'t>, scope: &str, facts: &mut HeaderFacts) {
+        let name = node.child_by_field_name("name");
+        let mut parts = name.map_or_else(Vec::new, |n| scope_parts(n, self.src));
+        let body = node.child_by_field_name("body");
+        let full = inside(scope, &parts);
+        let own = parts.pop().unwrap_or_default();
+        let around = inside(scope, &parts);
+        if let Some(body) = body {
+            if let Some(&row) = self.rows.get(&node.id()) {
+                let is = CNameIs::Type {
+                    row,
+                    tag: true,
+                    internal: ancestors(node).any(|p| {
+                        p.kind() == "namespace_definition"
+                            && p.child_by_field_name("name").is_none()
+                    }),
+                    bases: self.bases(node),
+                };
+                self.keep(node, &around, &own, is, facts);
+            }
+            if node.kind() != "enum_specifier" {
+                // A type of C in another's body is in the scope around that one (C11 6.2.1 p4).
+                self.declare(body, if self.cpp { &full } else { scope }, facts);
+            }
+        } else if declares(node) && kind_of(node.parent()) != "friend_declaration" {
+            self.keep(node, &around, &own, CNameIs::Forward, facts);
+        }
+    }
+
+    /// The base classes a class names. One that a parameter of a template makes is left out: a lookup
+    /// of a name with no qualifier does not look in it ([temp.dep]).
+    fn bases(&self, class: Node<'t>) -> Vec<Option<CName>> {
+        let clause = named(class)
+            .into_iter()
+            .find(|c| c.kind() == "base_class_clause");
+        let Some(clause) = clause else {
+            return Vec::new();
+        };
+        named(clause)
+            .into_iter()
+            .filter(|c| {
+                !matches!(
+                    c.kind(),
+                    "access_specifier" | "comment" | "virtual" | "attribute_declaration"
+                )
+            })
+            .filter(|base| {
+                let mut names = descendants_of_type(*base, &["type_identifier", "identifier"]);
+                names.push(*base);
+                !names
+                    .into_iter()
+                    .any(|n| is_template_parameter(*base, &self.text(n), self.src))
+            })
+            .map(|base| {
+                matches!(
+                    base.kind(),
+                    "type_identifier" | "qualified_identifier" | "template_type"
+                )
+                .then(|| name_of(base, false, self.src))
+            })
+            .collect()
+    }
+
+    /// The name of a type that is another's and nothing made from it.
+    fn plain_name(&self, ty: Node<'t>) -> Option<CName> {
+        if TYPE_SPECIFIERS.contains(&ty.kind()) {
+            let name = ty.child_by_field_name("name")?;
+            return (ty.child_by_field_name("body").is_none() && name.kind() != "template_type")
+                .then(|| name_of(name, true, self.src));
+        }
+        let is_plain = matches!(ty.kind(), "type_identifier" | "qualified_identifier")
+            && descendants_of_type(ty, &["template_type"]).is_empty();
+        is_plain.then(|| name_of(ty, false, self.src))
+    }
+
+    fn declare_typedef(&self, node: Node<'t>, scope: &str, facts: &mut HeaderFacts) {
+        let Some(ty) = node.child_by_field_name("type") else {
+            return;
+        };
+        let mut row = None;
+        if TYPE_SPECIFIERS.contains(&ty.kind()) {
+            self.declare_type(ty, scope, facts);
+            row = self.rows.get(&ty.id()).copied();
+            if row.is_none()
+                && let Some(name) = ty.child_by_field_name("name")
+                && let [own] = &scope_parts(name, self.src)[..]
+            {
+                self.keep(node, scope, own, CNameIs::Forward, facts);
+            }
+        }
+        for d in field_children(node, "declarator") {
+            let plain = d.kind() == "type_identifier";
+            let names = if plain {
+                vec![d]
+            } else {
+                descendants_of_type(d, &["type_identifier"])
+            };
+            let Some(name) = names.first() else { continue };
+            let is = match (plain, row) {
+                (true, Some(row)) => CNameIs::Type {
+                    row,
+                    tag: false,
+                    internal: false,
+                    bases: Vec::new(),
+                },
+                (true, None) => self.plain_name(ty).map_or(CNameIs::Derived, CNameIs::Same),
+                _ => CNameIs::Derived,
+            };
+            self.keep(node, scope, &self.text(*name), is, facts);
+        }
+    }
+
+    fn declare_using(&self, node: Node<'t>, scope: &str, facts: &mut HeaderFacts) {
+        let target = named(node)
+            .into_iter()
+            .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
+        let Some(target) = target else { return };
+        let name = name_of(target, false, self.src);
+        if children(node).iter().any(|c| c.kind() == "namespace") {
+            facts.nominated.push((scope.to_string(), name));
+            return;
+        }
+        // `using Base::Base` takes the constructors of a base, and names no type.
+        if let [.., before, last] = &name.path[..]
+            && before != last
+        {
+            let last = last.clone();
+            self.keep(node, scope, &last, CNameIs::Same(name), facts);
+        }
+    }
+}
+
+/// Whether the condition `when` holds wherever a file of the language is compiled, or never does:
+/// `__cplusplus` tells C++ from C.
+pub fn by_language(when: &str, cpp: bool) -> Option<bool> {
+    let (is_not, name) = match when.strip_prefix("!defined ") {
+        Some(name) => (true, name),
+        None => (false, when.strip_prefix("defined ")?),
+    };
+    (name == CPLUSPLUS).then_some(cpp != is_not)
+}

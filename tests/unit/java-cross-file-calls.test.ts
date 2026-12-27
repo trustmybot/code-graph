@@ -217,12 +217,12 @@ afterAll(() => {
   if (project) rmSync(project, { recursive: true, force: true });
 });
 
-/** The edges from a reader's file to other files, its own folder written `$`. */
+/** The edges from a reader's file to other files, its own folder written `$`. A type it names outside a heritage clause is java-type-uses.test.ts's. */
 function edgesOf(layer: string, at: number): string[] {
   const rows = db
     .query(
       `SELECT DISTINCT s.qualified_name AS src, e.kind, d.path, d.qualified_name AS dst FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
-        WHERE e.layer = ? AND s.path = ? AND d.path <> s.path`,
+        WHERE e.layer = ? AND s.path = ? AND d.path <> s.path AND (e.kind <> 'uses_type' OR e.hint = '<heritage>')`,
     )
     .all(layer, `${folderOf(at)}/Use.java`) as { src: string; kind: string; path: string; dst: string }[];
   return rows.map((r) => `${r.src} ${r.kind} ${r.path.replace(folderOf(at), "$")} ${r.dst}`).sort();

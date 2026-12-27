@@ -34,14 +34,17 @@ pub const RUNS: &str = "runs";
 pub const READS_FILE: &str = "reads_file";
 /// The kind of an edge from the symbol that writes a type to a type it names. It has a `target` when
 /// the file declares the type; else `hint` is the module it is imported from and `key` the names that
-/// lead to it from there, as an import's. In Java there is no `hint`: see `ExtractedEdge::java`.
+/// lead to it from there, as an import's. In Go `hint` is the package's name and `bound` is
+/// `PACKAGE_NAME`. In Python the edge is bound as `import` when a `from` import gives the first of
+/// `key`, and that one is an attribute of the module when not. In Java and in C there is no `hint`:
+/// see `ExtractedEdge::java` and `ExtractedEdge::c`.
 pub const TYPE_USE: &str = "uses_type";
 /// The `bound` of a use of a type that names a value, `typeof CONFIG`: its target is the value.
 pub const TYPE_USE_OF_VALUE: &str = "typeof";
 /// The hint the graph stores on a use of a type a heritage clause writes (`ExtractedEdge::heritage`).
 /// No module has it: a specifier holds no `<`.
 pub const HERITAGE: &str = "<heritage>";
-/// The kind of an edge from a method to the trait whose implementation block, `impl Trait for Type`,
+/// The kind of an edge from a method or an associated type to the trait whose implementation block, `impl Trait for Type`,
 /// it stands in, in Rust; it finds the trait as a `TYPE_USE` does. The graph keeps one that proves no
 /// trait too, with no end: a method with no such edge stands in no trait's block. It uses nothing.
 pub const IMPLEMENTS: &str = "implements";
@@ -141,9 +144,40 @@ pub struct ExtractedSymbol {
     /// 1 on the getter of an accessor that has a setter too (`getter`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// The parameters a function hands unchanged to a database call as its SQL (`sqlParams`).
+    #[serde(rename = "sqlParams", skip_serializing_if = "Option::is_none")]
+    pub sql_params: Option<Vec<ArgumentPlace>>,
     /// What a lookup from another Java file asks of the symbol (`java`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaFacts>>,
+}
+
+/// How a call names a parameter: by its place among the arguments, counted from 0 with no receiver
+/// (`self`), or by its name. A parameter has each way a call may name it by, an argument one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ArgumentPlace {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl ArgumentPlace {
+    /// Whether an argument at this place is given to `parameter`.
+    pub fn is_given_to(&self, parameter: &Self) -> bool {
+        (self.at.is_some() && self.at == parameter.at)
+            || (self.name.is_some() && self.name == parameter.name)
+    }
+}
+
+/// A string of code passed to a call that is no database call itself (`PassedString`): it is SQL only
+/// when each function the call is proven to reach hands that parameter to a database call
+/// (`ExtractedSymbol::sql_params`), which the build knows.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PassedString {
+    /// The `pos` of the call's edge.
+    pub call: usize,
+    pub place: ArgumentPlace,
 }
 
 /// What a Java file says of one of its symbols to a name written in another file.
@@ -211,7 +245,7 @@ pub struct ExtractedEdge {
     /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
     #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
     pub in_macro: Option<u32>,
-    /// 1 on a call or a read in Rust whose name the file gives in some builds alone, and no other
+    /// 1 on a call, a read or a use of a type in Rust whose name the file gives in some builds alone, and no other
     /// scope of the file may give in the rest: no proof in a file an `include!` takes in, whose other
     /// names the file does not hold (`unlessIncluded`).
     #[serde(rename = "unlessIncluded", skip_serializing_if = "Option::is_none")]
@@ -243,16 +277,24 @@ pub struct ExtractedEdge {
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,
-    /// On a constant, a method reference, a call or a heritage clause's type that another Java file
-    /// may declare: how the file names the type (`java`). `key` holds the canonical names its first
+    /// On a constant, a method reference, a call or a use of a type that another Java file may
+    /// declare: how the file names the type (`java`). `key` holds the canonical names its first
     /// name may have.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaUse>>,
+    /// On a use of a type in C or C++ that a scope of the file or a header may declare: its name, and
+    /// where it is written (`c`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub c: Option<Box<CUse>>,
     /// 1 on an `imports` or a `re_exports` edge whose statement says it takes a type alone and loads
     /// no code (`typeOnly`): `import type` in TypeScript, an import under `if TYPE_CHECKING:` in
     /// Python. It is read from the syntax, never from how the name is used.
     #[serde(rename = "typeOnly", skip_serializing_if = "Option::is_none")]
     pub type_only: Option<u32>,
+    /// On an edge to a data source: the call whose argument its SQL is, without which it is none
+    /// (`passed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<Box<PassedString>>,
 }
 
 /// What a name written in a Java file is by where it stands (JLS 6.5.1), which says what else of
@@ -423,6 +465,86 @@ pub enum ExtractedExport {
     },
     /// A Rust file takes in the file at `path`, from its own folder, by an `include!` in any place.
     Included { path: String },
+    /// What a C or C++ file, and each file that includes it, may name a type by.
+    Header(Box<HeaderFacts>),
+}
+
+/// The types a C or C++ file declares outside its functions, and what a lookup of one passes. Each
+/// `when` holds the conditions of the `#if` groups around what it is of, less an include guard's:
+/// what is written holds only where they do (C11 6.10.1; C++ [cpp.cond]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderFacts {
+    /// Whether the file is C++, whose names stand in scopes.
+    pub cpp: bool,
+    pub includes: Vec<CInclude>,
+    pub names: Vec<CDeclared>,
+    /// Each namespace whose names are seen in a scope, by the scope: what `using namespace` names, and
+    /// an `inline namespace`.
+    pub nominated: Vec<(String, CName)>,
+    /// The macros the file defines as something that may be a type.
+    pub macros: Vec<String>,
+}
+
+/// An `#include` of a path as the file writes it, in `<` and `>` when `system`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CInclude {
+    pub path: String,
+    pub system: bool,
+    pub when: Vec<String>,
+}
+
+/// A name a C or C++ file declares in `scope`, the namespaces and classes around it joined by `::`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CDeclared {
+    pub scope: String,
+    pub name: String,
+    pub is: CNameIs,
+    pub when: Vec<String>,
+}
+
+/// What a name of a `CDeclared` is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CNameIs {
+    /// A type with a body: its row in the file, and its candidate's id once handed to the resolver.
+    /// `tag` when the name is written after `struct`, `union`, `enum` or `class`, and not given by a
+    /// `typedef` (C11 6.2.3). `internal` in an unnamed namespace, whose names no other file means.
+    /// `bases` are a class's, None for one no lookup follows.
+    Type {
+        row: usize,
+        tag: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        internal: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bases: Vec<Option<CName>>,
+    },
+    /// A type declared with no body, `struct foo;`.
+    Forward,
+    /// Another name of one type, `typedef struct foo foo_t;`.
+    Same(CName),
+    /// A name of a type made from others, `typedef struct foo *foo_p;`, or of a template.
+    Derived,
+    Namespace,
+}
+
+/// A type's name as C or C++ code writes it, `a::B`: `global` when it starts with `::`, `tag` when it
+/// follows `struct` or another such word.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CName {
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub global: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tag: bool,
+}
+
+/// Where a C or C++ file writes a type's name: `scope` and `when` as on a `CDeclared`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CUse {
+    pub name: CName,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<String>,
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).
@@ -483,6 +605,9 @@ pub struct ExtractedShape {
     pub foreign: Vec<ShapeForeignKey>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reshapes: Option<bool>,
+    /// As on an edge to a data source (`ExtractedEdge::passed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub passed: Option<Box<PassedString>>,
 }
 
 /// A `const` a TypeScript or JavaScript file exports whose value may be a path or a part of one

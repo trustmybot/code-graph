@@ -38,8 +38,9 @@
 //!   the table, adds a primary key over columns it does not add). A shape counts when every dialect
 //!   that parses the statement gives the same one; a disagreement drops the shape alone.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::ops::ControlFlow;
+use std::ops::{ControlFlow, Range};
 
 use sqlparser::ast::{
     AlterColumnOperation, AlterTableOperation, ColumnDef, ColumnOption, CopyIntoSnowflakeKind,
@@ -50,7 +51,7 @@ use sqlparser::ast::{
 use sqlparser::dialect::{Dialect, GenericDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum To {
@@ -514,7 +515,8 @@ fn function_refs(body: &CreateFunctionBody, names: &Names) -> BTreeSet<Ref> {
 fn text_refs(text: &str, names: &Names) -> BTreeSet<Ref> {
     let dialects = dialects();
     let mut refs = BTreeSet::new();
-    for piece in split(text, None).0 {
+    let (pieces, _, text) = split(text, None);
+    for piece in pieces {
         match agreed(&text[piece.start..piece.end], names, &dialects) {
             Some((tables, _, _, _, _)) => refs.extend(tables.refs),
             None => return BTreeSet::new(),
@@ -932,9 +934,24 @@ fn separates(tokens: &[&TokenWithSpan], i: usize) -> bool {
     alone && (t.token == Token::Div || is_text(Some(&t.token), &["GO"]))
 }
 
-/// The text's statements, split at each `;` that ends one and at each separator line, and whether
-/// the text is separated by such lines: `separated` when the caller gives it, else from the text.
-fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
+/// Writes spaces over the data of a `COPY ... FROM STDIN` that starts and ends at `data` in `text`,
+/// its line ends kept: a statement that starts on the COPY's line and goes on after the data holds
+/// the data in its text.
+fn blank_data(text: &mut Cow<'_, str>, data: Range<usize>) {
+    let blank: String = text[data.clone()]
+        .bytes()
+        .map(|b| match b {
+            b'\n' | b'\r' => char::from(b),
+            _ => ' ',
+        })
+        .collect();
+    text.to_mut().replace_range(data, &blank);
+}
+
+/// The text's statements, split at each `;` that ends one and at each separator line, whether
+/// the text is separated by such lines, `separated` when the caller gives it, else from the text,
+/// and the text the statements are read from, with each COPY's data blanked and no offset moved.
+fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>) {
     let dialect = GenericDialect {};
     let tokens: Vec<TokenWithSpan> = match Tokenizer::new(&dialect, text).tokenize_with_location() {
         Ok(tokens) => tokens,
@@ -949,15 +966,31 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
                     end_line: text.lines().count().max(1) as u64,
                 }],
                 separated.unwrap_or(false),
+                Cow::Borrowed(text),
             );
         }
     };
+    let starts = line_starts(text);
+    let mut read = Cow::Borrowed(text);
+    // The tokenizer gives a COPY's data before the `;` and the rest of its line, which stand before
+    // it in the text. The data is no part of a statement, and the tokens left are in the text's order.
+    for data in tokens
+        .iter()
+        .filter(|t| matches!(t.token, Token::CopyData { .. }))
+    {
+        let at = |l: Location| offset(text, &starts, l.line, l.column);
+        blank_data(&mut read, at(data.span.start)..at(data.span.end));
+    }
     let tokens: Vec<&TokenWithSpan> = tokens
         .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .filter(|t| {
+            !matches!(
+                t.token,
+                Token::Whitespace(_) | Token::EOF | Token::CopyData { .. }
+            )
+        })
         .collect();
     let plain: Vec<&Token> = tokens.iter().map(|t| &t.token).collect();
-    let starts = line_starts(text);
     // A text with separator lines runs each piece of code that runs in the store to the next one, as
     // SQL*Plus and SQL Server's tools read it: its body's `;` end nothing. A statement cut out of
     // such a text has no separator line left, so its caller says how the whole text reads.
@@ -1041,7 +1074,7 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool) {
     if let Some(piece) = current.take() {
         pieces.push(piece);
     }
-    (pieces, separated)
+    (pieces, separated, read)
 }
 
 /// The words that may stand between `CREATE` and the kind of code a statement creates, as the
@@ -1281,8 +1314,8 @@ fn json_shape(out: &mut String, shape: &Shape) {
     out.push('}');
 }
 
-/// Converts byte offsets of a text, given in increasing order, to offsets in UTF-16 code units, the
-/// unit a JavaScript string counts in, walking the text once.
+/// Converts byte offsets of a text to offsets in UTF-16 code units, the unit a JavaScript string
+/// counts in, walking the text once when they are given in increasing order.
 struct Utf16Offsets<'a> {
     text: &'a str,
     byte: usize,
@@ -1291,6 +1324,9 @@ struct Utf16Offsets<'a> {
 
 impl Utf16Offsets<'_> {
     fn at(&mut self, byte: usize) -> usize {
+        if byte < self.byte {
+            (self.byte, self.unit) = (0, 0);
+        }
         self.unit += self.text[self.byte..byte].encode_utf16().count();
         self.byte = byte;
         self.unit
@@ -1316,7 +1352,7 @@ pub fn analyze(text: &str, hole: &str, separated: Option<bool>) -> String {
         byte: 0,
         unit: 0,
     };
-    let (pieces, separated) = split(text, separated);
+    let (pieces, separated, text) = split(text, separated);
     for piece in pieces {
         let tables = agreed(&text[piece.start..piece.end], &names, &dialects);
         if !first {

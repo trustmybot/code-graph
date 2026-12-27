@@ -1,10 +1,11 @@
 // The build scripts every platform job of a release runs (docs/RELEASE.md): each names the files
 // cargo writes on its own platform, Windows among them, so build:native and build:package run there.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { builtLibrary, cliBinaryPath, findCargo } from "../../../scripts/build-native.ts";
+import { builtLibrary, cliBinaryPath, findCargo, HANDED_OVER_ENV } from "../../../scripts/build-native.ts";
 import { buildRefusal, checkMacosFile, platformFiles } from "../../../scripts/build-package.ts";
 import { PLATFORM_TARGETS, platformTarget } from "../../../src/native/platform.ts";
 
@@ -28,6 +29,17 @@ describe("the files cargo writes on each platform", () => {
   test("each platform package's binary has the name cargo gives it on that platform", () => {
     for (const target of PLATFORM_TARGETS) expect(platformFiles(target).binary).toBe(path.basename(cliBinaryPath("/w", target.os)));
   });
+});
+
+test("where the build is handed over ready made, neither the addon nor the binary is built, and the refusal says why", () => {
+  const script = path.resolve(import.meta.dir, "..", "..", "..", "scripts", "build-native.ts");
+  for (const [args, file] of [[[], /^code-graph\.\S+\.node is missing or older/], [["cli"], /^code-graph(\.exe)? is missing or older/]] as const) {
+    // No cargo is in reach, so a build that is not refused fails here instead of running.
+    const run = spawnSync(process.execPath, [script, ...args], { env: { PATH: "", HOME: tmpdir(), [HANDED_OVER_ENV]: "1" }, encoding: "utf8" });
+    expect(run.status).toBe(1);
+    expect(run.stderr).toMatch(file);
+    expect(run.stderr).toContain(`unset ${HANDED_OVER_ENV}`);
+  }
 });
 
 describe("findCargo on Windows", () => {

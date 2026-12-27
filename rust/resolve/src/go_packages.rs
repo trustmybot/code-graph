@@ -1,5 +1,5 @@
-//! What a name read as a value or called in a Go file names when another file declares it: a package-level
-//! `var`, `const` or function of the file's own package, or an exported one of a package of the same
+//! What a name read as a value, called or named as a type in a Go file names when another file declares it:
+//! a package-level `var`, `const`, function or type of the file's own package, or an exported one of a package of the same
 //! module that the file imports (https://go.dev/ref/spec, "Packages" and "Declarations and scope").
 //! Which files form a package and which folder an import path names are the go command's rules
 //! (https://go.dev/ref/mod, "Module paths and packages"; go/build). Nothing is guessed: a name more
@@ -7,7 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExtractedEdge, GO_IMPORT, GO_PACKAGE, PACKAGE_ELEMENT, PACKAGE_NAME, PACKAGE_OPERAND, labels,
+    ExtractedEdge, GO_IMPORT, GO_PACKAGE, PACKAGE_ELEMENT, PACKAGE_NAME, PACKAGE_OPERAND, TYPE_USE,
+    labels,
 };
 use code_graph_extract::go::builtins::BUILTINS;
 
@@ -237,8 +238,8 @@ impl GoPackages {
         packages
     }
 
-    /// The declaration the read or the call `edge`, written in `from`, names on proof. A call of a
-    /// type is a conversion, which is not answered here.
+    /// The declaration the read, the call or the use of a type `edge`, written in `from`, names on
+    /// proof. A call of a type is a conversion, which is not answered here.
     pub fn target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
         let bound = edge.bound.as_deref()?;
         let reader = self.files.get(from).filter(|_| !is_ignored(from))?;
@@ -280,6 +281,8 @@ impl GoPackages {
         // `f[x]()` calls the generic function `f`, or reads the variable `f` an element of which
         // it calls.
         let named = match found.kind.as_str() {
+            labels::TYPE => edge.kind == TYPE_USE,
+            _ if edge.kind == TYPE_USE => false,
             labels::GLOBAL_VARIABLE => bound != PACKAGE_ELEMENT || edge.kind == VALUE_REFERENCE,
             labels::FUNCTION => bound != PACKAGE_ELEMENT || edge.kind != VALUE_REFERENCE,
             _ => false,

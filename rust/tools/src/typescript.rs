@@ -25,6 +25,7 @@ use crate::contract::{
 };
 use crate::kit::{CopyPlaces, PATH_DELIMITER, join, on_path};
 use crate::marked::{new_mark, read_marked};
+use crate::quoted::cut;
 use crate::running::{mark_short, start};
 use crate::spawn::{absolute, command_in, folder_of, spawn_failure};
 
@@ -67,7 +68,7 @@ pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(600);
 /// calls. A process that failed on no file it named would fail alike, and is not started again.
 pub const MAX_RETRIES: usize = 2;
 
-/// The longest error of a failed process a note keeps, in characters.
+/// The longest error of a failed process a note keeps, in UTF-16 units, a long path counted as a short one.
 const NOTE_ERROR_CHARS: usize = 200;
 
 /// The release of an npm package at a version, as `npmRelease` in src/languages/npm.ts makes it.
@@ -435,7 +436,7 @@ impl OpenedTool for OpenedTypeScript {
                 read_from,
             } => {
                 for (file, why) in &left_out {
-                    let why: String = why.chars().take(NOTE_ERROR_CHARS).collect();
+                    let why = cut(why, NOTE_ERROR_CHARS);
                     sink.note(&format!(
                         "it failed while it answered about {file}, so the calls and member reads of that file are stored unresolved ({why})"
                     ));

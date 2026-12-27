@@ -3,6 +3,11 @@
 //   bun run test:changed <base ref>            runs them, each printed first with why it is picked
 //   bun run test:changed <base ref> --list     prints them and runs nothing; in a workflow step it
 //                                              also writes to $GITHUB_OUTPUT which tools they need
+//                                              and which jobs of ci.yml have something to run
+//   bun run test:changed <base ref> --crates   runs the `cargo test` of the changed crates alone
+//   bun run test:changed <base ref> --shard 2/4
+//                                              runs the second of the four shards the picked bun
+//                                              tests are split into, each test in one of them
 //
 // Takes the files changed since the merge base with <base ref>, committed or not. A changed crate
 // runs its own `cargo test`. Its bun tests cannot be read off the imports, since a test reaches the
@@ -11,9 +16,10 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { parseArgs } from "node:util";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
-const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool"];
+const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
 const JAVA_TOOL = ["java-tool", "java-may-edges"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
@@ -21,6 +27,8 @@ const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "types
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
 /** The tests whose saved answers hold the list of tools: a tool or a text of one changed in tools.json changes them. */
 const SAVED_TOOL_LIST = ["native/mcp-parity", "native/graph-session", "package-switch"];
+/** The same cases on each runtime, a file for each, so that two shards share their time. */
+const COMPILER_FAILURES = ["typescript/compiler-failures-bun", "typescript/compiler-failures-node"];
 const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "imported-names", "python-bindings", "python-possible-bindings", "reexports", "scoped-lookup", "folder-imports", "dynamic-imports", "bindings", "data-calls", "receiver-scope"];
 
 /**
@@ -35,10 +43,10 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice", "stylesheet-selectors"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "sql-call-site", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
   "rust/build/src/selector_links": ["selector-links"],
-  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "deep-files", "python-holder-defaults", "rust-macro-calls"],
+  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "tool-error-notes", "deep-files", "python-holder-defaults", "rust-macro-calls"],
 
   "rust/cli": ["cli/cli", "native/cli-parity"],
   "rust/cli/src/build": ["cli/cli", "native/cli-build-parity"],
@@ -57,22 +65,23 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/extract": ["functions", "common-kinds", "link-position", "call-states", "doc-comments"],
   "rust/extract/src/bash": ["bash", "native/code-languages"],
-  "rust/extract/src/c": ["c", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/c": ["c", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
-  "rust/extract/src/cpp": ["cpp", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/cpp": ["cpp", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/css": ["stylesheets", "stylesheet-selectors"],
   "rust/extract/src/depth": ["deep-files"],
-  "rust/extract/src/go": ["go", "go-fields", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages"],
+  "rust/extract/src/go": ["go-type-uses", "go", "go-fields", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages"],
   "rust/extract/src/html": ["selector-links"],
-  "rust/extract/src/java": ["java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
+  "rust/extract/src/java": ["java-type-uses", "java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
-  "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "native/python", "dead-languages"],
+  "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "python-type-uses", "native/python", "dead-languages"],
   "rust/extract/src/python/flow": ["python-bindings", "python-possible-bindings", "native/python"],
+  "rust/extract/src/python/passed_sql": ["sql-call-site", "native/python"],
   "rust/extract/src/python/reads": ["value-references", "native/python"],
   "rust/extract/src/python/scopes": ["local-class-scope", "python-bindings", "python-possible-bindings", "python-annotations", "python-holder-defaults", "python-nested", "native/python", "dead-languages"],
-  "rust/extract/src/rust": ["rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks"],
+  "rust/extract/src/rust": ["rust-type-uses", "rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks"],
   "rust/extract/src/rust/macro_calls": ["rust-macro-calls", "rust-value-reads", "rust-tool", "native/rust-language"],
-  "rust/extract/src/rust/paths": ["dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust", "native/rust-language", "rust-test-marks"],
+  "rust/extract/src/rust/paths": ["rust-type-uses", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust", "native/rust-language", "rust-test-marks"],
   "rust/extract/src/rust/reads": ["rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language"],
   "rust/extract/src/rust/test_marks": ["rust-test-marks", "native/rust-language"],
   "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
@@ -83,6 +92,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/typescript/function_values": [...TYPESCRIPT_EXTRACTOR, "typescript/function-values"],
   "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants", "typescript/missed-uses"],
   "rust/extract/src/typescript/module_reads": [...TYPESCRIPT_EXTRACTOR, "typescript/missed-uses"],
+  "rust/extract/src/typescript/passed_sql": [...TYPESCRIPT_EXTRACTOR, "sql-call-site"],
   "rust/extract/src/typescript/paths": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
   "rust/extract/src/typescript/repair": [...TYPESCRIPT_EXTRACTOR, "typescript/missed-uses"],
   "rust/extract/src/typescript/type_uses": [...TYPESCRIPT_EXTRACTOR, "type-uses", "dead-interfaces"],
@@ -129,13 +139,15 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/resolve": RESOLVE,
   "rust/resolve/src/follow": [...RESOLVE, "type-uses", "path-constants"],
-  "rust/resolve/src/go_packages": ["go-package-reads"],
+  "rust/resolve/src/go_packages": ["go-package-reads", "go-type-uses"],
   "rust/resolve/src/import_config": [...RESOLVE, "typescript/missed-uses"],
   "rust/resolve/src/json": [...RESOLVE, "deep-files"],
   "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
-  "rust/resolve/src/resolver": [...RESOLVE, "typescript/namespace-reexports", "type-uses", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages"],
-  "rust/resolve/src/resolver/java": ["java-value-reads", "java-cross-file-reads", "java-cross-file-calls"],
-  "rust/resolve/src/rust_modules": ["dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks"],
+  "rust/resolve/src/resolver": [...RESOLVE, "typescript/namespace-reexports", "type-uses", "rust-type-uses", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages"],
+  "rust/resolve/src/resolver/c_types": ["c-type-uses"],
+  "rust/resolve/src/resolver/java": ["java-type-uses", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls"],
+  "rust/resolve/src/resolver/python_types": ["python-type-uses"],
+  "rust/resolve/src/rust_modules": ["rust-type-uses", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
   "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run"],
@@ -143,16 +155,17 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/go": [...GO_TOOL, "native/go-tools", "helper-failures"],
   "rust/tools/src/java": [...JAVA_TOOL, "native/java-tools", "helper-failures"],
   "rust/tools/src/lsp": ["c-tool", "native/c-cpp-tools", "native/ty-tool"],
-  "rust/tools/src/marked": ["helper-failures", "typescript/compiler-failures"],
+  "rust/tools/src/marked": ["helper-failures", ...COMPILER_FAILURES],
   "rust/tools/src/pyrefly": PYTHON_TOOL,
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
   "rust/tools/src/python": PYTHON_TOOL,
   "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
+  "rust/tools/src/quoted": ["tool-error-notes"],
   "rust/tools/src/room": ["cli/diff"],
   "rust/tools/src/running": ["cli/diff-interrupt", "helper-failures", "native/typescript-tools", "native/go-tools", "native/java-tools", "native/rust-tools", "pyrefly-tool"],
   "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates", "rust-vendored-crates"],
-  "rust/tools/src/ty": ["native/ty-tool"],
-  "rust/tools/src/typescript": ["native/typescript-tools", "typescript/compiler-failures"],
+  "rust/tools/src/ty": ["native/ty-tool", "python-scripts"],
+  "rust/tools/src/typescript": ["native/typescript-tools", ...COMPILER_FAILURES],
 
   "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],
   "src/languages/bash": ["bash"],
@@ -166,17 +179,17 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "src/languages/settings": ["settings-keys"],
   "src/languages/sql": ["sql", "sql-shape", "native/sql"],
   "src/languages/typescript": ["typescript/edges", "native/typescript-tools"],
-  "src/languages/typescript/failures": ["typescript/compiler-failures"],
+  "src/languages/typescript/failures": COMPILER_FAILURES,
   "src/languages/typescript/missing": ["typescript/missing-dependencies"],
   "src/languages/typescript/own_name": ["typescript/missed-uses"],
   "src/languages/typescript/produced": ["typescript/outside-produced", "typescript/outside-results"],
-  "src/languages/typescript/process": ["native/typescript-tools", "typescript/compiler-failures", "tool-cannot-run"],
-  "src/languages/typescript/projects": ["typescript/edges", "typescript/compiler-failures", "project-configs", "typescript/missed-uses"],
+  "src/languages/typescript/process": ["native/typescript-tools", ...COMPILER_FAILURES, "tool-cannot-run"],
+  "src/languages/typescript/projects": ["typescript/edges", ...COMPILER_FAILURES, "project-configs", "typescript/missed-uses"],
   "src/languages/typescript/rules/local": ["typescript/edges", "typescript/local-may-edges"],
   "src/languages/typescript/rules/member": ["typescript/edges", "typescript/member-may-edges", "typescript/holder-defaults"],
   "src/languages/typescript/rules/parameter": ["typescript/edges", "typescript/parameter-may-edges", "typescript/holder-defaults"],
   "src/languages/typescript/rules/value": ["typescript/edges", "native/typescript-tools", "typescript/holder-defaults"],
-  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons", "typescript/compiler-failures", "value-references"],
+  "src/languages/typescript/tool": ["typescript/edges", "native/typescript-tools", "several-declarations", "typescript/unresolved-reasons", ...COMPILER_FAILURES, "value-references"],
   "src/linguist": ["linguist/detect-data", "linguist/detect-index"],
   "src/mcp": ["mcp/server"],
   "src/native/constants": ["package-switch", ...SAVED_VERSION],
@@ -238,6 +251,71 @@ const CRATE_NEEDS: Readonly<Record<string, readonly (keyof typeof NEEDS)[]>> = {
   // tool_edges.rs reads which Python tool this machine has, and expects Pyrefly.
   "code-graph-build": ["python"],
 };
+
+/** The most shards a pull request's bun tests are split into, each a job of its own. */
+export const MOST_SHARDS = 4;
+/** A shard holds at least this many seconds of tests when they fill more than one, so a small pick takes few machines. */
+const SHARD_SECONDS = 60;
+
+/**
+ * The seconds each slow test file took on GitHub's Linux runner in the first run of pull request 197,
+ * below tests/ without `.test.ts`. A file that run did not pick keeps its time from runs 51970540948 and
+ * 51932454792; unit/c-type-uses is without the five minutes it waited for a clangd answer the client
+ * missed. Only the spread over the shards reads them, so a stale time makes a run slower, never wrong.
+ * A file not named counts as OTHER_SECONDS.
+ */
+export const SECONDS: Readonly<Record<string, number>> = {
+  "unit/typescript/compiler-failures-node": 322,
+  "unit/typescript/compiler-failures-bun": 318,
+  "unit/native/rust-tools": 61,
+  "unit/helper-failures": 60,
+  "unit/native/build": 58,
+  "unit/pyrefly-tool": 53,
+  "unit/rust-tool": 45,
+  "unit/native/build-types": 36,
+  "unit/native/typescript-tools": 32,
+  "unit/type-based-stale": 29,
+  "unit/rust-macro-calls": 27,
+  "unit/dead-languages": 25,
+  "unit/graph": 25,
+  "unit/rust-test-marks": 21,
+  "unit/tool-cannot-run": 21,
+  "unit/rust-vendored-crates": 20,
+  "unit/native/ty-tool": 16,
+  "unit/cli/diff-interrupt": 14,
+  "unit/resolution-strategies": 12,
+  "unit/knowledge-transfer": 11,
+  "unit/native/resolve": 11,
+  "unit/value-references": 11,
+  "unit/go-package-reads": 10,
+  "unit/go-type-uses": 9,
+  "unit/native/knowledge-recheck": 8,
+  "unit/native/typescript": 8,
+  "unit/cli/checkout-layers": 7,
+  "unit/cli/cli": 7,
+  "unit/go-fields": 7,
+  "unit/rust-calls-across-files": 7,
+  "unit/rust-unresolved-reasons": 7,
+  "unit/native/java-tools": 6,
+  "unit/native/python-tools": 6,
+  "unit/native/scope": 6,
+  "unit/rust-reads-across-files": 6,
+  "unit/tool-start-folder": 6,
+  "unit/typescript/functions": 6,
+  "unit/c-type-uses": 5,
+  "unit/dynamic-imports": 5,
+  "unit/rust-may-edges": 5,
+  "unit/rust-tool-proofs": 5,
+  "unit/rust-type-uses": 5,
+  "lint/test-changed": 4,
+  "unit/dead-interfaces": 4,
+  "unit/deep-files": 4,
+  "unit/mcp/server": 4,
+  "unit/typescript/namespace-reexports": 4,
+  "unit/imported-names": 3,
+  "unit/type-only-imports": 3,
+};
+const OTHER_SECONDS = 1;
 
 const TEST_FILE = /\.test\.ts$/;
 const FROZEN = /^tests\/fixtures\/expected\/(.*)\.json$/;
@@ -426,6 +504,46 @@ export function needsOf(selection: Selection, root: string): Record<keyof typeof
   return Object.fromEntries(Object.entries(NEEDS).map(([need, pattern]) => [need, crates.has(need) || said.some((text) => pattern.test(text))])) as Record<keyof typeof NEEDS, boolean>;
 }
 
+/**
+ * The picked test files split into shards, each file in exactly one: the slowest first, each into the
+ * shard with the least to do, so a slow file is alone while the others fill the rest. The same files
+ * give the same shards in any order, so each job of a run finds its own.
+ */
+export function shardsOf(tests: Iterable<string>): string[][] {
+  const files = [...new Set(tests)].map((file) => ({ file, seconds: SECONDS[file.slice("tests/".length).replace(TEST_FILE, "")] ?? OTHER_SECONDS }));
+  files.sort((a, b) => b.seconds - a.seconds || (a.file < b.file ? -1 : 1));
+  const total = files.reduce((sum, { seconds }) => sum + seconds, 0);
+  const count = Math.min(MOST_SHARDS, files.length, Math.ceil(total / SHARD_SECONDS));
+  const shards = Array.from({ length: count }, () => ({ files: [] as string[], seconds: 0 }));
+  for (const { file, seconds } of files) {
+    const least = shards.reduce((a, b) => (b.seconds < a.seconds ? b : a));
+    least.files.push(file);
+    least.seconds += seconds;
+  }
+  return shards.map((shard) => shard.files.sort());
+}
+
+/** What the jobs of .github/workflows/ci.yml read: which of them have something to run, and the names of the shards. */
+export function jobsFor({ crates, tests }: Selection): Record<"core" | "cargo" | "crates" | "tests" | "shards", string> {
+  const shards = shardsOf(tests.keys());
+  return {
+    core: String([...tests.keys()].some((test) => !NO_ADDON.test(test))),
+    cargo: String(crates.size > 0),
+    crates: [...crates].sort().join(" "),
+    tests: String(shards.length > 0),
+    shards: JSON.stringify(shards.map((_, i) => `${i + 1}/${shards.length}`)),
+  };
+}
+
+/** The part of the selection one job runs: the crates' `cargo test`s, or the bun tests of the shard named, such as `2/4`. */
+function partOf(selection: Selection, part: { crates: true } | { shard: string }): Selection {
+  if ("crates" in part) return { ...selection, tests: new Map() };
+  const shards = shardsOf(selection.tests.keys());
+  const index = shards.findIndex((_, i) => part.shard === `${i + 1}/${shards.length}`);
+  if (index < 0) fail(`there is no shard '${part.shard}': the picked tests are split into ${shards.length}`);
+  return { crates: new Set(), tests: new Map(shards[index]!.map((test) => [test, selection.tests.get(test)!])), untested: selection.untested };
+}
+
 function fail(message: string): never {
   console.error(`test:changed: ${message}`);
   process.exit(1);
@@ -472,19 +590,26 @@ function run({ crates, tests }: Selection, root: string): boolean {
 }
 
 if (import.meta.main) {
-  const args = process.argv.slice(2);
-  const list = args.includes("--list");
-  const [base, ...extra] = args.filter((arg) => arg !== "--list");
-  if (!base || extra.length > 0 || base.startsWith("-")) fail("name one base ref, such as: bun run test:changed origin/dev [--list]");
+  const usage = "name one base ref, such as: bun run test:changed origin/dev [--list | --crates | --shard 2/4]";
+  let parsed;
+  try {
+    parsed = parseArgs({ args: process.argv.slice(2), allowPositionals: true, options: { list: { type: "boolean" }, crates: { type: "boolean" }, shard: { type: "string" } } });
+  } catch (error) {
+    fail(`${(error as Error).message}; ${usage}`);
+  }
+  const { list, crates, shard } = parsed.values;
+  const [base, ...extra] = parsed.positionals;
+  if (!base || extra.length > 0 || [list, crates, shard !== undefined].filter(Boolean).length > 1) fail(usage);
   const root = git(["rev-parse", "--show-toplevel"], process.cwd()).trim();
   const resolved = spawnSync("git", ["rev-parse", "--verify", "--quiet", "--end-of-options", `${base}^{commit}`], { cwd: root });
   if (resolved.status !== 0) fail(`the base ref '${base}' does not resolve to a commit; fetch it, or name one that exists`);
   const mergeBase = git(["merge-base", base, "HEAD"], root).trim();
   const changed = changedSince(mergeBase, root);
-  const selection = select(changed, root);
+  const all = select(changed, root);
+  const selection = crates ? partOf(all, { crates }) : shard !== undefined ? partOf(all, { shard }) : all;
   const needs = needsOf(selection, root);
   console.log(`test:changed: ${changed.length} files changed since ${mergeBase.slice(0, 7)}, the merge base with ${base}`);
   print(selection, needs);
-  if (list && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(needs).map(([need, wanted]) => `${need}=${wanted}\n`).join(""));
+  if (list && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries({ ...needs, ...jobsFor(selection) }).map(([need, wanted]) => `${need}=${wanted}\n`).join(""));
   if (!list) process.exit(run(selection, root) ? 0 : 1);
 }

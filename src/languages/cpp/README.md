@@ -27,6 +27,17 @@ The code graph's rules for C++ files. They are read through tree-sitter's C++ gr
   - A name a block declares or a `#define` defines is unresolved, and so is a call written in the arguments of a macro the file defines.
   - Every other call is unresolved: an overload, a call through a value, a call with arguments outside a class, a function another file defines. Type-based resolution, clangd with the project's compile database, gives these ([../c/README.md](../c/README.md#type-based-resolution-clangd)). A using-declaration names what it brings in, so a call through `using std::abs;` goes to `abs`.
 
+## Uses of a type
+
+A class, structure, union, enumeration, typedef or alias named in a type position gives a `uses_type` edge, by the rules of [C](../c/README.md#uses-of-a-type) and these of C++:
+
+- A name is looked up in the class and the namespaces around it, innermost first, and the first that has it decides ([basic.lookup.unqual]): in `namespace yard`, `Plot` is `yard::Plot`, even with a `::Plot` declared too. A member function defined outside its class looks in the class ([basic.scope.class]).
+- A class's bases are looked in after the class itself, and what a `using namespace` or an inline namespace names after the namespace itself. With a base that is no proven class of the repo, a name the class lacks makes no edge, since the base may have it.
+- `using Ground = Plot;` is followed to `Plot`. An alias template and an alias of a type made from others, `std::vector<Plot>`, make no edge to what they name; the arguments written in the alias are uses of their own.
+- A template's parameter hides the name in the whole template.
+- A base clause makes an edge of its own mark, a heritage clause's.
+- `new T` and `T(x)` are calls and get no second edge.
+
 ## May edges
 
 Type-based resolution gives a call of a virtual member function may edges, rule `override`, by the rule of CODE_GRAPH.md, "The first may edges are dispatch to an override" ([Class Hierarchy Analysis](../../../docs/CODE_GRAPH.md#edges-on-proof)), through clangd ([clangd.rs](../../../rust/tools/src/clangd.rs), `overridesOf`):

@@ -18,6 +18,8 @@ pub type Blank = (usize, usize);
 #[derive(Debug, Default)]
 pub struct ConditionalReading {
     pub kept: Vec<Blank>,
+    /// The directive that opens each kept group which is no include guard, `#ifdef X`.
+    pub opened_by: Vec<(Blank, String)>,
     pub dropped: HashSet<String>,
 }
 
@@ -79,10 +81,11 @@ pub fn parse_family(
             Vec::new()
         };
         if blanks.is_empty() {
-            let (cut, kept, dropped) = conditionals_cut(root, &src.units);
+            let (cut, inner) = conditionals_cut(root, &src.units);
             blanks = cut;
-            reading.kept.extend(kept);
-            reading.dropped.extend(dropped);
+            reading.kept.extend(inner.kept);
+            reading.opened_by.extend(inner.opened_by);
+            reading.dropped.extend(inner.dropped);
         } else {
             macro_passes += 1;
         }
@@ -334,24 +337,43 @@ fn read_as_written(root: Node<'_>, c: &[Directive]) -> bool {
 }
 
 /// `conditionalsCut`: the conditionals the grammar cannot place, innermost first, each read with its
-/// first group: the spans to blank, the spans kept, and the macros the dropped groups define.
-fn conditionals_cut(root: Node<'_>, text: &[u16]) -> (Vec<Blank>, Vec<Blank>, Vec<String>) {
+/// first group: the spans to blank, and what is read of them.
+fn conditionals_cut(root: Node<'_>, text: &[u16]) -> (Vec<Blank>, ConditionalReading) {
     let all = conditionals_of(text);
     let cut: Vec<&Vec<Directive>> = all.iter().filter(|c| !read_as_written(root, c)).collect();
     let inside = |a: &Vec<Directive>, b: &Vec<Directive>| {
         !std::ptr::eq(a, b) && a[0].start > b[0].start && a[a.len() - 1].end < b[b.len() - 1].end
     };
     let mut blanks = Vec::new();
-    let mut kept = Vec::new();
-    let mut dropped = Vec::new();
+    let mut reading = ConditionalReading::default();
     for c in cut.iter().filter(|c| !cut.iter().any(|d| inside(d, c))) {
         let (first, second, last) = (&c[0], &c[1], &c[c.len() - 1]);
         blanks.push((first.start, first.end));
-        kept.push((first.end, second.start));
+        let kept = (first.end, second.start);
+        reading.kept.push(kept);
+        let directive = String::from_utf16_lossy(&text[first.hash..first.end]);
+        if c.len() > 2 || !is_guard(&directive, &text[first.end..second.start]) {
+            reading.opened_by.push((kept, directive));
+        }
         blanks.push((second.start, last.end));
-        dropped.extend(defines(&text[second.start..last.end]));
+        reading
+            .dropped
+            .extend(defines(&text[second.start..last.end]));
     }
-    (blanks, kept, dropped)
+    (blanks, reading)
+}
+
+/// Whether a conditional is an include guard: `#ifndef X`, and first in it `#define X`.
+fn is_guard(directive: &str, group: &[u16]) -> bool {
+    let words = |text: &str| -> Vec<String> {
+        let spaced = text.replacen('#', "# ", 1);
+        spaced.split_whitespace().map(str::to_string).collect()
+    };
+    let group = String::from_utf16_lossy(group);
+    let first = group.lines().find(|line| !line.trim().is_empty());
+    let (opened, defined) = (words(directive), words(first.unwrap_or_default()));
+    matches!((&opened[..], &defined[..]), ([_, ifndef, x, ..], [_, define, y, ..])
+        if ifndef == "ifndef" && define == "define" && x == y)
 }
 
 /// The names `/^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)/gm` finds: a line starts the text and

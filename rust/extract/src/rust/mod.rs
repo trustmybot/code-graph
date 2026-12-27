@@ -1,7 +1,7 @@
 //! Rust, read through tree-sitter-rust: its
 //! functions, the methods of its impl blocks and traits, its types, traits and inline modules, the
 //! closures in them, its global constants and statics, the fields of its structs, unions, modules,
-//! implementations and traits, and the calls each makes; each rule names the page of the Rust
+//! implementations and traits, the calls each makes and the types each names; each rule names the page of the Rust
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
 mod conditions;
 pub mod keywords;
@@ -9,6 +9,7 @@ mod macro_calls;
 mod paths;
 mod reads;
 mod test_marks;
+mod type_uses;
 
 use std::collections::{HashMap, HashSet};
 use std::iter;
@@ -28,6 +29,7 @@ use macro_calls::{Written, WrittenCall, names_written};
 use paths::used;
 use reads::is_read;
 use test_marks::marks_test;
+use type_uses::is_type_use;
 
 /// The grammar's node types for a comment.
 const RUST_COMMENTS: &[&str] = &["line_comment", "block_comment"];
@@ -78,8 +80,45 @@ const PRELUDE_VALUES: &[&str] = &[
     "size_of",
     "size_of_val",
 ];
-/// The enums it gives that have a variant with fields in parentheses.
-const PRELUDE_ENUMS: &[&str] = &["Option", "Result"];
+/// The types and the traits it gives, the 2024 edition's included.
+const PRELUDE_TYPES: &[&str] = &[
+    "Option",
+    "Result",
+    "Box",
+    "String",
+    "Vec",
+    "AsMut",
+    "AsRef",
+    "Clone",
+    "Copy",
+    "Default",
+    "DoubleEndedIterator",
+    "Drop",
+    "Eq",
+    "ExactSizeIterator",
+    "Extend",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "From",
+    "FromIterator",
+    "Future",
+    "Into",
+    "IntoFuture",
+    "IntoIterator",
+    "Iterator",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+    "Send",
+    "Sized",
+    "Sync",
+    "ToOwned",
+    "ToString",
+    "TryFrom",
+    "TryInto",
+    "Unpin",
+];
 /// The edge of a name read as a value, not called (`VALUE_REFERENCE` of rust/resolve).
 const VALUE_REFERENCE: &str = "references";
 
@@ -318,6 +357,8 @@ enum Binding<'t> {
     Data(Node<'t>),
     Enum(Node<'t>),
     Trait(Node<'t>),
+    /// A struct, a union or a type alias, as a type.
+    Type(Node<'t>),
     Module(Node<'t>),
     /// A name the `use` declaration brings in.
     Used(Node<'t>),
@@ -325,7 +366,7 @@ enum Binding<'t> {
 }
 
 impl<'t> Binding<'t> {
-    /// The item that declares the name; None for one no read is linked to.
+    /// The item that declares the name; None for one nothing is linked to.
     fn item(self) -> Option<Node<'t>> {
         match self {
             Binding::Function(item)
@@ -333,6 +374,7 @@ impl<'t> Binding<'t> {
             | Binding::Data(item)
             | Binding::Enum(item)
             | Binding::Trait(item)
+            | Binding::Type(item)
             | Binding::Module(item)
             | Binding::Used(item) => Some(item),
             Binding::Other => None,
@@ -420,7 +462,7 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
         match item.kind() {
             "function_item" => add(&mut scope.values, name, Binding::Function(item)),
             "struct_item" => {
-                add(&mut scope.types, name.clone(), Binding::Other);
+                add(&mut scope.types, name.clone(), Binding::Type(item));
                 // A tuple struct's name is a function too; a unit struct's is a constant.
                 let value = if is_tuple_struct(item) {
                     Binding::TupleStruct(item)
@@ -430,7 +472,7 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
                 add(&mut scope.values, name, value);
             }
             "enum_item" => add(&mut scope.types, name, Binding::Enum(item)),
-            "union_item" | "type_item" => add(&mut scope.types, name, Binding::Other),
+            "union_item" | "type_item" => add(&mut scope.types, name, Binding::Type(item)),
             TRAIT_ITEM => add(&mut scope.types, name, Binding::Trait(item)),
             MOD_ITEM => add(&mut scope.types, name, Binding::Module(item)),
             "const_item" | "static_item" => add(&mut scope.values, name, Binding::Data(item)),
@@ -554,6 +596,8 @@ struct RustFile<'a, 't> {
     /// The `use` declarations, and the implementations of a trait for a type of the file with the
     /// type's symbol, each looked up once every item has its node.
     uses: Vec<Node<'t>>,
+    /// The uses of a type, each with the node that writes it, looked up then too.
+    type_uses: Vec<(Node<'t>, usize)>,
     implementations: Vec<(Node<'t>, usize)>,
 }
 
@@ -570,6 +614,7 @@ impl<'a, 't> RustFile<'a, 't> {
             data_fields: HashMap::new(),
             reads: Vec::new(),
             uses: Vec::new(),
+            type_uses: Vec::new(),
             implementations: Vec::new(),
         }
     }
@@ -643,7 +688,8 @@ impl<'a, 't> RustFile<'a, 't> {
             let own = (last == name).then(|| self.read_target(name, &text, in_macro));
             let Some((target, unless_included)) = own.flatten() else {
                 // The resolver finds what another module, or a `use` of this one, gives.
-                if let Some(((module, original), unless_included)) = self.used_from(name, in_macro)
+                if let Some(((module, original), unless_included)) =
+                    self.used_from(name, in_macro, Space::Values)
                     && read_through.insert((scope, module.clone(), original.clone()))
                 {
                     self.out.push_edge(ExtractedEdge {
@@ -677,6 +723,8 @@ impl<'a, 't> RustFile<'a, 't> {
         for (item, of) in std::mem::take(&mut self.implementations) {
             self.implementation(item, of);
         }
+        // After the heritage clauses: a type a symbol names both ways has the edge of one.
+        self.write_type_uses();
         for declaration in std::mem::take(&mut self.uses) {
             self.use_given(declaration);
         }
@@ -1030,6 +1078,8 @@ impl<'a, 't> RustFile<'a, 't> {
             }
         } else if matches!(t, "identifier" | "scoped_identifier") && is_read(node) {
             self.reads.push((node, at.scope, false));
+        } else if is_type_use(node) {
+            self.type_uses.push((node, at.scope));
         }
         // An item is in scope in its whole module or block, before its declaration too: the
         // implementations come after the types they are for.
@@ -1161,7 +1211,7 @@ impl<'a, 't> RustFile<'a, 't> {
         }
         let prelude = match space {
             Space::Values => PRELUDE_VALUES,
-            Space::Types => PRELUDE_ENUMS,
+            Space::Types => PRELUDE_TYPES,
         };
         found
             .filter(|_| !prelude.contains(&name))
@@ -1235,7 +1285,7 @@ impl<'a, 't> RustFile<'a, 't> {
         };
         let (target, through, unless_included) = match found {
             Some((row, alone)) => (Some(row), None, alone),
-            None => match self.used_from(whole, false) {
+            None => match self.used_from(whole, false, Space::Values) {
                 Some((through, alone)) => (None, Some(through), alone),
                 None => (None, None, false),
             },
