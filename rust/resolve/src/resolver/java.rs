@@ -5,7 +5,81 @@
 //! shows (`JavaUse`); what other files declare is looked up here. At each scope a lookup finds one type,
 //! none, or that it is not known (`Answer`): only none goes on to the next scope.
 use super::*;
-use code_graph_extract::contract::JavaName;
+use code_graph_extract::contract::{JavaName, JavaScope};
+use code_graph_extract::java::builtins::{BUILTINS, Inherited};
+use std::cell::Cell;
+use std::hash::Hash;
+use std::rc::Rc;
+
+/// The types outside the repo whose members the language's own rules give, each with the kind of
+/// declaration that has them (`BUILTINS`): the class above every class (4.3.2), the two interfaces above
+/// every array type (10.8), whose members the language lists whole and which names none of theirs
+/// (10.7), and the interface above every annotation interface (9.6). What any other type outside the
+/// repo passes on is not known.
+const KNOWN_OUTSIDE: [(&str, &str); 4] = [
+    ("java.lang.Object", "class"),
+    ("java.lang.Cloneable", "interface"),
+    ("java.io.Serializable", "interface"),
+    ("java.lang.annotation.Annotation", "annotation"),
+];
+
+/// How many lookups may wait on one another: what a type is below may rest on what the type around it
+/// is below, and so on. Real code goes a few deep.
+const MAX_WAITING: usize = 64;
+
+/// A type that has types above it: one of the repo, or an anonymous class by its file and its place there.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Below {
+    Type(u64),
+    Anonymous(u64, usize),
+}
+
+/// The types right above one type: those of the repo, and what those the language knows pass on.
+#[derive(Default)]
+struct Above {
+    types: Vec<u64>,
+    given: Vec<&'static Inherited>,
+}
+
+/// A lookup of a member: the type, the member's name and what the name is.
+type Asked = (u64, String, JavaName);
+
+/// What the lookups through the types above a type found, each kept: many types share those above them.
+#[derive(Default)]
+pub(super) struct JavaLookups {
+    above: RefCell<HashMap<Below, Option<Rc<Above>>>>,
+    known: RefCell<HashMap<u64, bool>>,
+    members: RefCell<HashMap<Asked, Answer<u64>>>,
+    waiting: Cell<usize>,
+}
+
+/// Answers `asked` after everything it rests on, which `next` gives, with no recursion, so that a chain
+/// of any length is walked. `answer` is given what is known of each; one that rests on itself is `cut`.
+fn in_order<K: Copy + Eq + Hash, V: Clone>(
+    asked: K,
+    cut: V,
+    known: impl Fn(K) -> Option<V>,
+    next: impl Fn(K) -> Vec<K>,
+    answer: impl Fn(K) -> V,
+    keep: impl Fn(K, V),
+) -> V {
+    let mut open = HashSet::new();
+    let mut ahead = vec![(asked, false)];
+    while let Some((at, ready)) = ahead.pop() {
+        if known(at).is_some() {
+            continue;
+        }
+        if ready {
+            keep(at, answer(at));
+        } else if open.insert(at) {
+            ahead.push((at, true));
+            ahead.extend(next(at).into_iter().map(|k| (k, false)));
+        } else {
+            keep(at, cut.clone());
+        }
+    }
+    known(asked).unwrap_or(cut)
+}
 
 /// The types of the repo's packages: each top-level type (7.6) by its package and name, whichever
 /// file of the package declares it.
@@ -20,6 +94,8 @@ pub(super) struct JavaPackages {
     /// The folders of the Java files the graph does not read, by the type each is named for: such a
     /// file declares that type in the package its folders end in, as far as its path tells.
     unread: HashMap<String, Vec<String>>,
+    /// Every name a type of the repo declares a member type or a field by.
+    members: HashSet<String>,
 }
 
 impl JavaPackages {
@@ -44,6 +120,12 @@ impl JavaPackages {
             }
         }
         for c in candidates {
+            if read.contains_key(c.path.as_str())
+                && [labels::TYPE, labels::FIELD].contains(&c.kind.as_str())
+                && let Some((_, name)) = c.qualified_name.rsplit_once('.')
+            {
+                packages.members.insert(name.to_string());
+            }
             if let Some((package, _)) = read.get(c.path.as_str())
                 && c.kind == labels::TYPE
                 && c.reach.is_none()
@@ -85,57 +167,131 @@ impl Resolver {
     /// of its name, a constant or a method, that a type itself declares.
     pub(super) fn java_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
         let used = edge.java.as_deref()?;
-        // What a type around the name inherits by it is nearer than any import (6.4.1, 15.12.1).
-        let nearer: &[&str] = match used.is {
-            JavaName::Value => &[labels::FIELD, labels::TYPE],
-            JavaName::Type => &[labels::TYPE],
-            JavaName::Method => &[labels::METHOD],
+        let names = edge.key.as_deref()?;
+        let id = match used.is {
+            JavaName::Type => return self.java_type_used(from, names, used).ok()?,
+            JavaName::Constant => self.java_constant(from, names, used).ok()??,
+            JavaName::Value | JavaName::Method => {
+                let holder = self.java_type_used(from, names, used).ok()??;
+                if edge.call == Some(1) || edge.kind == VALUE_REFERENCE {
+                    sole(&self.own_methods(self.candidate(holder)?, &edge.dst_name))?
+                } else {
+                    let field = self.java_member(holder, &edge.dst_name, JavaName::Constant);
+                    field.ok()??
+                }
+            }
         };
-        let file = *self.modules.get(from)?;
-        if !used
-            .within
-            .iter()
-            .all(|&row| self.supertypes_lack(file + row as u64, &used.name, nearer))
-        {
-            return None;
-        }
-        let named = self
-            .java_type_used(from, edge.key.as_deref()?, used)
-            .ok()??;
-        if used.is == JavaName::Type {
-            return Some(named);
-        }
-        let holder = self.candidate(named)?;
         let called = edge.call == Some(1);
-        let id = if called || edge.kind == VALUE_REFERENCE {
-            sole(&self.own_methods(holder, &edge.dst_name))
-        } else {
-            self.own_field(holder, &edge.dst_name)
-        }?;
         let facts = self.candidate(id)?.java.as_ref()?;
         // A type's name calls no method but a static one (15.12.3).
         (facts.through_type == Some(1) && (!called || facts.is_static == Some(1))).then_some(id)
     }
 
-    /// The type a use names by its first name and the names of member types written after it.
+    /// The constant a simple expression name means (6.4.1, 6.5.6.1): one the nearest type around that
+    /// has the name inherits, else the one of the type `names` gives, which declares it in this file or
+    /// which a single static import names, else one an on-demand static import gives. A name two of the
+    /// last give would be an error (6.5.6.1), so one that does give it gives the one meant.
+    fn java_constant(&self, from: &str, names: &[String], used: &JavaUse) -> Answer<u64> {
+        let file = *self.modules.get(from).ok_or(NotKnown)?;
+        for scope in &used.within {
+            if let Some(id) = self.java_inherited(file, *scope, &used.name, used.is)? {
+                return Ok(Some(id));
+            }
+        }
+        for name in names {
+            let holder = self.java_type_at(from, name)?.ok_or(NotKnown)?;
+            if let Some(id) = self.java_member(holder, &used.name, used.is)? {
+                return Ok(Some(id));
+            }
+        }
+        let mut given = None;
+        for name in self.java_static_imports(from) {
+            let holder = self.java_type_at(from, name).unwrap_or(None);
+            let found = holder.map(|holder| self.java_member(holder, &used.name, used.is));
+            if let Some(Ok(Some(id))) = found
+                && self.java_reaches(from, id)? == Some(true)
+            {
+                if given.is_some_and(|known| known != id) {
+                    return Err(NotKnown);
+                }
+                given = Some(id);
+            }
+        }
+        Ok(given)
+    }
+
+    /// The canonical name of each type whose static members the file imports on demand.
+    fn java_static_imports(&self, from: &str) -> &[String] {
+        let file = self.modules.get(from).and_then(|&id| self.candidate(id));
+        let facts = file.and_then(|file| file.java.as_deref());
+        facts.map_or(&[], |facts| &facts.static_imports)
+    }
+
+    /// Whether a Java file the graph does not read, which no tool is given either, may declare a type
+    /// that the first name of `edge` means.
+    pub fn may_mean_unread(&self, edge: &ExtractedEdge) -> bool {
+        edge.java.is_some()
+            && edge.key.iter().flatten().any(|name| {
+                let (package, name) = name.rsplit_once('.').unwrap_or(("", name));
+                self.java_packages.unread(package, name).next().is_some()
+            })
+    }
+
+    /// The type a use names by its first name and the names of member types written after it. What a
+    /// type around the name inherits by it is nearer than any import (6.4.1, 15.12.1), and a variable of
+    /// the name comes before any type (6.4.2), wherever it is declared.
     fn java_type_used(&self, from: &str, names: &[String], used: &JavaUse) -> Answer<u64> {
-        let Some((mut at, members)) = self.java_first_type(from, names, used)? else {
+        let file = *self.modules.get(from).ok_or(NotKnown)?;
+        let lack = |is: JavaName| -> Result<(), NotKnown> {
+            for scope in &used.within {
+                if self.java_inherited(file, *scope, &used.name, is)?.is_some() {
+                    return Err(NotKnown);
+                }
+            }
+            Ok(())
+        };
+        let mut inherited = None;
+        match used.is {
+            JavaName::Method => lack(JavaName::Method)?,
+            JavaName::Constant => return Err(NotKnown),
+            JavaName::Value => {
+                lack(JavaName::Constant)?;
+                for name in self.java_static_imports(from) {
+                    let holder = self.java_type_at(from, name)?.ok_or(NotKnown)?;
+                    if self
+                        .java_member(holder, &used.name, JavaName::Constant)?
+                        .is_some()
+                    {
+                        return Err(NotKnown);
+                    }
+                }
+            }
+            JavaName::Type => {}
+        }
+        if used.is != JavaName::Method {
+            for scope in &used.within {
+                inherited = self.java_inherited(file, *scope, &used.name, JavaName::Type)?;
+                if inherited.is_some() {
+                    break;
+                }
+            }
+        }
+        let first = match inherited {
+            Some(id) => Some((id, used.members.as_slice())),
+            None => self.java_first_type(from, names, used)?,
+        };
+        let Some((mut at, members)) = first else {
             return Ok(None);
         };
         for member in members {
             // In an expression `Outer.Inner` is a field of the name before it is a member type (6.5.2).
-            let field_first = used.is == JavaName::Value;
-            let outer = self.candidate(at).ok_or(NotKnown)?;
-            if field_first
-                && (self
-                    .java_members(outer, member, labels::FIELD)
-                    .next()
-                    .is_some()
-                    || !self.supertypes_lack(at, member, &[labels::FIELD, labels::TYPE]))
+            if used.is == JavaName::Value
+                && self.java_member(at, member, JavaName::Constant)?.is_some()
             {
                 return Err(NotKnown);
             }
-            at = self.java_member_type(outer, member).ok_or(NotKnown)?;
+            let found = self.java_member(at, member, JavaName::Type)?;
+            at = found.ok_or(NotKnown)?;
         }
         Ok(Some(at))
     }
@@ -173,8 +329,8 @@ impl Resolver {
     }
 
     /// The type a name means by the canonical names it may have, in the order they are looked up
-    /// (6.4.1): the first when a type has it, else the one the on-demand imports give, which must be
-    /// public (7.5.2). None when no type of the repo has any of them. An import of the member types of
+    /// (6.4.1): the first when a type has it, else the one the on-demand imports give, of those the
+    /// file may use (7.5.2, 7.5.4). None when no type of the repo has any of them. An import of the member types of
     /// a type may give one that type inherits; but a name two of them give would be an error (6.5.5.1),
     /// so another that does give a type of the name gives the one meant.
     fn java_type_in_scope(&self, from: &str, names: &[String]) -> Answer<u64> {
@@ -187,14 +343,32 @@ impl Resolver {
         let mut given = None;
         let mut may_be_inherited = false;
         for name in on_demand {
-            if self.only_inherits(from, name) {
+            let found = match self.only_inherits(from, name) {
+                Some(holder) => {
+                    let member = name.rsplit_once('.').map_or("", |(_, member)| member);
+                    self.java_member(holder, member, JavaName::Type)
+                }
+                None => Ok(self.java_type_at(from, name)?),
+            };
+            let Ok(found) = found else {
                 may_be_inherited = true;
                 continue;
-            }
-            let Some(found) = self.java_type_at(from, name)? else {
+            };
+            let Some(found) = found else {
                 continue;
             };
-            if !self.is_public(found) || given.is_some_and(|known| known != found) {
+            // A static import gives no inner class (7.5.4).
+            let holder = name.rsplit_once('.').map_or("", |(holder, _)| holder);
+            let is_static = |c: &Candidate| c.java.as_ref().is_some_and(|f| f.is_static == Some(1));
+            let imports_static = self.java_static_imports(from).iter().any(|t| t == holder);
+            match self.java_reaches(from, found)? {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return Err(NotKnown),
+            }
+            if imports_static && !self.candidate(found).is_some_and(is_static)
+                || given.is_some_and(|known| known != found)
+            {
                 return Err(NotKnown);
             }
             given = Some(found);
@@ -205,17 +379,14 @@ impl Resolver {
         Ok(given)
     }
 
-    /// Whether the canonical name `name` is written as a member type of a type of the repo that
-    /// declares none of that name, so that it has one only by inheritance.
-    fn only_inherits(&self, from: &str, name: &str) -> bool {
-        let Some((holder, member)) = name.rsplit_once('.') else {
-            return false;
-        };
-        let holder = self.java_type_at(from, holder).ok().flatten();
-        holder.and_then(|id| self.candidate(id)).is_some_and(|c| {
-            c.java.as_ref().is_none_or(|facts| facts.broken != Some(1))
-                && self.java_members(c, member, labels::TYPE).next().is_none()
-        })
+    /// The type of the repo that the canonical name `name` is written as a member type of, when that
+    /// type declares none of that name, so that it has one only by inheritance.
+    fn only_inherits(&self, from: &str, name: &str) -> Option<u64> {
+        let (holder, member) = name.rsplit_once('.')?;
+        let holder = self.candidate(self.java_type_at(from, holder).ok().flatten()?)?;
+        let is_broken = holder.java.as_ref().is_some_and(|f| f.broken == Some(1));
+        let declares = self.java_members(holder, member, labels::TYPE).next();
+        (!is_broken && declares.is_none()).then_some(holder.id)
     }
 
     /// The type with the canonical name `name`. A member type that its outer type does not declare
@@ -292,51 +463,218 @@ impl Resolver {
         sole(&types)
     }
 
-    /// Whether a type and every type around it are public.
-    fn is_public(&self, id: u64) -> bool {
+    /// Whether code of the file `from` may use a declaration that no type around that code passes on,
+    /// by the access of the declaration and of every type around it (6.6.1). None for a protected one of
+    /// another package, which only a type below its own may use.
+    fn java_reaches(&self, from: &str, id: u64) -> Answer<bool> {
         let mut at = self.candidate(id);
-        while let Some(c) = at.filter(|c| c.kind == labels::TYPE) {
-            if c.java.as_ref().and_then(|facts| facts.public) != Some(1) {
-                return false;
+        while let Some(c) = at.filter(|c| c.kind != labels::FILE) {
+            let is_marked =
+                |mark: fn(&JavaFacts) -> Option<u32>| c.java.as_deref().and_then(mark) == Some(1);
+            let is_in_package = || self.java_package_of(&c.path) == self.java_package_of(from);
+            if !is_marked(|f| f.public) && (is_marked(|f| f.private) || !is_in_package()) {
+                return Ok((!is_marked(|f| f.protected)).then_some(false));
             }
             at = c.parent.and_then(|p| self.candidate(p));
         }
-        true
+        Ok(Some(true))
     }
 
-    /// Whether it is proven that the type `id` inherits no member named `name` of the `kinds`: each
-    /// type above it is one of the repo, none declares the name, and no syntax error hides what they,
-    /// or the type itself, may declare.
-    fn supertypes_lack(&self, id: u64, name: &str, kinds: &[&str]) -> bool {
-        let mut seen = HashSet::from([id]);
-        let mut ahead = vec![id];
-        while let Some(at) = ahead.pop() {
-            let Some(cls) = self.candidate(at) else {
-                return false;
-            };
-            let facts = cls.java.as_ref();
-            if facts.is_some_and(|facts| facts.broken == Some(1)) {
-                return false;
+    /// The types right above a type; None when one of them is outside the repo and not known, or is not
+    /// proven, or a syntax error may hide one. One that rests on itself, which no program compiles, is
+    /// not known either.
+    fn java_above(&self, below: Below) -> Option<Rc<Above>> {
+        if let Some(found) = self.java_lookups.above.borrow().get(&below) {
+            return found.clone();
+        }
+        let keep = |found: Option<Rc<Above>>| {
+            let mut above = self.java_lookups.above.borrow_mut();
+            above.insert(below, found.clone());
+            found
+        };
+        keep(None);
+        let waiting = &self.java_lookups.waiting;
+        if waiting.get() == MAX_WAITING {
+            return None;
+        }
+        waiting.set(waiting.get() + 1);
+        let found = self.find_above(below);
+        waiting.set(waiting.get() - 1);
+        keep(found.map(Rc::new))
+    }
+
+    fn find_above(&self, below: Below) -> Option<Above> {
+        let mut out = Above::default();
+        let (path, supertypes) = match below {
+            Below::Type(id) => {
+                let cls = self.candidate(id)?;
+                let facts = cls.java.as_deref();
+                if facts.is_some_and(|facts| facts.broken == Some(1)) {
+                    return None;
+                }
+                (&cls.path, facts.map_or(&[][..], |facts| &facts.supertypes))
             }
-            for (names, used) in facts.into_iter().flat_map(|facts| &facts.supertypes) {
-                let above = self.java_type_used(&cls.path, names, used);
-                let Some(above) = above.ok().flatten().and_then(|id| self.candidate(id)) else {
-                    return false;
-                };
-                let declares = |kind: &&str| match *kind {
-                    labels::METHOD => !self.own_methods(above, name).is_empty(),
-                    kind => self.java_members(above, name, kind).next().is_some(),
-                };
-                if kinds.iter().any(declares) {
-                    return false;
-                }
-                if seen.insert(above.id) {
-                    ahead.push(above.id);
-                }
+            Below::Anonymous(file, place) => {
+                let file = self.candidate(file)?;
+                let written = file.java.as_deref()?.anonymous.get(place)?;
+                (&file.path, std::slice::from_ref(written))
+            }
+        };
+        for (names, used) in supertypes {
+            match self.java_type_used(path, names, used).ok()? {
+                Some(id) => out.types.push(id),
+                None => out.given.push(known_outside(names, used)?),
             }
         }
-        true
+        Some(out)
     }
+
+    /// Whether every type above the type `id`, at any depth, is known.
+    fn java_knows_above(&self, id: u64) -> bool {
+        let known = &self.java_lookups.known;
+        in_order(
+            id,
+            false,
+            |at| known.borrow().get(&at).copied(),
+            |at| {
+                self.java_above(Below::Type(at))
+                    .map_or(Vec::new(), |a| a.types.clone())
+            },
+            |at| {
+                self.java_above(Below::Type(at)).is_some_and(|above| {
+                    let known = known.borrow();
+                    above.types.iter().all(|t| known.get(t) == Some(&true))
+                })
+            },
+            |at, value| {
+                known.borrow_mut().insert(at, value);
+            },
+        )
+    }
+
+    /// The member `name` of the type `id`, declared or inherited (8.2): `JavaName` says whether a type,
+    /// a field or a method is looked for. A field that is no constant, a name declared twice and a method
+    /// are not told apart: what they are is not known.
+    fn java_member(&self, id: u64, name: &str, is: JavaName) -> Answer<u64> {
+        if let Some(own) = self.java_own(id, name, is) {
+            return own;
+        }
+        // Most names are no member's anywhere in the repo: then only what is above the type matters.
+        if is != JavaName::Method && !self.java_packages.members.contains(name) {
+            let above = self.java_knows_above(id);
+            return if above { Ok(None) } else { Err(NotKnown) };
+        }
+        let members = &self.java_lookups.members;
+        let key = |at: u64| (at, name.to_string(), is);
+        in_order(
+            id,
+            Err(NotKnown),
+            |at| members.borrow().get(&key(at)).copied(),
+            |at| match self.java_own(at, name, is) {
+                Some(_) => Vec::new(),
+                None => self
+                    .java_above(Below::Type(at))
+                    .map_or(Vec::new(), |a| a.types.clone()),
+            },
+            |at| {
+                self.java_own(at, name, is).unwrap_or_else(|| {
+                    self.java_passed_on(Below::Type(at), name, is, |above| {
+                        let known = members.borrow().get(&key(above)).copied();
+                        known.unwrap_or(Err(NotKnown))
+                    })
+                })
+            },
+            |at, value| {
+                members.borrow_mut().insert(key(at), value);
+            },
+        )
+    }
+
+    /// What a type itself declares by a name; None when it declares none.
+    fn java_own(&self, id: u64, name: &str, is: JavaName) -> Option<Answer<u64>> {
+        let Some(cls) = self.candidate(id) else {
+            return Some(Err(NotKnown));
+        };
+        let found: Vec<u64> = match is {
+            JavaName::Method => self.own_methods(cls, name),
+            JavaName::Type => self.java_members(cls, name, labels::TYPE).collect(),
+            _ => self.java_members(cls, name, labels::FIELD).collect(),
+        };
+        let is_known = |id: u64| {
+            let facts = self.candidate(id).and_then(|c| c.java.as_deref());
+            is == JavaName::Type
+                || is == JavaName::Constant && facts.is_some_and(|f| f.through_type == Some(1))
+        };
+        match found[..] {
+            [] => None,
+            [one] if is_known(one) => Some(Ok(Some(one))),
+            _ => Some(Err(NotKnown)),
+        }
+    }
+
+    /// The member `name` that a type gets from those right above it, of each of which `member` says what
+    /// it has: one its access lets the type inherit (8.2, 8.3, 8.5), and the same one from each that has
+    /// one.
+    fn java_passed_on(
+        &self,
+        below: Below,
+        name: &str,
+        is: JavaName,
+        member: impl Fn(u64) -> Answer<u64>,
+    ) -> Answer<u64> {
+        let above = self.java_above(below).ok_or(NotKnown)?;
+        if above.given.iter().any(|given| given.has(name, is)) {
+            return Err(NotKnown);
+        }
+        let (Below::Type(id) | Below::Anonymous(id, _)) = below;
+        let package = self
+            .candidate(id)
+            .and_then(|c| self.java_package_of(&c.path));
+        let mut passed = None;
+        for &type_above in &above.types {
+            let Some(id) = member(type_above)? else {
+                continue;
+            };
+            let found = self.candidate(id).ok_or(NotKnown)?;
+            let facts = found.java.as_deref();
+            let is_marked = |mark: fn(&JavaFacts) -> Option<u32>| facts.and_then(mark) == Some(1);
+            if is_marked(|f| f.private)
+                || !is_marked(|f| f.public)
+                    && !is_marked(|f| f.protected)
+                    && self.java_package_of(&found.path) != package
+            {
+                continue;
+            }
+            if passed.is_some_and(|known| known != id) {
+                return Err(NotKnown);
+            }
+            passed = Some(id);
+        }
+        Ok(passed)
+    }
+
+    /// The member `name` that a type around a name, `scope` in the file `file`, inherits.
+    fn java_inherited(&self, file: u64, scope: JavaScope, name: &str, is: JavaName) -> Answer<u64> {
+        let below = match scope {
+            JavaScope::Type(row) => Below::Type(file + row as u64),
+            JavaScope::Anonymous { anonymous } => Below::Anonymous(file, anonymous),
+        };
+        self.java_passed_on(below, name, is, |above| self.java_member(above, name, is))
+    }
+}
+
+/// What a type outside the repo that the file names passes on, when the language's own rules give it
+/// (`KNOWN_OUTSIDE`): `names` and `used` are how the file names it, and none of the repo is meant.
+fn known_outside(names: &[String], used: &JavaUse) -> Option<&'static Inherited> {
+    let first = match names {
+        _ if used.java_lang == Some(1) => format!("java.lang.{}", used.name),
+        _ if used.package == Some(1) => used.name.clone(),
+        [imported] => imported.clone(),
+        _ => return None,
+    };
+    let name = [vec![first], used.members.clone()].concat().join(".");
+    let known = KNOWN_OUTSIDE.iter().find(|(known, _)| *known == name)?;
+    BUILTINS.inherited.get(known.1)
 }
 
 #[cfg(test)]
@@ -385,7 +723,7 @@ mod tests {
             key: Some(names.iter().map(|n| n.to_string()).collect()),
             java: Some(Box::new(JavaUse {
                 name: "NAME".to_string(),
-                within: within.to_vec(),
+                within: within.iter().map(|&row| JavaScope::Type(row)).collect(),
                 ..JavaUse::default()
             })),
             ..ExtractedEdge::default()
@@ -433,8 +771,10 @@ mod tests {
         assert_eq!(target(&[], false), None);
         assert_eq!(target(&["a.Up"], true), None);
         assert_eq!(target(&["lib.Far"], true), None);
-        // Types that are below one another, which no program compiles, end the lookup.
-        assert_eq!(target(&["a.Low"], true), Some(4));
+        // Of types that are below one another, which no program compiles, nothing is known.
+        assert_eq!(target(&["a.Low"], true), None);
+        // The language says what its own class above every class has.
+        assert_eq!(target(&["java.lang.Object"], true), Some(4));
     }
 
     /// The file whose `Two.NAME` is read in package `a`, which imports the types of `y` on demand:

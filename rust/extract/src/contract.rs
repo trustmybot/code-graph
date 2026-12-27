@@ -191,12 +191,26 @@ pub struct JavaFacts {
     /// read at its top level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsure: Vec<String>,
+    /// On the file's own row, the canonical name of each type whose static members it imports on
+    /// demand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_imports: Vec<String>,
+    /// On the file's own row, the type each anonymous class a creation of the file writes extends or
+    /// implements, as `supertypes` holds one; `JavaScope::Anonymous` names one by its place here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous: Vec<(Vec<String>, JavaUse)>,
     /// 1 on a type with a syntax error in its declaration: what it does not show it may still have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<u32>,
-    /// 1 on a type that is public.
+    /// 1 on a type or a constant that is public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<u32>,
+    /// 1 on one that is protected, and on one that is private; with none of the three, its package
+    /// alone sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<u32>,
     /// On a type, for each supertype it names, the canonical names its first name may have, in the
     /// order the language looks them up, none for one no lookup follows, and how it is written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,7 +219,7 @@ pub struct JavaFacts {
     /// the one of its name its type has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_type: Option<u32>,
-    /// 1 on such a method when it is static.
+    /// 1 on such a method when it is static, and on a member type that is.
     #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
     pub is_static: Option<u32>,
 }
@@ -299,12 +313,14 @@ pub struct ExtractedEdge {
 
 /// What a name written in a Java file is by where it stands (JLS 6.5.1), which says what else of
 /// the name would be nearer than a type or a static import of another file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JavaName {
-    /// An expression's, or what is before a `.` or a `::` in one: a field or a type.
+    /// What is before a `.` or a `::` in an expression: a variable or a type.
     #[default]
     Value,
+    /// An expression's simple name: a variable, here a constant.
+    Constant,
     /// A type's: the edge goes to that type, not to a member of it.
     Type,
     /// The simple name of a method called.
@@ -312,7 +328,7 @@ pub enum JavaName {
 }
 
 /// How a Java file names a type of another file, `Outer.Inner`, or a member of one,
-/// `Outer.Inner.NAME`, or `NAME` alone when a static import gives it.
+/// `Outer.Inner.NAME`, or `NAME` alone when a static import or a type above gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaUse {
     /// The first name written, `Outer`, or `NAME`, which a type around it may inherit a member by.
@@ -326,9 +342,22 @@ pub struct JavaUse {
     /// 1 when the first name may be a package's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<u32>,
-    /// The rows of the types around it that name a supertype.
+    /// 1 when `java.lang` has a type of the first name and no import of one type gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_lang: Option<u32>,
+    /// The types around it that have a supertype, from the innermost out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub within: Vec<usize>,
+    pub within: Vec<JavaScope>,
+}
+
+/// A type around a name that has a supertype, which may pass on a member of that name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JavaScope {
+    /// A type the file declares, by its row.
+    Type(usize),
+    /// An anonymous class, by its place in the file's `JavaFacts::anonymous`.
+    Anonymous { anonymous: usize },
 }
 
 /// One thing a Python module binds a name to (`Meaning`).

@@ -457,6 +457,7 @@ pub struct Resolver {
     /// The first name not proven that a lookup came to, for `possible`.
     open: RefCell<Option<NameAt>>,
     java_packages: java::JavaPackages,
+    java_lookups: java::JavaLookups,
     c_types: c_types::CTypes,
     rust_modules: ModuleTree,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
@@ -475,6 +476,7 @@ impl Resolver {
     ) -> Self {
         let go = GoPackages::new(&candidates, pending, config.go_modules(), tree_files);
         let mut resolver = Self {
+            java_lookups: java::JavaLookups::default(),
             java_packages: java::JavaPackages::new(&candidates, tree_files),
             c_types: c_types::CTypes::new(&exports, tree_files),
             candidates,
