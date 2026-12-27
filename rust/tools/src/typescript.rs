@@ -730,6 +730,8 @@ mod tests {
         assert!(answer_of(&json!({ "state": "elsewhere" })).is_err());
     }
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_read_is_answered_and_the_last_line_is_the_answer() {
         let dir = scratch("read");
@@ -793,6 +795,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn the_process_starts_in_its_scripts_folder_with_absolute_paths() {
         let dir = scratch("folder");
@@ -822,6 +826,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_process_that_exits_early_names_its_status_and_errors() {
         let dir = scratch("early");
@@ -833,6 +839,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_process_that_runs_past_its_time_is_stopped() {
         let dir = scratch("slow");
@@ -849,6 +857,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn an_error_and_an_unavailable_compiler_are_told_as_tool_ts_tells_them() {
         let dir = scratch("error");
@@ -871,14 +881,17 @@ mod tests {
     }
 
     /// What a run told the build, for an input of one call in each file named.
+    #[cfg(unix)]
     #[derive(Default)]
     struct Told(Vec<String>);
+    #[cfg(unix)]
     impl ToolSink for Told {
         fn note(&mut self, text: &str) {
             self.0.push(text.to_string());
         }
     }
 
+    #[cfg(unix)]
     fn answer_files(
         opened: &OpenedTypeScript,
         files: &[&str],
@@ -907,12 +920,16 @@ mod tests {
         (answered, told.0)
     }
 
+    #[cfg(unix)]
     const TOOL_ERROR: ToolAnswer = ToolAnswer::Unresolved {
         reason: Some(UnresolvedReason::ToolError),
         may: Vec::new(),
     };
+    #[cfg(unix)]
     const EXTERNAL: ToolAnswer = ToolAnswer::External { may: Vec::new() };
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn what_else_is_printed_is_no_answer() {
         let dir = scratch("printed");
@@ -938,6 +955,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_process_that_dies_on_a_file_is_run_again_without_its_calls() {
         let dir = scratch("dies");
@@ -970,6 +989,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // Unix only: `opened`'s process is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_process_that_keeps_failing_is_run_again_a_bounded_number_of_times() {
         let dir = scratch("keeps");

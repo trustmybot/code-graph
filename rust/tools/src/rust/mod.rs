@@ -1055,6 +1055,8 @@ mod tests {
         );
     }
 
+    // Unix only: it makes the exit status of a process a signal ended.
+    #[cfg(unix)]
     #[test]
     fn a_failure_reads_its_cause() {
         use std::os::unix::process::ExitStatusExt;
@@ -1079,6 +1081,8 @@ mod tests {
         assert_eq!(capped("é".repeat(600)).encode_utf16().count(), 500);
     }
 
+    // Unix only: a `Recorder` is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn rustc_is_asked_in_its_own_folder_with_no_state_folder_to_run_in() {
         let rustc = crate::spawn::recorder::Recorder::new("rustc", "echo 'rustc 1.92.0'");
@@ -1087,6 +1091,8 @@ mod tests {
         rustc.assert_started_in_own_folder(2);
     }
 
+    // Unix only: a `Recorder` is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_rustc_that_cannot_start_is_told_from_one_that_is_not_there() {
         let rustc = crate::spawn::recorder::Recorder::new("rustc-broken", "");
@@ -1135,10 +1141,13 @@ mod tests {
     }
 
     /// rustup's way to choose: the nearest `rust-toolchain` file, from the folder it starts in up.
+    #[cfg(unix)]
     const NEAREST_TOOLCHAIN: &str = r#"d=$PWD
 while [ ! -f "$d/rust-toolchain" ] && [ "$d" != "" ]; do d=${d%/*}; done
 v=$(cat "$d/rust-toolchain" 2>/dev/null || echo default)"#;
 
+    // Unix only: a `Recorder` is a script of `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn the_recorded_toolchain_is_the_one_the_run_uses() {
         let recorder = crate::spawn::recorder::Recorder::new;

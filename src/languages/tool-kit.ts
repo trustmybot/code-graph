@@ -17,13 +17,16 @@ export const TOOLS_FOLDER = "tools";
 /** The program's tools folder in a state folder. */
 export const toolsFolder = (stateDir: string): string => path.join(stateDir, TOOLS_FOLDER);
 
+/** The user's home folder as the environment names it: HOME, else on Windows USERPROFILE, which Node's os.homedir reads there. */
+export const homeFolder = (env: NodeJS.ProcessEnv, platform: string = process.platform): string | undefined => env.HOME || (platform === "win32" && env.USERPROFILE) || undefined;
+
 /**
  * The machine's places now: its PATH and the state folder of the program `program`
  * (programStateDir: STATE_DIR_ENV moves it only for the code-graph command, never another program's).
  */
 export function machinePlaces(env: NodeJS.ProcessEnv = process.env, program: string = PROGRAM_NAME): CopyPlaces {
-  const home = env.HOME ? { home: env.HOME } : {};
-  return { searchPath: env.PATH ?? "", stateDir: programStateDir(program, env), program, ...home };
+  const home = homeFolder(env);
+  return { searchPath: env.PATH ?? "", stateDir: programStateDir(program, env), program, ...(home ? { home } : {}) };
 }
 
 /** Whether a version, as numbers, is at or above the lowest, as numbers: a part not given is 0. */

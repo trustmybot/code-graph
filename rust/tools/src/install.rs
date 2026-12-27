@@ -724,7 +724,9 @@ mod tests {
     }
 
     /// A program tool code-graph installs, whose copy reports its version on standard output.
+    #[cfg(unix)]
     struct FakeProgram(ToolCopy);
+    #[cfg(unix)]
     impl LanguageTool for FakeProgram {
         fn name(&self) -> &str {
             "the fake program"

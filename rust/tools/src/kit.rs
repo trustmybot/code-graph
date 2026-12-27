@@ -191,13 +191,24 @@ pub(crate) fn variable<'a>(
     })
 }
 
+/// The user's home folder as the environment names it: `HOME`, else on Windows `USERPROFILE`, which
+/// Node's `os.homedir` reads there.
+fn home_folder(style: PathStyle, env: &HashMap<String, String>) -> Option<&String> {
+    let names: &[&str] = match style {
+        PathStyle::Posix => &["HOME"],
+        PathStyle::Windows => &["HOME", "USERPROFILE"],
+    };
+    let mut named = names.iter().filter_map(|name| variable(style, env, name));
+    named.find(|home| !home.is_empty())
+}
+
 /// The machine's places now: its PATH and the state folder of the program `program`.
 pub fn machine_places(env: &HashMap<String, String>, program: &str) -> CopyPlaces {
     CopyPlaces {
         search_path: variable(HERE, env, "PATH").cloned().unwrap_or_default(),
         state_dir: program_state_dir(program, env, platform()),
         program: Some(program.to_string()),
-        home: env.get("HOME").filter(|home| !home.is_empty()).cloned(),
+        home: home_folder(HERE, env).cloned(),
     }
 }
 
@@ -276,6 +287,8 @@ pub fn on_path(program: &str, folders: &[String]) -> Option<String> {
 mod tests {
     use super::*;
 
+    // Unix only: the paths it expects are written with `/`.
+    #[cfg(unix)]
     #[test]
     fn joins_as_node_does() {
         assert_eq!(join(&["/a/b", "tools"]), "/a/b/tools");
@@ -326,6 +339,25 @@ mod tests {
     }
 
     #[test]
+    fn the_home_folder_is_home_else_on_windows_the_users_profile() {
+        let read = |style, set: &[(&str, &str)]| {
+            let pairs = set.iter().map(|(k, v)| (k.to_string(), v.to_string()));
+            home_folder(style, &pairs.collect()).cloned()
+        };
+        let (home, profile) = (("HOME", "/h"), ("USERPROFILE", r"C:\Users\u"));
+        let (posix, windows) = (PathStyle::Posix, PathStyle::Windows);
+        assert_eq!(read(windows, &[profile]).as_deref(), Some(profile.1));
+        assert_eq!(
+            read(windows, &[("HOME", ""), profile]).as_deref(),
+            Some(profile.1)
+        );
+        assert_eq!(read(windows, &[home, profile]).as_deref(), Some(home.1));
+        assert_eq!(read(windows, &[]), None);
+        assert_eq!(read(posix, &[home, profile]).as_deref(), Some(home.1));
+        assert_eq!(read(posix, &[profile]), None);
+    }
+
+    #[test]
     fn versions_compare_by_number() {
         assert!(at_least(&version_numbers("11.0.2"), &version_numbers("11")));
         assert!(!at_least(&version_numbers("10.9"), &version_numbers("11")));
@@ -333,6 +365,8 @@ mod tests {
         assert_eq!(version_numbers("x.3"), vec![0, 3]);
     }
 
+    // Unix only: the paths it expects are written with `/`.
+    #[cfg(unix)]
     #[test]
     fn state_dir_follows_the_variable_only_for_code_graph() {
         let env: HashMap<String, String> = [

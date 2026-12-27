@@ -230,6 +230,8 @@ mod tests {
         );
     }
 
+    // Unix only: `/bin/tool` has no drive, and Windows separates a search path's folders with `;`.
+    #[cfg(unix)]
     #[test]
     fn a_relative_program_and_search_path_are_read_against_the_callers_folder() {
         let here = std::env::current_dir().unwrap();
@@ -242,6 +244,8 @@ mod tests {
         );
     }
 
+    // Unix only: it looks for `/bin/sh`.
+    #[cfg(unix)]
     #[test]
     fn a_bare_name_is_found_on_the_search_path_and_starts_in_its_own_folder() {
         assert_eq!(program_file("sh", "/nowhere:/bin"), "/bin/sh");

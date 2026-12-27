@@ -2538,6 +2538,7 @@ pub static TY_TOOL: LazyLock<TyTool> = LazyLock::new(|| TyTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::contract::NoSink;
 
     fn node(name: &str, start: u32, end: u32) -> ToolNode {

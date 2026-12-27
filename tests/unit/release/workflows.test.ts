@@ -62,6 +62,9 @@ const usesOf = (workflow: Workflow): string[] =>
 /** The command that installs rust/rust-toolchain.toml's pin with the runner's own rustup. */
 const INSTALL_RUST = "rustup show active-toolchain || rustup toolchain install";
 
+/** The command, before a checkout, that keeps git on Windows from writing CRLF line ends. */
+const KEEP_LINE_ENDS = "git config --global core.autocrlf false";
+
 /** The index of the job's step that installs the pinned Rust toolchain from rust/, -1 when it has none. */
 const rustInstall = (job: Job): number => job.steps.findIndex((step) => step.run === INSTALL_RUST && step["working-directory"] === "rust");
 
@@ -502,6 +505,13 @@ describe("build-packages.yml", () => {
     }
   });
 
+  test("the Windows package is built from files with the commit's own line ends: git is told so before the checkout", () => {
+    const lineEnds = stepRunning(build, KEEP_LINE_ENDS);
+    expect(lineEnds).toBeGreaterThanOrEqual(0);
+    expect(lineEnds).toBeLessThan(build.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")));
+    expect(build.steps[lineEnds]!.if).toBe("matrix.target == 'win32-x64-msvc'");
+  });
+
   test("uploads every package", () => {
     const upload = build.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")) as Step & { if?: string };
     expect(upload.if).toBeUndefined();
@@ -585,6 +595,7 @@ const SMOKE_TEST = 'bun scripts/smoke-package.ts "$TARGET"';
 describe("what each event runs, and where", () => {
   /** Every command that builds a package without running it: all that dev may do off plain Linux. */
   const BUILD_COMMANDS = [
+    KEEP_LINE_ENDS,
     INSTALL_RUST,
     "bun install --frozen-lockfile",
     'bun scripts/build-package.ts "$TARGET"',
