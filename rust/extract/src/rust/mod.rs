@@ -6,6 +6,7 @@
 mod conditions;
 pub mod keywords;
 mod macro_calls;
+pub mod manifest;
 mod paths;
 mod reads;
 mod test_marks;
@@ -80,6 +81,11 @@ const PRELUDE_VALUES: &[&str] = &[
     "size_of",
     "size_of_val",
 ];
+/// Whether the prelude gives the name to a type or a trait.
+pub fn is_prelude_type(name: &str) -> bool {
+    PRELUDE_TYPES.contains(&name)
+}
+
 /// The types and the traits it gives, the 2024 edition's included.
 const PRELUDE_TYPES: &[&str] = &[
     "Option",

@@ -19,8 +19,8 @@ use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
     ArgumentPlace, CNameIs, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts,
-    ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, UnfinishedPath, WHOLE_READ,
-    labels,
+    ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem, UnfinishedPath,
+    WHOLE_READ, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -290,7 +290,12 @@ fn exports_from(extraction: &Extraction, offset: usize) -> Vec<ExtractedExport> 
             target: Some(row), ..
         }
         | ExtractedExport::Item {
-            is: ModuleItem::Value(row),
+            is:
+                ModuleItem::Value(row)
+                | ModuleItem::Type {
+                    is: TypeItem::Declared(row),
+                    ..
+                },
             ..
         } = export
         {

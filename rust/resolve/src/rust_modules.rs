@@ -1,16 +1,20 @@
 //! The file a module of a Rust crate is written in (items/modules.html#module-source-filenames of
 //! the Rust Reference), read off the commit's files and their `mod` lines. Where a line looks for
 //! its file depends on whether the file it is in is a crate's root or a module, and Cargo.toml,
-//! which may name any file a root, is not read. So each file has a `Standing`, worked out once from
-//! every line that may declare it, and every question on roots, parents and children is read off
-//! it. It is worked out twice: from the lines that are written, for a name given again and the trait
+//! which may name any file a root, is read for the crates of the repo (`crates`) and not for that.
+//! So each file has a `Standing`, worked out once from every line that may declare it, and every
+//! question on roots, parents and children is read off it. It is worked out twice: from the lines that are written, for a name given again and the trait
 //! of an implementation, which fall back on a file's place where the lines prove nothing; and with
 //! the lines a macro may write besides, for a read of a value, which then has no edge.
+mod crates;
+mod types;
+
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use code_graph_extract::contract::{ExtractedExport, ModuleItem};
 
 use crate::posix;
+use crates::Crates;
 
 /// How the name of a Rust file ends.
 pub const RUST_FILE: &str = ".rs";
@@ -28,9 +32,11 @@ const TESTS: [&str; 2] = ["tests", "benches"];
 /// The function a binary starts at (crates-and-source-files.html#main-functions).
 const MAIN: &str = "main";
 /// The file that makes its folder a package's.
-const MANIFEST: &str = "Cargo.toml";
+pub const MANIFEST: &str = "Cargo.toml";
 /// The name a path gives the module it is written in.
 const OWN_MODULE: &str = "self";
+/// What stands before a crate's name in the path of a module of another crate, `::serde::de`.
+const ANOTHER_CRATE: &str = "";
 
 /// The two paths the module whose child modules are in `children` may be written at, when it is no
 /// crate's root.
@@ -195,6 +201,7 @@ struct Written {
     unread: HashMap<String, Vec<String>>,
     /// The folders of the packages.
     packages: HashSet<String>,
+    crates: Crates,
     macro_callers: Vec<MacroCaller>,
 }
 
@@ -219,12 +226,15 @@ pub(crate) struct ModuleTree {
 }
 
 impl ModuleTree {
-    /// `files` is every path of the commit, those the graph does not read included.
+    /// `files` is every path of the commit, those the graph does not read included, and `manifests`
+    /// the text of each Cargo.toml by its path.
     pub fn new(
         exports: &HashMap<String, Vec<ExtractedExport>>,
         files: impl IntoIterator<Item = String>,
+        manifests: &HashMap<String, String>,
     ) -> Self {
-        let written = Written::new(exports, files);
+        let mut written = Written::new(exports, files);
+        written.crates = Crates::new(manifests);
         let mut doubts = Doubts {
             by_name: HashSet::new(),
             by_path: written.placed.clone(),
@@ -296,6 +306,19 @@ impl ModuleTree {
     /// a parent, it is the one the file's place gives.
     pub fn module_at(&self, from: &str, path: &str) -> Option<String> {
         self.written.under(&self.by_lines).module_at(from, path)
+    }
+
+    /// The type `name` of the module at `path`, written in `from`, by its candidate's id; `path` may
+    /// start at another crate, `::a::b`. None when a step is not proven, and when a glob or a macro
+    /// of the module may give another.
+    pub fn type_of(&self, from: &str, path: &str, name: &str) -> Option<u64> {
+        self.written.under(&self.proven).type_of(from, path, name)
+    }
+
+    /// The same of a name written in the module `path` of `from` itself, `self` and its inline ones.
+    pub fn type_within(&self, from: &str, path: &str, name: &str) -> Option<u64> {
+        let reading = self.written.under(&self.proven);
+        reading.type_within(from, path, name)
     }
 
     /// The one function, tuple struct, `const` or `static` that `name` is in the module at `path`,
@@ -914,6 +937,10 @@ impl<'a> Reading<'a> {
                 let roots = self.roots(&asked.file)?.into_iter();
                 roots.map(|root| (root, Vec::new())).collect()
             }
+            ANOTHER_CRATE => {
+                let name = asked.ahead.pop()?;
+                vec![(self.library(&asked.file, &name)?, Vec::new())]
+            }
             _ => return self.item_step(asked, name, there),
         };
         let paths: Vec<Asked> = around
@@ -926,6 +953,19 @@ impl<'a> Reading<'a> {
             })
             .collect();
         (!paths.is_empty()).then_some(Reached::On(paths))
+    }
+
+    /// The root of the library that the crates of `file` name `name`.
+    fn library(&self, file: &str, name: &str) -> Option<String> {
+        let roots = self.roots(file)?;
+        let packages = roots.iter().map(|root| self.written.package_of(root));
+        let package = sole(packages.collect())?;
+        let written = self.written;
+        // Before the 2018 edition a `use` finds a crate only by a name of the root's.
+        if written.crates.starts_at_root(&package) {
+            return None;
+        }
+        written.crates.library(&package, name, &written.files)
     }
 
     /// The step to the item `name` of the module `asked` is at.
@@ -1060,7 +1100,7 @@ mod tests {
 
     use code_graph_extract::rust::extract_rust;
 
-    use super::ModuleTree;
+    use super::{MANIFEST, ModuleTree};
 
     #[test]
     fn a_module_is_found_by_its_place_in_the_crate() {
@@ -1119,7 +1159,7 @@ mod tests {
             (file.to_string(), given)
         });
         let names = files.iter().map(|(file, _)| file.to_string());
-        ModuleTree::new(&exports.collect(), names)
+        ModuleTree::new(&exports.collect(), names, &HashMap::new())
     }
 
     /// The files of the texts that only a test build has, by their path.
@@ -1293,7 +1333,7 @@ mod tests {
             (file.to_string(), given)
         });
         let names = ["src/lib.rs", "src/util.rs", "src/big.rs"].map(str::to_string);
-        let tree = ModuleTree::new(&exports.into_iter().collect(), names);
+        let tree = ModuleTree::new(&exports.into_iter().collect(), names, &HashMap::new());
         assert!(tree.only_in_tests().is_empty());
     }
 
@@ -1420,7 +1460,7 @@ mod tests {
             (file.to_string(), given.chain([own]).collect())
         });
         let names = files.iter().map(|(file, _)| file.to_string());
-        ModuleTree::new(&exports.collect(), names)
+        ModuleTree::new(&exports.collect(), names, &HashMap::new())
     }
 
     fn used(source: &str, original: &str) -> ModuleItem {
@@ -1558,6 +1598,8 @@ mod tests {
         let mut exports = HashMap::new();
         let mut targets = HashMap::new();
         let mut read = Vec::new();
+        let (manifests, files): (Vec<_>, Vec<_>) =
+            files.iter().partition(|(file, _)| file.ends_with(MANIFEST));
         for (index, &(file, text)) in files.iter().enumerate() {
             let id = |row: usize| index * 1000 + row;
             let Extraction {
@@ -1592,8 +1634,16 @@ mod tests {
                 (file, alone, e.target.map(id), module, name)
             }));
         }
+        let of_packages = manifests.iter().map(|(file, _)| file);
         let paths = files.iter().map(|(file, _)| file).chain(unread);
-        let tree = ModuleTree::new(&exports, paths.map(|file| file.to_string()));
+        let tree = ModuleTree::new(
+            &exports,
+            paths.chain(of_packages).map(|file| file.to_string()),
+            &manifests
+                .iter()
+                .map(|(file, text)| (file.to_string(), text.to_string()))
+                .collect(),
+        );
         let mut found = read
             .into_iter()
             .filter(|(file, alone, ..)| !(*alone && tree.is_included(file)))

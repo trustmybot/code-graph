@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS, JavaFacts,
-    JavaUse, LOADED, LOADED_VARIABLE, Meaning, RE_EXPORT, READS_FILE, RUNS, TYPE_USE,
+    BY_GLOB, ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS,
+    JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, RE_EXPORT, READS_FILE, RUNS, TYPE_USE,
     TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
@@ -541,7 +541,8 @@ impl Resolver {
             }
         }
         let files = resolver.file_set.union(tree_files).cloned();
-        resolver.rust_modules = ModuleTree::new(&resolver.exports, files);
+        let manifests = resolver.config.cargo_manifests();
+        resolver.rust_modules = ModuleTree::new(&resolver.exports, files, manifests);
         for Pending { from, edge } in pending {
             if edge.kind == "imports" {
                 let ImportTarget {
@@ -988,6 +989,19 @@ impl Resolver {
     fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
         let of_value = edge.bound.as_deref() == Some(TYPE_USE_OF_VALUE);
         let spec = edge.hint.as_deref();
+        if from.ends_with(RUST_FILE)
+            && let (Some(module), Some([name])) = (spec, edge.key.as_deref())
+        {
+            let by_glob = edge.bound.as_deref() == Some(BY_GLOB);
+            let found = if by_glob {
+                self.rust_modules.type_within(from, module, name)
+            } else {
+                self.rust_modules.type_of(from, module, name)
+            };
+            if by_glob || found.is_some() {
+                return Ok(found.filter(|id| self.candidate(*id).is_some()));
+            }
+        }
         let (Some(mut module), Some(path)) = (
             spec.and_then(|spec| self.module_file(from, spec)),
             edge.key.as_deref(),

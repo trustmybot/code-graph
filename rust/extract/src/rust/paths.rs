@@ -16,7 +16,8 @@ use super::{
     sole,
 };
 use crate::contract::{
-    ExtractedEdge, ExtractedExport, IMPLEMENTS, ModuleItem, RE_EXPORT, TYPE_USE, WHOLE_MODULE,
+    ExtractedEdge, ExtractedExport, IMPLEMENTS, ModuleItem, RE_EXPORT, Seen, TYPE_USE, TypeItem,
+    WHOLE_MODULE,
 };
 use crate::tree16::{self, Source16, ancestors, named, start, start_line};
 
@@ -26,6 +27,10 @@ const STEPS_MAX: usize = 8;
 const OWN_MODULE: &str = "self";
 /// The module around a module.
 const PARENT_MODULE: &str = "super";
+/// The names a path may start with that are no item's (paths.html#path-qualifiers).
+const KEYWORDS_OF_PATHS: [&str; 3] = ["crate", OWN_MODULE, PARENT_MODULE];
+/// The crates of the standard library.
+const STANDARD: [&str; 5] = ["std", "core", "alloc", "proc_macro", "test"];
 /// The visibility that gives an item to no other module (visibility-and-privacy.html).
 const PRIVATE: &str = "pub(self)";
 /// The function a binary starts at (crates-and-source-files.html#main-functions).
@@ -118,6 +123,24 @@ fn modules_around(node: Node<'_>, src: &Source16) -> Vec<String> {
         .collect();
     names.reverse();
     names
+}
+
+/// The modules that may name the item or what the `use` brings in (visibility-and-privacy.html).
+fn seen_by(item: Node<'_>, src: &Source16) -> Seen {
+    let written = named(item)
+        .into_iter()
+        .find(|c| c.kind() == "visibility_modifier");
+    let Some(written) = written else {
+        return Seen::Inside;
+    };
+    let text: String = src.text(written).split_whitespace().collect();
+    match text.as_str() {
+        "pub" => Seen::Everywhere,
+        "pub(crate)" | "crate" => Seen::InCrate,
+        "pub(super)" => Seen::Around,
+        PRIVATE => Seen::Inside,
+        _ => Seen::Unproven,
+    }
 }
 
 /// The folders the inline modules around `node` may stand for, as `modules_around` writes them, with
@@ -416,6 +439,7 @@ impl<'t> RustFile<'_, 't> {
             })
             .collect();
         let open = scope.open;
+        self.types_given(holder, around, proven);
         // Another file may give a name of the file's own module alone, by an `include!` of this one.
         let of_file = around.is_empty() && !open;
         let has_line = |lines: &[Node<'_>]| {
@@ -482,6 +506,188 @@ impl<'t> RustFile<'_, 't> {
         }
     }
 
+    /// What the module whose items `holder` holds has under each name among types, and the globs that may
+    /// give it more; `around` and `proven` as in `items_given`.
+    fn types_given(&mut self, holder: Node<'t>, around: &[String], proven: bool) {
+        let src = self.src;
+        let scope = &self.scopes[&holder.id()];
+        let mut names: Vec<(String, Vec<Binding<'t>>)> = scope
+            .types
+            .iter()
+            .filter(|(name, _)| *name != UNNAMED)
+            .map(|(name, bindings)| (name.clone(), bindings.clone()))
+            .collect();
+        names.sort_by(|a, b| a.0.cmp(&b.0));
+        let calls_macro = !scope.macros.is_empty();
+        let own = |name: &str, is: ModuleItem| ExtractedExport::Item {
+            module: around.join("::"),
+            name: name.to_string(),
+            is,
+        };
+        for (written, bindings) in names {
+            let name = plain(&written);
+            let found = module_among(&bindings, &name, true, src).filter(|_| proven);
+            let is = match found {
+                Some(Binding::Module(_)) => TypeItem::Module,
+                Some(Binding::Enum(item) | Binding::Trait(item) | Binding::Type(item)) => {
+                    let row = self.node_of.get(&item.id());
+                    row.map_or(TypeItem::Unproven, |row| TypeItem::Declared(*row))
+                }
+                Some(Binding::Used(declaration)) => self.type_brought(declaration, &name),
+                _ => TypeItem::Unproven,
+            };
+            let item = found.and_then(Binding::item);
+            self.out.export(own(
+                &name,
+                ModuleItem::Type {
+                    is,
+                    seen: item.map_or(Seen::Unproven, |item| seen_by(item, src)),
+                    some_builds: item.is_some_and(|item| is_conditional(item, src)),
+                },
+            ));
+        }
+        let mut globs = Vec::new();
+        for declaration in named(holder) {
+            if declaration.kind() != "use_declaration" {
+                continue;
+            }
+            for glob in used(declaration, src) {
+                if glob.name.is_none() {
+                    let path = self
+                        .path_brought(declaration, &glob.path)
+                        .filter(|_| proven);
+                    globs.push(ModuleItem::Glob {
+                        source: path.map(|path| path.join("::")),
+                        seen: seen_by(declaration, src),
+                        some_builds: is_conditional(declaration, src),
+                    });
+                }
+            }
+        }
+        if calls_macro {
+            globs.push(ModuleItem::Glob {
+                source: None,
+                seen: Seen::Everywhere,
+                some_builds: false,
+            });
+        }
+        for glob in globs {
+            self.out.export(own(OWN_MODULE, glob));
+        }
+    }
+
+    /// What the `use` `declaration` brings in as `name`.
+    fn type_brought(&mut self, declaration: Node<'t>, name: &str) -> TypeItem {
+        let brought = used(declaration, self.src)
+            .into_iter()
+            .find(|u| u.name.as_deref().map(plain).as_deref() == Some(name));
+        let path = brought.and_then(|u| self.path_brought(declaration, &u.path));
+        match path.as_deref().and_then(<[_]>::split_last) {
+            Some((original, _)) if original == OWN_MODULE => TypeItem::Module,
+            Some((original, source)) if !source.is_empty() => TypeItem::Used {
+                source: source.join("::"),
+                original: original.clone(),
+            },
+            _ => TypeItem::Unproven,
+        }
+    }
+
+    /// `used_path`, or the path from another crate where the first name is one's.
+    fn path_brought(&mut self, declaration: Node<'t>, path: &[String]) -> Option<Vec<String>> {
+        self.used_path(declaration, path, true)
+            .or_else(|| self.path_from_crate(declaration, path, 0))
+    }
+
+    /// The path written at `node` whose first name no scope declares and none may hold unwritten, so
+    /// that it is a crate's (names/preludes.html#extern-prelude): it then starts with an empty name.
+    /// In a `use`, a glob or a macro that gave the name too would make it ambiguous, an error.
+    pub(super) fn path_from_crate(
+        &mut self,
+        node: Node<'t>,
+        path: &[String],
+        steps: usize,
+    ) -> Option<Vec<String>> {
+        let first = path.first()?;
+        let is_no_crate_of_a_package =
+            KEYWORDS_OF_PATHS.contains(&first.as_str()) || STANDARD.contains(&first.as_str());
+        if is_no_crate_of_a_package || steps > STEPS_MAX {
+            return None;
+        }
+        let src = self.src;
+        let is_use = node.kind() == "use_declaration";
+        for holder in ancestors(node) {
+            let is_module = is_module_scope(holder);
+            if holder.kind() != "block" && !is_module {
+                continue;
+            }
+            let scope = self
+                .scopes
+                .entry(holder.id())
+                .or_insert_with(|| scope_of(holder, src));
+            // What a `use` brings in is not what its own path starts from.
+            let mut others = scope
+                .named(first, Space::Types)
+                .iter()
+                .filter(|b| !matches!(b, Binding::Used(d) if d.id() == node.id()));
+            match (others.next().copied(), others.next()) {
+                (None, _) if scope.open && !is_use => return None,
+                (None, _) => {}
+                (Some(found @ Binding::Used(declaration)), None)
+                    if !found.may_be_missing(node, src) =>
+                {
+                    let brought = used(declaration, src)
+                        .into_iter()
+                        .find(|u| u.name.as_deref().map(plain).as_ref() == Some(first))?;
+                    let own = match brought.path.split_last() {
+                        Some((last, module)) if last == OWN_MODULE => module,
+                        _ => brought.path.as_slice(),
+                    };
+                    let whole = [own, &path[1..]].concat();
+                    return self.path_from_crate(declaration, &whole, steps + 1);
+                }
+                _ => return None,
+            }
+            if is_module {
+                break;
+            }
+        }
+        Some(
+            iter::once(String::new())
+                .chain(path.iter().cloned())
+                .collect(),
+        )
+    }
+
+    /// The path of the module `node` is in, when a glob import there may give a name that no scope
+    /// around `node` declares and nothing nearer may hold.
+    pub(super) fn module_with_globs(&mut self, node: Node<'t>, name: &str) -> Option<String> {
+        let src = self.src;
+        for holder in ancestors(node) {
+            let is_module = is_module_scope(holder);
+            if holder.kind() != "block" && !is_module {
+                continue;
+            }
+            let scope = self
+                .scopes
+                .entry(holder.id())
+                .or_insert_with(|| scope_of(holder, src));
+            if !scope.named(name, Space::Types).is_empty() || (scope.open && !is_module) {
+                return None;
+            }
+            if is_module {
+                let is_local = ancestors(holder).any(|n| n.kind() == "block");
+                return (scope.glob && !is_local).then(|| {
+                    let around = modules_around(holder, src);
+                    iter::once(OWN_MODULE.to_string())
+                        .chain(around)
+                        .collect::<Vec<_>>()
+                        .join("::")
+                });
+            }
+        }
+        None
+    }
+
     /// A path written at `node`, from the file's own module or the crate's root. Its first name is
     /// looked up as a type's is: a module declared beside it, or what a `use` brings in. None when
     /// the scopes prove neither; `past_uses` as `module_among` reads it, which a value read alone asks,
@@ -494,7 +700,7 @@ impl<'t> RustFile<'_, 't> {
         steps: usize,
     ) -> Option<Vec<String>> {
         let first = path.first()?;
-        if ["crate", OWN_MODULE, PARENT_MODULE].contains(&first.as_str()) {
+        if KEYWORDS_OF_PATHS.contains(&first.as_str()) {
             return Some(from_own_module(path, modules_around(node, self.src)));
         }
         let src = self.src;
@@ -678,7 +884,7 @@ impl<'t> RustFile<'_, 't> {
 mod tests {
     use super::super::extract_rust;
     use crate::contract::{
-        ExtractedEdge, ExtractedExport, Extraction, IMPLEMENTS, ModuleItem, RE_EXPORT,
+        ExtractedEdge, ExtractedExport, Extraction, IMPLEMENTS, ModuleItem, RE_EXPORT, TypeItem,
     };
 
     #[test]
@@ -690,6 +896,10 @@ mod tests {
         let items: Vec<String> = exports
             .iter()
             .filter_map(|e| match e {
+                ExtractedExport::Item {
+                    is: ModuleItem::Type { .. } | ModuleItem::Glob { .. },
+                    ..
+                } => None,
                 ExtractedExport::Item { module, name, is } => Some(match is {
                     ModuleItem::Value(row) => {
                         format!("{module}/{name} = {}", symbols[*row].qualified_name)
@@ -725,6 +935,67 @@ mod tests {
                 "/shade = self::shade shade",
                 "/shade File",
                 "/whole = self::a self",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_module_has_one_entry_for_each_name_among_types_and_one_for_each_glob() {
+        let text = "mod a;\npub use a::One as Uno;\nuse a::{self as whole};\npub(crate) use a::*;\nuse serde::{de::*, Far};\nuse std::fmt::*;\nstruct Coin(u8);\n#[cfg(unix)]\npub(super) enum Os {}\n#[cfg(unix)]\npub struct Two;\n#[cfg(windows)]\npub struct Two;\npub trait Held {}\nmod color { pub(in crate::a) type Red = u8; fn far() {} make!(); }\nfn f() { struct Local; }\n";
+        let Extraction {
+            exports, symbols, ..
+        } = extract_rust("src/lib.rs", text).expect("parsed");
+        let items: Vec<String> = exports
+            .iter()
+            .filter_map(|e| {
+                let ExtractedExport::Item { module, name, is } = e else {
+                    return None;
+                };
+                let (is, seen, some_builds) = match is {
+                    ModuleItem::Type {
+                        is,
+                        seen,
+                        some_builds,
+                    } => {
+                        let is = match is {
+                            TypeItem::Declared(row) => symbols[*row].qualified_name.clone(),
+                            TypeItem::Used { source, original } => format!("{source} {original}"),
+                            other => format!("{other:?}"),
+                        };
+                        (is, seen, some_builds)
+                    }
+                    ModuleItem::Glob {
+                        source,
+                        seen,
+                        some_builds,
+                    } => (
+                        format!("{} *", source.as_deref().unwrap_or("?")),
+                        seen,
+                        some_builds,
+                    ),
+                    _ => return None,
+                };
+                let some = if *some_builds { " in some builds" } else { "" };
+                Some(format!("{module}/{name} = {is}, {seen:?}{some}"))
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                "/Coin = Coin, Inside",
+                "/Far = ::serde Far, Inside",
+                "/Held = Held, Everywhere",
+                "/Os = Os, Around in some builds",
+                "/Two = Unproven, Unproven",
+                "/Uno = self::a One, Everywhere",
+                "/a = Module, Inside",
+                "/color = Module, Inside",
+                "/whole = Module, Inside",
+                "/self = self::a *, InCrate",
+                "/self = ::serde::de *, Inside",
+                "/self = ? *, Inside",
+                "color/Red = color.Red, Unproven",
+                "color/self = ? *, Everywhere",
             ]
         );
     }

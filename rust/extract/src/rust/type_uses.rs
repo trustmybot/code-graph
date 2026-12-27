@@ -6,9 +6,9 @@ use std::collections::HashSet;
 
 use tree_sitter::Node;
 
-use super::paths::names_of;
+use super::paths::{names_of, used};
 use super::{Binding, IMPL_ITEM, RustFile, SELF_TYPE, Space, impl_self};
-use crate::contract::{ExtractedEdge, TYPE_USE};
+use crate::contract::{BY_GLOB, ExtractedEdge, TYPE_USE};
 use crate::tree16::start_line;
 
 /// The nodes whose field `name` is a name they declare, or an associated type's.
@@ -92,23 +92,52 @@ impl<'t> RustFile<'_, 't> {
             line: start_line(at),
             ..Default::default()
         };
+        let mut path = None;
+        let mut unless_included = false;
         if names.len() == 1 {
             let written = self.text(at);
-            let (found, alone) = self.lookup_used(at, &written, Space::Types, false)?;
-            if let Binding::Enum(item) | Binding::Trait(item) | Binding::Type(item) = found {
+            let Some((found, alone)) = self.lookup_used(at, &written, Space::Types, false) else {
                 return Some(ExtractedEdge {
-                    target: Some(*self.node_of.get(&item.id())?),
-                    unless_included: alone.then_some(1),
+                    hint: Some(self.module_with_globs(at, &written)?),
+                    key: Some(names),
+                    bound: Some(BY_GLOB.to_string()),
                     ..edge
                 });
+            };
+            unless_included = alone;
+            match found {
+                Binding::Enum(item) | Binding::Trait(item) | Binding::Type(item) => {
+                    return Some(ExtractedEdge {
+                        target: Some(*self.node_of.get(&item.id())?),
+                        unless_included: alone.then_some(1),
+                        ..edge
+                    });
+                }
+                Binding::Used(declaration) => path = Some((declaration, written)),
+                _ => return None,
             }
         }
-        let ((module, name), alone) = self.used_from(at, false, Space::Types)?;
+        let (module, name) = match self.used_from(at, false, Space::Types) {
+            Some((found, _)) => found,
+            None => {
+                let mut whole = match path {
+                    Some((declaration, written)) => {
+                        let brought = used(declaration, self.src)
+                            .into_iter()
+                            .find(|u| u.name.as_ref() == Some(&written))?;
+                        self.path_from_crate(declaration, &brought.path, 0)?
+                    }
+                    None => self.path_from_crate(at, &names, 0)?,
+                };
+                let name = whole.pop()?;
+                (whole.join("::"), name)
+            }
+        };
         Some(ExtractedEdge {
             dst_name: name.clone(),
             hint: Some(module),
             key: Some(vec![name]),
-            unless_included: alone.then_some(1),
+            unless_included: unless_included.then_some(1),
             ..edge
         })
     }

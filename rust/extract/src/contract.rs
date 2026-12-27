@@ -83,6 +83,9 @@ pub const PACKAGE_OPERAND: &str = "package-operand";
 /// The same, of `f` in `f[x]()`: a variable an element of which is called, and so read and not
 /// called, or a generic function, which is called and not read.
 pub const PACKAGE_ELEMENT: &str = "package-element";
+/// The `bound` of a use of a Rust type that only a glob import of the module it is written in may give:
+/// its `hint` is that module, and its `key` the name.
+pub const BY_GLOB: &str = "glob";
 /// The `bound` of a Go name, or of a member with the value it is of as its `hint`, that no rule of the
 /// file or the package proves, but which may name something at package level or a method: Go's type
 /// checker alone answers it.
@@ -604,9 +607,58 @@ pub enum ModuleItem {
     Conditional,
     /// The file may hold the `main` a binary starts at: an item, a glob or a macro gives it.
     Entry,
+    /// What the module has under the name among types (names/namespaces.html), one entry for each name
+    /// an item or a `use` gives there. `some_builds` when a build may leave that one out.
+    Type {
+        is: TypeItem,
+        seen: Seen,
+        some_builds: bool,
+    },
+    /// Under the name `self`: more names the module may have among types, those of the module `source`,
+    /// a path as in `Used`, by a glob import; None for what a macro in an item's place writes and for
+    /// a glob whose path nothing proves.
+    Glob {
+        source: Option<String>,
+        seen: Seen,
+        some_builds: bool,
+    },
     /// Under the name `self`: the module has a `mod` line, and a glob import or a macro in an item's
     /// place, which may give a name where the file of that line is left out.
     Open,
+}
+
+/// What a name of a Rust module is among types (`ModuleItem::Type`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypeItem {
+    /// A struct, an enum, a union, a type alias or a trait: its row in the file, and its candidate's
+    /// id once handed to the resolver.
+    Declared(usize),
+    /// What a `use` brings in, as in `ModuleItem::Used`; `source` starts with `::` and the crate's
+    /// name when it is another crate's.
+    Used {
+        source: String,
+        original: String,
+    },
+    Module,
+    /// More than one item, as `cfg` writes them, or one no rule follows.
+    Unproven,
+}
+
+/// The modules that may name an item of a Rust module (visibility-and-privacy.html).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Seen {
+    /// `pub`.
+    Everywhere,
+    /// `pub(crate)`.
+    InCrate,
+    /// `pub(super)`: the module around its own, and those in that one.
+    Around,
+    /// No visibility: its own module and those in it.
+    Inside,
+    /// `pub(in …)`, whose path is not followed.
+    Unproven,
 }
 
 /// One column of a table's shape (`ShapeColumn`).
