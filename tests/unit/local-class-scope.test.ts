@@ -9,6 +9,7 @@ import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { git } from "../lib/git.ts";
+import { jdkTest } from "../lib/jdk.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
 import { buildLayer, openGraphDb } from "../../src/index.ts";
 
@@ -26,12 +27,12 @@ afterEach(() => {
 
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
-/** Builds the files by name-based resolution and returns what each call on a line resolves to, as `name@line in path`. */
-async function edgesOf(files: Record<string, string>) {
+/** Builds the files, by name-based resolution unless told, and returns what each call on a line resolves to, as `name@line in path`. */
+async function edgesOf(files: Record<string, string>, strategy: "name-based" | "type-based" = "name-based") {
   const sha = commitFiles(project, { ".gitignore": RECORD_IGNORE, ...files });
   const db = openGraphDb(project, null);
   try {
-    await buildLayer(db, project, sha, "a", { force: true, strategy: "name-based" });
+    await buildLayer(db, project, sha, "a", { force: true, strategy });
     const rows = db
       .query(
         `SELECT e.dst_name AS name, s.path AS src_path, e.line AS line, d.qualified_name AS dst, d.start_line AS dst_start, d.path AS dst_path
@@ -162,8 +163,8 @@ describe("Python: a class declared in a function is named only in that function"
 });
 
 // Java's name-based resolution resolves a call only on a target the extractor proves (ExtractedEdge.target), and
-// a name a local class takes is proven nowhere in its file; these tests guard that no call outside
-// the method ever reaches the local class or its method, whatever the resolver offers.
+// a name a local class takes is proven for a creation alone; these tests guard that no call outside
+// the class's scope ever reaches it or its method, whatever the resolver offers.
 describe("Java: a local class is named only in the block around it", () => {
   const LOCAL = "X@5 in garden/Main.java";
   const LOCAL_M = "X.m@5 in garden/Main.java";
@@ -189,8 +190,8 @@ describe("Java: a local class is named only in the block around it", () => {
     });
     expect(edgeAt("garden/Main.java", "m", 11)).toBeNull();
     expect(edgeAt("garden/Main.java", "X", 12)).toBeNull();
-    // Inside the method an edge may only be to the local class itself.
-    expect([null, LOCAL]).toContain(edgeAt("garden/Main.java", "X", 6));
+    // Inside the method the creation is the local class's, and any other edge may only be to it too.
+    expect(edgeAt("garden/Main.java", "X", 6)).toBe(LOCAL);
     expect([null, LOCAL_M]).toContain(edgeAt("garden/Main.java", "m", 7));
   });
 
@@ -216,6 +217,63 @@ describe("Java: a local class is named only in the block around it", () => {
     });
     expect([null, "X.m@15 in garden/Main.java"]).toContain(edgeAt("garden/Main.java", "m", 10));
     expect([null, "X@15 in garden/Main.java"]).toContain(edgeAt("garden/Main.java", "X", 11));
-    expect([null, LOCAL]).toContain(edgeAt("garden/Main.java", "X", 6));
+    expect(edgeAt("garden/Main.java", "X", 6)).toBe(LOCAL);
+  });
+
+  const SCOPES = lines(
+    "package garden;", //                             1
+    "", //                                            2
+    "class Main {", //                                3
+    "  static class Y { }", //                        4
+    "  Main() {", //                                  5
+    "    new X();", //                                6: before the local X, the top-level one
+    "    class X { X again() { return new X(); } }", // 7: its own scope holds its declaration
+    "    { new X(); }", //                            8
+    "    Runnable r = () -> new X();", //             9
+    "    class Y { }", //                             10
+    "    new Y();", //                                11: nearer than the member type
+    "  }", //                                         12
+    "  void f(int n) {", //                           13
+    "    { class X { } }", //                         14
+    "    new X();", //                                15: that block has ended
+    "    new Y();", //                                16: the member type
+    "    switch (n) {", //                            17
+    "      case 1: class X { } new X(); break;", //   18
+    "      default: new X();", //                     19: another group of the switch
+    "    }", //                                       20
+    "  }", //                                         21
+    "  <X> void g() { new X(); }", //                 22: a type parameter
+    "  void h() {", //                                23
+    "    class X { }", //                             24
+    "    new Object() { void k() { new X(); } };", // 25: what the anonymous class is below may have an X
+    "    class Low extends far.Base { void k() { new X(); } }", // 26: so may far.Base
+    "    class Z { class X { } void k() { new X(); } }", // 27: Z's own member type
+    "  }", //                                         28
+    "}", //                                           29
+    "class X { }", //                                 30
+  );
+
+  test("a creation is of the class whose scope it is in: from its declaration to the end of its block (JLS 6.3)", async () => {
+    const edgeAt = await edgesOf({ "garden/Main.java": SCOPES });
+    const created = (name: string, line: number) => edgeAt("garden/Main.java", name, line)?.replace(" in garden/Main.java", "") ?? null;
+    expect([6, 7, 8, 9, 15, 18, 19, 22, 25, 26].map((line) => [line, created("X", line)])).toEqual([
+      [6, "X@30"],
+      [7, "X@7"],
+      [8, "X@7"],
+      [9, "X@7"],
+      [15, "X@30"],
+      [18, "X@18"],
+      [19, "X@30"],
+      [22, null],
+      [25, null],
+      [26, null],
+    ]);
+    expect([created("Y", 11), created("Y", 16), created("X", 27)]).toEqual(["Y@10", "Main.Y@4", "Z.X@27"]);
+  });
+
+  jdkTest("javac says the same, and proves what an anonymous class and a missing superclass leave open where it can", async () => {
+    const edgeAt = await edgesOf({ "garden/Main.java": SCOPES }, "type-based");
+    const created = (name: string, line: number) => edgeAt("garden/Main.java", name, line)?.replace(" in garden/Main.java", "") ?? null;
+    expect([6, 7, 8, 9, 15, 18, 19, 22, 25, 26].map((line) => created("X", line))).toEqual(["X@30", "X@7", "X@7", "X@7", "X@30", "X@18", "X@30", null, "X@24", null]);
   });
 });

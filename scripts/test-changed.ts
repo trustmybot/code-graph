@@ -73,7 +73,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go-type-uses", "go", "go-fields", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages"],
   "rust/extract/src/html": ["selector-links"],
-  "rust/extract/src/java": ["java-type-uses", "java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
+  "rust/extract/src/java": ["java-type-uses", "local-class-scope", "java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
   "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "python-type-uses", "native/python", "dead-languages"],
   "rust/extract/src/python/flow": ["python-bindings", "python-possible-bindings", "native/python"],
