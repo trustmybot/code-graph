@@ -2,8 +2,9 @@
 // source-file mode. It asks javac, through the JDK's compiler API (javax.tools and com.sun.source),
 // which declaration each call of the repo names; it does not imitate javac. It uses only the JDK.
 //
-// Usage: java javac_links.java <folder> <empty folder> <mark>. It reads every .java file under the
-// folder, a copy made for the run, which it may write to, and writes one JSON value a line, each line
+// Usage: java javac_links.java <folder> <empty folder> [<left out>] <mark>. It reads every .java file
+// under the folder, a copy made for the run, which it may write to, and those under <left out>, which
+// javac is not given ("A file left out", below), and writes one JSON value a line, each line
 // starting with <mark>, so that nothing else printed there, as by a JVM option such as -Xlog:gc, is
 // taken for an answer:
 //
@@ -75,6 +76,17 @@
 //   which may import an overload of it (6.4.1, 15.12.1);
 // - two files declare the same class (7.6): every call in either file, and every call that names a
 //   member of it.
+// A file left out: javac is not given a file code-graph does not parse, one nested too deeply or too
+// large, and answers a name that means a type of it with another type of that name, or a call with
+// another overload. So what such a file declares is read from its words (LeftOut), and after javac's
+// answer a call or a name is unresolved too when that answer may rest on what the file declares:
+// - a simple name of a type or a variable whose nearest declaration may be the file's (6.4.1), and
+//   every type javac took for one of the file's, wherever it is an expression's type;
+// - another method of the name, with as many parameters, that takes a type of the file and may take
+//   the arguments (15.12.2), and what is chosen by the type of such a call, or of a lambda's
+//   parameter or a `var` that has its type from one;
+// - a type the file declares too (7.6), but for a call from the source root of the one javac reads.
+// With no file left out, none of this is asked.
 // A declaration the language makes and no file writes, such as an enum's values() (8.9.3) or a
 // record's accessor (8.10.3), are unresolved too. An anonymous class has no name, so its creation
 // resolves to the class it extends, or the one interface it implements (15.9.5).
@@ -92,9 +104,14 @@ import com.sun.source.tree.AnnotatedTypeTree;
 import com.sun.source.tree.BlockTree;
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.ConditionalExpressionTree;
+import com.sun.source.tree.EnhancedForLoopTree;
+import com.sun.source.tree.ExpressionStatementTree;
 import com.sun.source.tree.ExpressionTree;
 import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.ImportTree;
+import com.sun.source.tree.InstanceOfTree;
+import com.sun.source.tree.LambdaExpressionTree;
 import com.sun.source.tree.LiteralTree;
 import com.sun.source.tree.MemberReferenceTree;
 import com.sun.source.tree.MemberSelectTree;
@@ -102,8 +119,10 @@ import com.sun.source.tree.MethodInvocationTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParameterizedTypeTree;
+import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.PrimitiveTypeTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.TypeCastTree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
@@ -131,7 +150,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import javax.lang.model.element.Element;
@@ -174,13 +195,103 @@ public final class javac_links {
   static final PrintStream OUT = System.out;
 
   public static void main(String[] args) throws Exception {
-    mark = args[2];
+    mark = args[args.length - 1];
     try {
       run(args);
     } catch (Throwable t) {
       giveUp(errorText(t));
     }
   }
+
+  /**
+   * What the files javac is not given declare, by their words: no tree is made of a text that may be
+   * nested without end. A name more than they declare costs an answer, never makes a wrong one.
+   */
+  static final class LeftOut {
+    /** The simple name of every type they declare, at any depth. */
+    final Set<String> types = new HashSet<>();
+    /** The canonical name of each of their top-level types. */
+    final Set<String> topLevel = new HashSet<>();
+    /** Every name written right in a type's body, outside parentheses: its members' names are among them. */
+    final Set<String> members = new HashSet<>();
+    /** Every name written between a type's name and its body: those of the types above it are among them. */
+    final Set<String> above = new HashSet<>();
+
+    void read(String text) {
+      List<String> words = words(text);
+      String pkg = "";
+      // For each open brace, whether it opens a type's body.
+      List<Boolean> open = new ArrayList<>();
+      boolean typeNamed = false;
+      int parentheses = 0;
+      for (int i = 0; i < words.size(); i++) {
+        String word = words.get(i);
+        String before = i == 0 ? "" : words.get(i - 1);
+        String after = i + 1 == words.size() ? "" : words.get(i + 1);
+        if (typeNamed) above.add(word);
+        if (word.equals("(")) parentheses++;
+        else if (word.equals(")")) parentheses--;
+        else if (word.equals("{")) {
+          open.add(typeNamed);
+          typeNamed = false;
+        } else if (word.equals("}")) {
+          if (!open.isEmpty()) open.remove(open.size() - 1);
+        } else if (word.equals("package") && open.isEmpty() && pkg.isEmpty()) {
+          StringBuilder name = new StringBuilder();
+          while (++i < words.size() && !words.get(i).equals(";")) name.append(words.get(i));
+          pkg = name.append('.').toString();
+        } else if (Character.isJavaIdentifierStart(word.charAt(0))) {
+          boolean isType = !before.equals(".") && (word.equals("class") || word.equals("interface") || word.equals("enum"));
+          boolean isRecord = word.equals("record") && i + 2 < words.size() && (words.get(i + 2).equals("(") || words.get(i + 2).equals("<"));
+          if ((isType || isRecord) && !after.isEmpty() && Character.isJavaIdentifierStart(after.charAt(0))) {
+            typeNamed = true;
+            types.add(after);
+            if (open.isEmpty()) topLevel.add(pkg + after);
+          }
+          if (!open.isEmpty() && open.get(open.size() - 1) && parentheses == 0) members.add(word);
+        }
+      }
+    }
+
+    /** The names, keywords and punctuation of a text, without its comments, strings and characters (JLS 3.5). */
+    static List<String> words(String text) {
+      List<String> out = new ArrayList<>();
+      int length = text.length();
+      for (int i = 0; i < length; ) {
+        char c = text.charAt(i);
+        if (text.startsWith("//", i)) {
+          while (i < length && text.charAt(i) != '\n' && text.charAt(i) != '\r') i++;
+        } else if (text.startsWith("/*", i)) {
+          int end = text.indexOf("*/", i + 2);
+          i = end < 0 ? length : end + 2;
+        } else if (c == '"' || c == '\'') {
+          String quote = text.startsWith("\"\"\"", i) ? "\"\"\"" : String.valueOf(c);
+          i += quote.length();
+          while (i < length && !text.startsWith(quote, i)) i += text.charAt(i) == '\\' ? 2 : 1;
+          i += quote.length();
+        } else if (Character.isJavaIdentifierPart(c)) {
+          int start = i;
+          while (i < length && Character.isJavaIdentifierPart(text.charAt(i))) i++;
+          out.add(text.substring(start, i));
+        } else {
+          if (!Character.isWhitespace(c)) out.add(String.valueOf(c));
+          i++;
+        }
+      }
+      return out;
+    }
+
+    /** Whether a type javac cannot find may be one of theirs, by the names it is written with. */
+    boolean mayDeclare(TypeMirror missing) {
+      for (String part : missing.toString().split("[^\\p{javaJavaIdentifierPart}]+")) if (types.contains(part)) return true;
+      return false;
+    }
+  }
+
+  /** What the files left out declare; null when none is. */
+  static LeftOut leftOut;
+  /** The types javac took a name for that may mean one of a file left out. */
+  static final Set<Element> mistaken = new HashSet<>();
 
   static void giveUp(String why) {
     write("{\"failed\":" + quote(why) + "}");
@@ -383,15 +494,17 @@ public final class javac_links {
     return text.toString();
   }
 
-  /** Whether a type as written can be a constant variable's (JLS 4.12.4): a primitive one, or one named String. */
+  /** Whether a type as written can be a constant variable's (JLS 4.12.4): a primitive one, or one named String, or `var`, which javac reports and types all the same. */
   static boolean canBeConstant(Tree type) {
+    // How a JDK's javac gives `var` as a tree varies.
+    if (type == null || type.toString().equals("var")) return true;
     if (type instanceof AnnotatedTypeTree) return canBeConstant(((AnnotatedTypeTree) type).getUnderlyingType());
     if (type instanceof MemberSelectTree) return ((MemberSelectTree) type).getIdentifier().contentEquals("String");
     return type instanceof PrimitiveTypeTree || type instanceof IdentifierTree && ((IdentifierTree) type).getName().contentEquals("String");
   }
 
-  /** The syntax errors of a file's text, each as its place and what is wrong there. */
-  static Set<String> syntaxErrors(JavaCompiler compiler, List<String> options, JavaFileObject file, String text) throws IOException {
+  /** The syntax errors of a file's text: what is wrong, and each place where it is. */
+  static Map<String, List<String>> syntaxErrors(JavaCompiler compiler, List<String> options, JavaFileObject file, String text) throws IOException {
     DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
     JavaFileObject source = new SimpleJavaFileObject(file.toUri(), JavaFileObject.Kind.SOURCE) {
       @Override
@@ -400,9 +513,11 @@ public final class javac_links {
       }
     };
     ((JavacTask) compiler.getTask(null, null, diags, options, null, List.of(source))).parse();
-    Set<String> errors = new LinkedHashSet<>();
+    Map<String, List<String>> errors = new LinkedHashMap<>();
     for (Diagnostic<? extends JavaFileObject> d : diags.getDiagnostics()) {
-      if (d.getKind() == Diagnostic.Kind.ERROR) errors.add(d.getLineNumber() + ":" + d.getColumnNumber() + ": " + d.getMessage(Locale.ROOT).lines().findFirst().orElse(""));
+      if (d.getKind() != Diagnostic.Kind.ERROR) continue;
+      String what = d.getMessage(Locale.ROOT).lines().findFirst().orElse("");
+      errors.computeIfAbsent(what, k -> new ArrayList<>()).add(d.getLineNumber() + ":" + d.getColumnNumber() + ": " + what);
     }
     return errors;
   }
@@ -410,6 +525,12 @@ public final class javac_links {
   static void run(String[] args) throws Exception {
     Path root = Paths.get(args[0]).toAbsolutePath().normalize();
     String classPath = Paths.get(args[1]).toAbsolutePath().normalize().toString();
+    if (args.length > 3) {
+      leftOut = new LeftOut();
+      try (Stream<Path> walk = Files.walk(Paths.get(args[2]))) {
+        for (Path file : walk.filter(Files::isRegularFile).collect(Collectors.toList())) leftOut.read(new String(Files.readAllBytes(file), StandardCharsets.UTF_8));
+      }
+    }
     List<Path> paths;
     try (Stream<Path> walk = Files.walk(root)) {
       paths = walk.filter(p -> p.toString().endsWith(SOURCE) && !p.getFileName().toString().equals(MODULE_DECLARATION) && Files.isRegularFile(p)).sorted().collect(Collectors.toList());
@@ -472,7 +593,14 @@ public final class javac_links {
       Progress progress = new Progress();
       task.addTaskListener(progress);
       units = new ArrayList<>();
-      for (CompilationUnitTree cu : task.parse()) units.add(cu);
+      try {
+        for (CompilationUnitTree cu : task.parse()) units.add(cu);
+      } catch (Throwable t) {
+        rethrowFatal(t);
+        // A file parsed before may be too deep now: how much stack javac takes varies as it runs.
+        if (progress.threwAt(TaskEvent.Kind.PARSE)) giveUpAt(root, Paths.get(progress.started.toUri()).normalize(), errorText(t));
+        throw t;
+      }
       if (!naming) {
         if (analysedWhole(task, progress)) break;
         fm.close();
@@ -490,9 +618,10 @@ public final class javac_links {
         try {
           JavaFileObject source = cu.getSourceFile();
           String text = withoutBodies(cu, at);
-          Set<String> made = syntaxErrors(compiler, options, source, text);
-          if (!made.isEmpty()) made.removeAll(syntaxErrors(compiler, options, source, source.getCharContent(true).toString()));
-          if (!made.isEmpty()) giveUpAt(root, file, "a syntax error without its bodies, at " + made.iterator().next());
+          Map<String, List<String>> made = syntaxErrors(compiler, options, source, text);
+          // An error of the file's own may be at another place beside text taken out: only more of one kind is new.
+          if (!made.isEmpty()) syntaxErrors(compiler, options, source, source.getCharContent(true).toString()).forEach((what, places) -> made.computeIfPresent(what, (k, now) -> now.size() <= places.size() ? null : now));
+          if (!made.isEmpty()) giveUpAt(root, file, "a syntax error without its bodies, at " + made.values().iterator().next().get(0));
           Files.write(file, text.getBytes(StandardCharsets.UTF_8));
         } catch (Throwable t) {
           rethrowFatal(t);
@@ -537,6 +666,7 @@ public final class javac_links {
     });
 
     Answerer answerer = new Answerer(root, trees, types, task.getElements(), sp, twice);
+    if (leftOut != null) answerer.findMistaken(units, cu -> errors.getOrDefault(relative(root, cu.getSourceFile()), List.of()));
     for (CompilationUnitTree cu : units) {
       try {
         answerer.collectOverriders(cu);
@@ -552,6 +682,7 @@ public final class javac_links {
       String line;
       try {
         List<long[]> fileErrors = errors.getOrDefault(file, List.of());
+        answerer.asked = Answerer.sourceRoot(cu);
         String wholeFile = topLevel.get(cu).stream().anyMatch(twice::contains) ? "two files declare a class this file declares" : answerer.taintedBy(cu, fileErrors);
         boolean staticImportFailed = cu.getImports().stream().anyMatch(i -> i.isStatic() && overlaps(sp, cu, i, fileErrors));
         line = "\"calls\":[" + String.join(",", answerer.calls(cu, file, fileErrors, wholeFile, staticImportFailed)) + "]";
@@ -576,12 +707,16 @@ public final class javac_links {
   }
 
   static final class Answerer {
+    /** Why a call is unresolved when javac's answer may rest on what a file left out declares. */
+    static final String LEFT_OUT = "a file javac is not given may declare what it names";
     final Path root;
     final Trees trees;
     final Types types;
     final Elements elements;
     final SourcePositions sp;
     final Set<String> twice;
+    /** The source root of the file answered for. */
+    Path asked;
     final Map<Element, Boolean> supertypeError = new HashMap<>();
     /** By name, each method a type of the repo declares that may override another: an instance method with a body, not private. */
     final Map<String, List<ExecutableElement>> overriders = new HashMap<>();
@@ -593,6 +728,370 @@ public final class javac_links {
       this.elements = elements;
       this.sp = sp;
       this.twice = twice;
+    }
+
+    /** The names in the files that may mean what a file left out declares, where javac found something else. */
+    final Set<Tree> mistakenNames = Collections.newSetFromMap(new IdentityHashMap<>());
+    /** Each variable whose type no text writes, a `var` or a lambda's parameter, by where it is declared. */
+    final Map<Element, TreePath> untyped = new HashMap<>();
+    final Map<Element, Boolean> belowLeftOut = new HashMap<>();
+    final Map<Tree, Boolean> doubtfulChoices = new IdentityHashMap<>();
+    final Map<Element, Map<String, List<ExecutableElement>>> methodsOf = new HashMap<>();
+
+    /** Finds the names javac took for something else than what a file left out may declare, and the types it took them for. */
+    void findMistaken(List<CompilationUnitTree> units, Function<CompilationUnitTree, List<long[]>> errorsOf) throws IOException {
+      for (CompilationUnitTree cu : units) {
+        String text = cu.getSourceFile().getCharContent(true).toString();
+        new TreePathScanner<Void, Void>() {
+          @Override
+          public Void visitClass(ClassTree t, Void v) {
+            // A type left out also has what it inherits from a type of the repo above it.
+            Element e = leftOut.above.contains(t.getSimpleName().toString()) ? trees.getElement(getCurrentPath()) : null;
+            if (e instanceof TypeElement) for (Element member : elements.getAllMembers((TypeElement) e)) (member instanceof TypeElement ? leftOut.types : leftOut.members).add(member.getSimpleName().toString());
+            return super.visitClass(t, v);
+          }
+
+          @Override
+          public Void visitVariable(VariableTree t, Void v) {
+            long start = sp.getStartPosition(cu, t), end = sp.getEndPosition(cu, t);
+            String written = start < 0 || end < start ? "" : text.substring((int) start, (int) end);
+            String name = t.getName().toString();
+            boolean isBare = getCurrentPath().getParentPath().getLeaf() instanceof LambdaExpressionTree && written.equals(name);
+            Element e = isBare || Pattern.compile("\\bvar\\s+" + Pattern.quote(name) + "\\b").matcher(written).find() ? trees.getElement(getCurrentPath()) : null;
+            if (e != null) untyped.put(e, getCurrentPath());
+            return super.visitVariable(t, v);
+          }
+        }.scan(cu, null);
+      }
+      // A type below a mistaken one may inherit what hides a name in it: read again until no more is found.
+      for (int found = -1; found != mistakenNames.size(); ) {
+        found = mistakenNames.size();
+        belowLeftOut.clear();
+        for (CompilationUnitTree cu : units) {
+          List<long[]> fileErrors = errorsOf.apply(cu);
+          new TreePathScanner<Void, Void>() {
+            @Override
+            public Void visitImport(ImportTree t, Void v) {
+              return null;
+            }
+
+            @Override
+            public Void visitIdentifier(IdentifierTree t, Void v) {
+              Element e = trees.getElement(getCurrentPath());
+              if (!mistakenNames.contains(t) && mayMeanLeftOut(getCurrentPath(), t.getName().toString(), e, fileErrors)) {
+                mistakenNames.add(t);
+                if (e instanceof TypeElement) mistaken.add(e);
+              }
+              return null;
+            }
+          }.scan(cu, null);
+        }
+      }
+      supertypeError.clear();
+    }
+
+    /**
+     * Whether a simple name javac takes for `e` may mean a type or a variable a file left out declares
+     * instead, whose declaration is nearer (JLS 6.4.1): one a class around the name inherits from it, a
+     * type of the name's own package, which comes before an on-demand import's, or a variable a single
+     * static import javac cannot find names.
+     */
+    boolean mayMeanLeftOut(TreePath path, String name, Element e, List<long[]> fileErrors) {
+      boolean isType = e instanceof TypeElement;
+      if (!isType && !(e instanceof VariableElement)) return false;
+      if (!(isType ? leftOut.types.contains(name) : leftOut.members.contains(name))) return false;
+      Element owner = e.getEnclosingElement();
+      Tree inner = path.getLeaf();
+      for (TreePath p = path; p != null; inner = p.getLeaf(), p = p.getParentPath()) {
+        if (!(p.getLeaf() instanceof ClassTree) || !((ClassTree) p.getLeaf()).getMembers().contains(inner)) continue;
+        Element c = trees.getElement(p);
+        if (!(c instanceof TypeElement) || e.equals(c) && owner instanceof ExecutableElement) return false;
+        // What is declared in the class, or in a block of it, is nearer than what it inherits.
+        if (isType ? c.equals(owner) || declaredInBlockOf(e, c) : declaredIn(e, c)) return false;
+        if (isBelowLeftOut(c)) return true;
+        if (isMemberOf(c, owner)) return false;
+      }
+      CompilationUnitTree cu = path.getCompilationUnit();
+      boolean failed = false;
+      for (ImportTree i : cu.getImports()) {
+        if (!(i.getQualifiedIdentifier() instanceof MemberSelectTree) || !((MemberSelectTree) i.getQualifiedIdentifier()).getIdentifier().contentEquals(name)) continue;
+        if (!overlaps(sp, cu, i, fileErrors)) return false;
+        failed |= i.isStatic();
+      }
+      if (!isType) return failed;
+      TreePath declared = trees.getPath(e);
+      if (declared != null && declared.getCompilationUnit() == cu) return false;
+      String pkg = cu.getPackageName() == null ? "" : cu.getPackageName() + ".";
+      // One of the same canonical name is declared twice.
+      return leftOut.topLevel.contains(pkg + name) && !((TypeElement) e).getQualifiedName().contentEquals(pkg + name);
+    }
+
+    /** Whether a local class is declared in a block of the class `c`. */
+    static boolean declaredInBlockOf(Element e, Element c) {
+      return ((TypeElement) e).getNestingKind() == NestingKind.LOCAL && declaredIn(e, c);
+    }
+
+    /** Whether a type is one a file left out may declare, or holds one: javac cannot find it, or took another for it. */
+    static boolean holdsLeftOut(TypeMirror type) {
+      return hasError(type, Collections.newSetFromMap(new IdentityHashMap<>()), true);
+    }
+
+    /** Whether a type above the type is one a file left out may declare. */
+    boolean isBelowLeftOut(Element type) {
+      Boolean known = belowLeftOut.get(type);
+      if (known != null) return known;
+      belowLeftOut.put(type, false);
+      if (trees.getPath(type) == null) return false;
+      boolean found = false;
+      for (TypeMirror above : types.directSupertypes(type.asType())) {
+        Element e = above.getKind() == TypeKind.DECLARED ? types.asElement(above) : null;
+        found |= holdsLeftOut(above) || e != null && isBelowLeftOut(e);
+      }
+      belowLeftOut.put(type, found);
+      return found;
+    }
+
+    /** Whether the first name of a type as written may mean a type of a file left out. */
+    boolean isMistaken(Tree type) {
+      while (type instanceof MemberSelectTree) type = ((MemberSelectTree) type).getExpression();
+      return mistakenNames.contains(type);
+    }
+
+    /** Whether the class around a `super(…)` extends what may be a type of a file left out. */
+    boolean extendsMistaken(TreePath path) {
+      while (!(path.getLeaf() instanceof ClassTree)) path = path.getParentPath();
+      Tree extended = ((ClassTree) path.getLeaf()).getExtendsClause();
+      return isMistaken(extended instanceof ParameterizedTypeTree ? ((ParameterizedTypeTree) extended).getType() : extended);
+    }
+
+    /**
+     * Whether the type of an expression may be another with the files left out: a name in it that gives
+     * it its type may mean what they declare, or a call in it may choose another method. A cast and a
+     * creation have the type they write.
+     */
+    boolean isDoubtful(TreePath expression) {
+      boolean[] found = {false};
+      new TreePathScanner<Void, Void>() {
+        @Override
+        public Void visitIdentifier(IdentifierTree t, Void v) {
+          found[0] |= mistakenNames.contains(t) || isDoubtfulVariable(trees.getElement(getCurrentPath()));
+          return null;
+        }
+
+        @Override
+        public Void visitMethodInvocation(MethodInvocationTree t, Void v) {
+          found[0] |= hasDoubtfulType(getCurrentPath(), t);
+          return null;
+        }
+
+        @Override
+        public Void visitMemberReference(MemberReferenceTree t, Void v) {
+          found[0] |= mayChooseLeftOut(getCurrentPath(), t);
+          return super.visitMemberReference(t, v);
+        }
+
+        @Override
+        public Void visitConditionalExpression(ConditionalExpressionTree t, Void v) {
+          scan(t.getTrueExpression(), v);
+          return scan(t.getFalseExpression(), v);
+        }
+
+        // Of a lambda's block, only what it returns has a part in its type.
+        @Override
+        public Void visitVariable(VariableTree t, Void v) {
+          return null;
+        }
+
+        @Override
+        public Void visitExpressionStatement(ExpressionStatementTree t, Void v) {
+          return null;
+        }
+
+        @Override
+        public Void visitClass(ClassTree t, Void v) {
+          return null;
+        }
+
+        @Override
+        public Void visitNewClass(NewClassTree t, Void v) {
+          return null;
+        }
+
+        @Override
+        public Void visitTypeCast(TypeCastTree t, Void v) {
+          return null;
+        }
+
+        @Override
+        public Void visitInstanceOf(InstanceOfTree t, Void v) {
+          return null;
+        }
+      }.scan(expression, null);
+      return found[0];
+    }
+
+    /** Whether a variable has a doubtful type: a `var` by its value, a lambda's parameter by the call the lambda is given to. */
+    boolean isDoubtfulVariable(Element variable) {
+      TreePath at = untyped.get(variable);
+      if (at == null) return false;
+      Tree tree = at.getLeaf();
+      Boolean known = doubtfulChoices.putIfAbsent(tree, false);
+      if (known != null) return known;
+      boolean doubtful;
+      Tree around = at.getParentPath().getLeaf();
+      if (around instanceof LambdaExpressionTree) {
+        TreePath p = at.getParentPath().getParentPath();
+        while (p.getLeaf() instanceof ParenthesizedTree || p.getLeaf() instanceof ConditionalExpressionTree) p = p.getParentPath();
+        doubtful = mayChooseLeftOut(p, p.getLeaf());
+        // The parameter of a method called on a doubtful value has its type from that value.
+        if (p.getLeaf() instanceof MethodInvocationTree) doubtful |= hasDoubtfulType(p, (MethodInvocationTree) p.getLeaf());
+      } else if (around instanceof EnhancedForLoopTree && ((EnhancedForLoopTree) around).getVariable() == tree) {
+        doubtful = isDoubtful(new TreePath(at.getParentPath(), ((EnhancedForLoopTree) around).getExpression()));
+      } else {
+        ExpressionTree value = ((VariableTree) tree).getInitializer();
+        doubtful = value != null && isDoubtful(new TreePath(at, value));
+      }
+      doubtfulChoices.put(tree, doubtful);
+      return doubtful;
+    }
+
+    /** Whether a call's own type is doubtful: its method is, or its type rests on an argument's that is. */
+    boolean hasDoubtfulType(TreePath path, MethodInvocationTree t) {
+      if (mayChooseLeftOut(path, t)) return true;
+      Element method = trees.getElement(path);
+      if (!(method instanceof ExecutableElement) || ((ExecutableElement) method).getTypeParameters().isEmpty()) return false;
+      return t.getArguments().stream().anyMatch(arg -> isDoubtful(new TreePath(path, arg)));
+    }
+
+    /**
+     * Whether a call, a creation or a method reference may choose another method than javac's with the
+     * files left out (JLS 15.12.2): the value it is called on has a doubtful type, or another method of
+     * the name may take the arguments, and takes a type of such a file or is given a doubtful one.
+     */
+    boolean mayChooseLeftOut(TreePath path, Tree call) {
+      if (leftOut == null) return false;
+      Boolean known = doubtfulChoices.putIfAbsent(call, false);
+      if (known != null) return known;
+      boolean doubtful = findDoubtfulChoice(path, call);
+      doubtfulChoices.put(call, doubtful);
+      return doubtful;
+    }
+
+    boolean findDoubtfulChoice(TreePath path, Tree call) {
+      Element el = trees.getElement(path);
+      if (!(el instanceof ExecutableElement)) return false;
+      List<TypeMirror> searched = new ArrayList<>();
+      List<? extends ExpressionTree> args = null;
+      if (call instanceof MethodInvocationTree) {
+        MethodInvocationTree t = (MethodInvocationTree) call;
+        args = t.getArguments();
+        if (t.getMethodSelect() instanceof MemberSelectTree) {
+          TreePath value = new TreePath(new TreePath(path, t.getMethodSelect()), ((MemberSelectTree) t.getMethodSelect()).getExpression());
+          if (isDoubtful(value)) return true;
+          searched.add(trees.getTypeMirror(value));
+        } else if (!searchedByName(path, el, searched)) {
+          return true;
+        }
+      } else if (call instanceof MemberReferenceTree) {
+        TreePath value = new TreePath(path, ((MemberReferenceTree) call).getQualifierExpression());
+        if (isDoubtful(value)) return true;
+        searched.add(trees.getTypeMirror(value));
+      } else if (call instanceof NewClassTree) {
+        args = ((NewClassTree) call).getArguments();
+        searched.add(el.getEnclosingElement().asType());
+      } else {
+        return false;
+      }
+      List<TreePath> given = null;
+      if (args != null) {
+        given = new ArrayList<>();
+        for (ExpressionTree arg : args) given.add(new TreePath(path, arg));
+      }
+      List<ExecutableElement> others = new ArrayList<>();
+      for (TypeMirror type : searched) methodsNamed(type, el.getSimpleName().toString(), others);
+      others.removeIf(m -> m.equals(el));
+      for (ExecutableElement other : others) {
+        boolean takesLeftOut = other.getParameters().stream().anyMatch(p -> holdsLeftOut(p.asType()));
+        if (given == null ? takesLeftOut : takesLeftOut && mayTake(other, given)) return true;
+        if (given != null && takesAsMany(other, given.size()) && given.stream().anyMatch(this::isDoubtful)) return true;
+      }
+      return false;
+    }
+
+    /** Adds the types a method of a simple name is searched in, and says whether they are known: a static import may name one a file left out gives it. */
+    boolean searchedByName(TreePath path, Element method, List<TypeMirror> searched) {
+      for (TreePath p = path; p != null; p = p.getParentPath()) {
+        if (!(p.getLeaf() instanceof ClassTree) || !isMemberOf(trees.getElement(p), method.getEnclosingElement())) continue;
+        searched.add(trees.getElement(p).asType());
+        return true;
+      }
+      String name = method.getSimpleName().toString();
+      for (ImportTree i : path.getCompilationUnit().getImports()) {
+        if (!i.isStatic() || !(i.getQualifiedIdentifier() instanceof MemberSelectTree)) continue;
+        MemberSelectTree imported = (MemberSelectTree) i.getQualifiedIdentifier();
+        if (!imported.getIdentifier().contentEquals("*") && !imported.getIdentifier().contentEquals(name)) continue;
+        TypeElement holder = elements.getTypeElement(imported.getExpression().toString());
+        if (holder == null) continue;
+        if (leftOut.members.contains(name) && isBelowLeftOut(holder)) return false;
+        searched.add(holder.asType());
+      }
+      return true;
+    }
+
+    /** Adds the methods of a name that a type has, declared or inherited, or its constructors. */
+    void methodsNamed(TypeMirror type, String name, List<ExecutableElement> out) {
+      if (type == null) return;
+      if (type.getKind() == TypeKind.TYPEVAR) methodsNamed(((TypeVariable) type).getUpperBound(), name, out);
+      if (type.getKind() == TypeKind.INTERSECTION) for (TypeMirror bound : ((IntersectionType) type).getBounds()) methodsNamed(bound, name, out);
+      if (type.getKind() != TypeKind.DECLARED) return;
+      TypeElement of = (TypeElement) ((DeclaredType) type).asElement();
+      Map<String, List<ExecutableElement>> methods = methodsOf.get(of);
+      if (methods == null) {
+        methods = new HashMap<>();
+        for (Element member : elements.getAllMembers(of)) {
+          if (member instanceof ExecutableElement) methods.computeIfAbsent(member.getSimpleName().toString(), k -> new ArrayList<>()).add((ExecutableElement) member);
+        }
+        methodsOf.put(of, methods);
+      }
+      out.addAll(methods.getOrDefault(name, List.of()));
+    }
+
+    static boolean takesAsMany(ExecutableElement method, int given) {
+      int params = method.getParameters().size();
+      return given == params || method.isVarArgs() && given >= params - 1;
+    }
+
+    /** Whether a method may take the arguments, with nothing known of the types files left out declare. */
+    boolean mayTake(ExecutableElement method, List<TreePath> args) {
+      if (!takesAsMany(method, args.size())) return false;
+      List<? extends VariableElement> params = method.getParameters();
+      for (int i = 0; i < args.size(); i++) {
+        boolean inVarArgs = method.isVarArgs() && i >= params.size() - 1;
+        TypeMirror param = params.get(Math.min(i, params.size() - 1)).asType();
+        if (!mayTake(param, args.get(i)) && !(inVarArgs && mayTake(((ArrayType) param).getComponentType(), args.get(i)))) return false;
+      }
+      return true;
+    }
+
+    /** Whether a parameter may take an argument. A type javac knows whole is below none a file left out declares. */
+    boolean mayTake(TypeMirror param, TreePath arg) {
+      TypeMirror type = trees.getTypeMirror(arg);
+      if (type == null || takesItsTypeFromItsPlace(arg) || isDoubtful(arg) || restsOnError(type)) return true;
+      TypeMirror erased = types.erasure(param);
+      if (type.getKind() == TypeKind.EXECUTABLE || type.getKind() == TypeKind.VOID) return true;
+      return !hasError(erased) && types.isAssignable(types.erasure(type), erased);
+    }
+
+    /** Whether an expression's type is the one its place asks for (JLS 15.2): a lambda, a method reference, null, or a generic call's result. */
+    boolean takesItsTypeFromItsPlace(TreePath path) {
+      Tree t = path.getLeaf();
+      if (t instanceof ParenthesizedTree) return takesItsTypeFromItsPlace(new TreePath(path, ((ParenthesizedTree) t).getExpression()));
+      if (t instanceof ConditionalExpressionTree)
+        return takesItsTypeFromItsPlace(new TreePath(path, ((ConditionalExpressionTree) t).getTrueExpression())) || takesItsTypeFromItsPlace(new TreePath(path, ((ConditionalExpressionTree) t).getFalseExpression()));
+      if (t instanceof LambdaExpressionTree || t instanceof MemberReferenceTree || t.getKind() == Tree.Kind.NULL_LITERAL || t.getKind().name().equals("SWITCH_EXPRESSION")) return true;
+      if (!(t instanceof MethodInvocationTree)) return false;
+      Element method = trees.getElement(path);
+      return method instanceof ExecutableElement && ((ExecutableElement) method).getReturnType().getKind() == TypeKind.TYPEVAR && ((ExecutableElement) method).getTypeParameters().stream().anyMatch(p -> types.isSameType(p.asType(), ((ExecutableElement) method).getReturnType()));
     }
 
     /** Adds the file's methods that may override another, of every type it declares, at any depth, to the candidates. */
@@ -791,7 +1290,7 @@ public final class javac_links {
           // A name javac makes up, such as the type of a `var`, is written nowhere.
           if (!writtenAt(text, at, name) || fileErrors.stream().anyMatch(r -> r[0] < at + name.length() && r[1] > at)) return;
           Element e = trees.getElement(getCurrentPath());
-          if (e == null || hasError(e.asType()) && e instanceof TypeElement || !provenName(getCurrentPath(), e, failedStatics, foundStatics)) return;
+          if (e == null || mistakenNames.contains(getCurrentPath().getLeaf()) || hasError(e.asType()) && e instanceof TypeElement || !provenName(getCurrentPath(), e, failedStatics, foundStatics)) return;
           boolean constant = e.getKind() == ElementKind.ENUM_CONSTANT || e.getKind() == ElementKind.FIELD && e.getModifiers().contains(Modifier.STATIC) && e.getModifiers().contains(Modifier.FINAL);
           String decl = constant || e instanceof TypeElement ? repoDeclaration(e) : null;
           if (decl == null) return;
@@ -873,6 +1372,19 @@ public final class javac_links {
       return false;
     }
 
+    /** Whether a file left out declares the top-level type too, and the one javac reads is not of the source root of the file answered for. */
+    boolean mayBeLeftOut(TypeElement type) {
+      return leftOut != null && leftOut.topLevel.contains(type.getQualifiedName().toString()) && !sourceRoot(trees.getPath(type).getCompilationUnit()).equals(asked);
+    }
+
+    /** The folder a file's package starts at (JLS 7.4.1), or the file's own when its path does not end in its package. */
+    static Path sourceRoot(CompilationUnitTree cu) {
+      Path folder = Paths.get(cu.getSourceFile().toUri()).normalize().getParent();
+      Path pkg = Paths.get(cu.getPackageName() == null ? "" : cu.getPackageName().toString().replace('.', '/'));
+      if (cu.getPackageName() == null || !folder.endsWith(pkg)) return folder;
+      return folder.getRoot().resolve(folder.subpath(0, folder.getNameCount() - pkg.getNameCount()));
+    }
+
     String fileOf(Element e) {
       return relative(root, trees.getPath(e).getCompilationUnit().getSourceFile());
     }
@@ -904,7 +1416,8 @@ public final class javac_links {
         if (why != null) return why;
         if (!memberOfEnclosing(path, method.getEnclosingElement()) && staticImportFailed) return unresolved("a static import javac cannot find may name an overload");
       }
-      return target(method.getKind() == ElementKind.CONSTRUCTOR ? method.getEnclosingElement() : method);
+      if (method.getKind() == ElementKind.CONSTRUCTOR) return callee.equals("super") && extendsMistaken(path) ? unresolved(LEFT_OUT) : target(method.getEnclosingElement());
+      return mayChooseLeftOut(path, t) ? unresolved(LEFT_OUT) : target(method);
     }
 
     /** The answer for a method reference, `x::m`: the method javac finds for it (JLS 15.13.1). */
@@ -914,7 +1427,7 @@ public final class javac_links {
       for (VariableElement p : ((ExecutableElement) el).getParameters()) if (hasError(p.asType())) return unresolved("a parameter's type is one javac cannot find");
       TypeMirror type = trees.getTypeMirror(new TreePath(path, t.getQualifierExpression()));
       if (type == null || restsOnError(type)) return unresolved("the type the method is looked up in has a type javac cannot find");
-      return target(el);
+      return mayChooseLeftOut(path, t) ? unresolved(LEFT_OUT) : target(el);
     }
 
     String creation(TreePath path, NewClassTree t, Tree type) {
@@ -930,6 +1443,7 @@ public final class javac_links {
       if (t.getEnclosingExpression() != null) {
         TypeMirror outer = trees.getTypeMirror(new TreePath(path, t.getEnclosingExpression()));
         if (outer == null || restsOnError(outer)) return unresolved("the type the class is looked up in has a type javac cannot find");
+        if (leftOut != null && isDoubtful(new TreePath(path, t.getEnclosingExpression()))) return unresolved(LEFT_OUT);
       } else if (type instanceof IdentifierTree) {
         String why = scopeError(path, cls.getEnclosingElement());
         if (why != null) return why;
@@ -937,7 +1451,7 @@ public final class javac_links {
         Element qualifier = trees.getElement(new TreePath(new TreePath(path, type), ((MemberSelectTree) type).getExpression()));
         if (qualifier instanceof TypeElement && restsOnError(qualifier.asType())) return unresolved("the type the class is looked up in has a type javac cannot find");
       }
-      return target(cls);
+      return isMistaken(type) ? unresolved(LEFT_OUT) : target(cls);
     }
 
     /** The class an anonymous class extends, or for one of an interface, that interface; null when javac names neither. */
@@ -982,6 +1496,7 @@ public final class javac_links {
       if (!(outermost instanceof TypeElement)) return unresolved("javac names no class");
       if (trees.getPath(outermost) == null) return "{\"external\":" + quote(qualified(target)) + "}";
       if (twice.contains(((TypeElement) outermost).getQualifiedName().toString())) return unresolved("two files declare its class");
+      if (mayBeLeftOut((TypeElement) outermost)) return unresolved(LEFT_OUT);
       String decl = place(target);
       return decl == null ? unresolved("the language declares it: no file writes it") : "{\"repo\":" + decl + "}";
     }
@@ -991,7 +1506,7 @@ public final class javac_links {
       Element outermost = target;
       while (!(outermost.getEnclosingElement() instanceof PackageElement) && outermost.getEnclosingElement() != null) outermost = outermost.getEnclosingElement();
       if (!(outermost instanceof TypeElement) || trees.getPath(outermost) == null) return null;
-      if (twice.contains(((TypeElement) outermost).getQualifiedName().toString())) return null;
+      if (twice.contains(((TypeElement) outermost).getQualifiedName().toString()) || mayBeLeftOut((TypeElement) outermost)) return null;
       return place(target);
     }
 
@@ -1011,6 +1526,8 @@ public final class javac_links {
       if (hasError(type)) return true;
       if (type.getKind() == TypeKind.DECLARED) {
         Element e = ((DeclaredType) type).asElement();
+        // What is above a type outside the repo is none a file left out declares.
+        if (leftOut != null && trees.getPath(e) == null) return false;
         Boolean known = supertypeError.get(e);
         if (known != null) return known;
         supertypeError.put(e, false);
@@ -1033,37 +1550,39 @@ public final class javac_links {
     }
   }
 
-  /** Whether the type is, or holds, a type javac cannot find. */
+  /** Whether the type is, or holds, a type javac cannot find, or one it took for a type of a file left out. */
   static boolean hasError(TypeMirror type) {
-    return hasError(type, Collections.newSetFromMap(new IdentityHashMap<>()));
+    return hasError(type, Collections.newSetFromMap(new IdentityHashMap<>()), false);
   }
 
-  static boolean hasError(TypeMirror type, Set<Element> seen) {
+  /** As above; with `ofLeftOut`, only a type a file left out may declare counts. */
+  static boolean hasError(TypeMirror type, Set<Element> seen, boolean ofLeftOut) {
     if (type == null) return false;
     switch (type.getKind()) {
       case ERROR:
-        return true;
+        return !ofLeftOut || leftOut.mayDeclare(type);
       case DECLARED: {
         DeclaredType d = (DeclaredType) type;
-        for (TypeMirror a : d.getTypeArguments()) if (hasError(a, seen)) return true;
-        return hasError(d.getEnclosingType(), seen);
+        if (mistaken.contains(d.asElement())) return true;
+        for (TypeMirror a : d.getTypeArguments()) if (hasError(a, seen, ofLeftOut)) return true;
+        return hasError(d.getEnclosingType(), seen, ofLeftOut);
       }
       case ARRAY:
-        return hasError(((ArrayType) type).getComponentType(), seen);
+        return hasError(((ArrayType) type).getComponentType(), seen, ofLeftOut);
       case TYPEVAR: {
         TypeVariable v = (TypeVariable) type;
         if (!seen.add(v.asElement())) return false;
-        return hasError(v.getUpperBound(), seen) || hasError(v.getLowerBound(), seen);
+        return hasError(v.getUpperBound(), seen, ofLeftOut) || hasError(v.getLowerBound(), seen, ofLeftOut);
       }
       case WILDCARD: {
         WildcardType w = (WildcardType) type;
-        return hasError(w.getExtendsBound(), seen) || hasError(w.getSuperBound(), seen);
+        return hasError(w.getExtendsBound(), seen, ofLeftOut) || hasError(w.getSuperBound(), seen, ofLeftOut);
       }
       case INTERSECTION:
-        for (TypeMirror b : ((IntersectionType) type).getBounds()) if (hasError(b, seen)) return true;
+        for (TypeMirror b : ((IntersectionType) type).getBounds()) if (hasError(b, seen, ofLeftOut)) return true;
         return false;
       case UNION:
-        for (TypeMirror b : ((UnionType) type).getAlternatives()) if (hasError(b, seen)) return true;
+        for (TypeMirror b : ((UnionType) type).getAlternatives()) if (hasError(b, seen, ofLeftOut)) return true;
         return false;
       default:
         return false;

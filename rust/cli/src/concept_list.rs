@@ -1,13 +1,12 @@
 //! `code-graph concept list`: the concepts, by words, by place and by page, and what they leave out.
 use crate::args::{flag, text};
 use crate::commands::{Fail, Out, REF, answer_read, help, parse, usage_error, value, whole_number};
-use crate::repo::{GraphRead, js_trim};
+use crate::repo::{GraphRead, Here, js_trim};
 use crate::usage;
 use code_graph_read::{
     ConceptPageOptions, concept_list, concepts, js_json, text::concept_list_lines,
 };
 use serde_json::{Value, json};
-use std::path::Path;
 
 /// The concepts the options ask for, in the shape code_graph_concept_list answers.
 pub fn list_answer(read: &GraphRead, options: &ConceptPageOptions) -> Result<Value, Fail> {
@@ -29,7 +28,7 @@ pub fn named_answer(read: &GraphRead, name: &str, see_all: &str) -> Result<Value
     }
 }
 
-pub fn list(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+pub fn list(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(
         args,
         &[
@@ -102,7 +101,7 @@ pub fn list(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     }
     answer_read(
         &values,
-        cwd,
+        here,
         |read| match &name {
             Some(name) => named_answer(
                 read,

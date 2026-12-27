@@ -51,6 +51,7 @@ use crate::contract::{
     ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolRelease, ToolSink,
     UnresolvedReason,
 };
+use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, at_least, version_numbers};
 use crate::lsp::{LanguageServer, file_uri, standard_path, uri_path};
 use crate::marked::{Lost, counted, failed_answer};
@@ -2072,7 +2073,7 @@ pub fn answer_with_ty(
     repo_dir: &Path,
     sink: &mut dyn ToolSink,
 ) -> Result<Vec<ToolAnswer>, String> {
-    let modules = PythonModules::chosen(PythonTool::Ty)?;
+    let modules = PythonModules::chosen(PythonTool::Ty, place.env())?;
     let scratch = place.make()?;
     run_in(
         scratch.path(),
@@ -2080,7 +2081,7 @@ pub fn answer_with_ty(
         program,
         (environment, given),
         modules,
-        repo_dir,
+        (place.env(), repo_dir),
         sink,
     )
 }
@@ -2211,7 +2212,7 @@ fn run_in(
     program: &str,
     (environment, given): (&Environment, Option<&Path>),
     modules: PythonModules,
-    repo_dir: &Path,
+    (env, repo_dir): (&ProcessEnv, &Path),
     sink: &mut dyn ToolSink,
 ) -> Result<Vec<ToolAnswer>, String> {
     let folder = scratch.join("repo");
@@ -2225,7 +2226,7 @@ fn run_in(
         .into_iter()
         .flat_map(crate::python_env::site_packages_of)
         .collect();
-    let ignored = crate::python_ignored::lay_out(repo_dir, &folder, &configs, &installed)?;
+    let ignored = crate::python_ignored::lay_out(env, repo_dir, &folder, &configs, &installed)?;
     sink.read_from(&ignored.places);
     let rels: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
@@ -2242,11 +2243,12 @@ fn run_in(
         options["logLevel"] = json!("error");
         options["logFile"] = json!(log.to_string_lossy());
         let first = rels.first().cloned();
+        let env = env.clone();
         move || {
             let shell = shell.iter().map(|(name, value)| (*name, value.as_str()));
-            let env: Vec<(&str, &str)> = SERVER_ENV.into_iter().chain(shell).collect();
+            let more: Vec<(&str, &str)> = SERVER_ENV.into_iter().chain(shell).collect();
             let mut lsp =
-                LanguageServer::start(TY, &program, &["server".to_string()], &folder, &env)?;
+                LanguageServer::start(TY, &program, &["server".to_string()], &folder, &env, &more)?;
             lsp.answer_configuration(settings.clone());
             match start_session(&mut lsp, &uri, &root, options.clone(), first.as_ref()) {
                 Ok(()) => Ok(lsp),
@@ -2492,7 +2494,7 @@ impl LanguageTool for TyTool {
         };
         Opened::Tool(Box::new(OpenedTy {
             program: found.path.clone(),
-            environment: environment_of(repo_dir, &places.search_path),
+            environment: environment_of(repo_dir, places),
             scratch,
             repo_dir: repo_dir.to_path_buf(),
         }))
@@ -2511,16 +2513,17 @@ impl LanguageTool for TyTool {
         if let Some(why) = ScratchPlace::inside_repo(copy_places, repo_dir) {
             return BuiltWith { packages: why };
         }
-        let version = output_of(command_in_own_folder(&found.path).arg("--version"))
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|v| !v.is_empty());
+        let version =
+            output_of(command_in_own_folder(&copy_places.env, &found.path).arg("--version"))
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|v| !v.is_empty());
         let mut lines = vec![
             format!("ty: {}", version.as_deref().unwrap_or("none")),
             format!("settings: return-type-inference = {RETURN_TYPE_INFERENCE}"),
             format!("settings files: {}", TY_CONFIG_FILES.join(", ")),
-            environment_of(repo_dir, &copy_places.search_path).describe(),
+            environment_of(repo_dir, copy_places).describe(),
         ];
         for place in places {
             lines.push(format!("site-packages {place}: {}", held_in(place)));

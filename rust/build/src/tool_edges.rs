@@ -22,7 +22,7 @@ use code_graph_resolve::{FIELD_EDGES, reads_member};
 use code_graph_tools::clangd::CLANGD_TOOL;
 use code_graph_tools::go::GO_TYPE_CHECKER;
 use code_graph_tools::java::JAVAC_TOOL;
-use code_graph_tools::python_types::{python_tool, python_tool_in};
+use code_graph_tools::python_types::python_tool_in;
 use code_graph_tools::quoted::{ScratchFolders, cut};
 use code_graph_tools::rust::RUST_ANALYZER_TOOL;
 use code_graph_tools::scratch::ScratchPlace;
@@ -49,13 +49,22 @@ const MAX_ERROR_CHARS: usize = 200;
 const FILE: &str = "file";
 const FIELD: &str = "field";
 
-/// The tool that answers for a language's calls in the Rust build, for
-/// the machine's places and the working folder's repo; a settings format and a stylesheet hold no code.
-pub fn tool_of(language: &str) -> Option<&'static dyn LanguageTool> {
+/// The tool that answers for a language's calls whatever the places and the repo: none for Python,
+/// whose tool is chosen for them, nor for a settings format or a stylesheet, which hold no code.
+fn fixed_tool(language: &str) -> Option<&'static dyn LanguageTool> {
     match language {
-        "python" => Some(python_tool()),
-        _ => tool_in(language, &CopyPlaces::default(), None),
+        "go" => Some(&*GO_TYPE_CHECKER),
+        "java" => Some(&*JAVAC_TOOL),
+        "c" | "cpp" => Some(&*CLANGD_TOOL),
+        "rust" => Some(&*RUST_ANALYZER_TOOL),
+        "typescript" | "tsx" | "javascript" => Some(&*TYPESCRIPT_COMPILER),
+        _ => None,
     }
+}
+
+/// Whether a tool answers for a language's calls in the build.
+fn has_tool(language: &str) -> bool {
+    language == "python" || fixed_tool(language).is_some()
 }
 
 /// The tool that answers for a language's calls, as the build chooses it for these places and the
@@ -68,12 +77,7 @@ pub fn tool_in(
 ) -> Option<&'static dyn LanguageTool> {
     match language {
         "python" => Some(python_tool_in(places, repo).tool),
-        "go" => Some(&*GO_TYPE_CHECKER),
-        "java" => Some(&*JAVAC_TOOL),
-        "c" | "cpp" => Some(&*CLANGD_TOOL),
-        "rust" => Some(&*RUST_ANALYZER_TOOL),
-        "typescript" | "tsx" | "javascript" => Some(&*TYPESCRIPT_COMPILER),
-        _ => None,
+        _ => fixed_tool(language),
     }
 }
 
@@ -88,7 +92,7 @@ fn language_tools<'a>(
     for module in &LANGUAGES {
         let tool = if module.name == "python" {
             python
-        } else if let Some(tool) = tool_of(module.name) {
+        } else if let Some(tool) = fixed_tool(module.name) {
             tool
         } else {
             continue;
@@ -198,7 +202,7 @@ fn helper_of(
 ) -> Option<BuiltHelper> {
     match ScratchPlace::inside_repo(places, Path::new(repo_dir)) {
         Some(_) => None,
-        None => tool.helper(copy, &places.state_dir),
+        None => tool.helper(copy, places),
     }
 }
 
@@ -513,9 +517,11 @@ pub(crate) fn most_bytes_read(planned: &Planned) -> u64 {
     let mut read: HashMap<&str, u64> = HashMap::new();
     for plan in &planned.plans {
         if plan.extraction.is_some()
-            && let Some(tool) = plan.lang.and_then(tool_of)
+            && let Some(lang) = plan.lang.filter(|lang| has_tool(lang))
         {
-            *read.entry(tool.name()).or_default() += plan.entry.size;
+            // Python's tool answers for Python alone, so its language stands for it.
+            let tool = fixed_tool(lang).map_or(lang, |tool| tool.name());
+            *read.entry(tool).or_default() += plan.entry.size;
         }
     }
     read.into_values().max().unwrap_or(0)
@@ -546,7 +552,7 @@ pub(crate) fn tool_edges(
     // A settings format or a stylesheet holds no code: no call of it waits on a tool.
     let mut toolless: Vec<String> = present
         .iter()
-        .filter(|lang| tool_of(lang).is_none() && !holds_no_code(lang))
+        .filter(|lang| !has_tool(lang) && !holds_no_code(lang))
         .map(|lang| lang.to_string())
         .collect();
     js_sort(&mut toolless);
@@ -627,7 +633,7 @@ pub(crate) fn tool_edges(
         // Every file of the tool's languages at the commit, so the tool sees what an import names;
         // installed packages are not the repo's and are left to the tool.
         let tree = &planned.tree;
-        let reader = RefCell::new(commit_reader(repo_dir, tree));
+        let reader = RefCell::new(commit_reader(&places.env, repo_dir, tree));
         let read = |path: &str| reader.borrow_mut()(path).ok().flatten();
         let parsed: Vec<_> = tree
             .iter()
@@ -674,7 +680,7 @@ pub(crate) fn tool_edges(
             .chain(extra.iter())
             .map(|e| e.blob.as_str())
             .collect();
-        let texts = crate::git_source::read_blobs(repo_dir, &blobs)?;
+        let texts = crate::git_source::read_blobs(&places.env, repo_dir, &blobs)?;
         let mut files: Vec<(String, String)> = Vec::new();
         for e in &entries {
             let Some(text) = texts.get(&e.blob) else {
@@ -695,6 +701,25 @@ pub(crate) fn tool_edges(
                 files.push((e.path.clone(), text.clone()));
             }
         }
+        // The files of the tool's languages it is not given, as no parser reads them either.
+        let left_out = || -> Result<Vec<(String, String)>, String> {
+            let entries: Vec<_> = tree
+                .iter()
+                .filter(|e| e.size > MAX_PARSE_BYTES || too_deep.contains(e.path.as_str()))
+                .filter(|e| left_out_rule(&e.path, &no_attributes) != Some("node_modules/"))
+                .filter(|e| {
+                    let languages =
+                        file_languages(table, &e.path, None, &planned.attributes.of(&e.path));
+                    languages.iter().any(|name| names.contains(name.as_str()))
+                })
+                .collect();
+            let blobs: Vec<&str> = entries.iter().map(|e| e.blob.as_str()).collect();
+            let texts = crate::git_source::read_blobs(&places.env, repo_dir, &blobs)?;
+            Ok(entries
+                .iter()
+                .filter_map(|e| Some((e.path.clone(), texts.get(&e.blob)?.clone())))
+                .collect())
+        };
         let mut configs = planned.configs.clone();
         for e in &extra {
             if let Some(text) = texts.get(&e.blob) {
@@ -796,7 +821,7 @@ pub(crate) fn tool_edges(
             accesses: Vec::new(),
         };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            opened.answer(&input, &mut heard)
+            opened.answer_beside(&input, &left_out, &mut heard)
         }))
         .unwrap_or_else(|payload| Err(panic_message(payload.as_ref())));
         let Heard {
@@ -983,10 +1008,11 @@ fn whose_copy(whose: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use code_graph_tools::pyrefly::PYREFLY_TOOL;
 
     #[test]
     fn each_tool_answers_for_its_languages_in_the_registry_s_order() {
-        let tools: Vec<(String, Vec<&str>)> = language_tools(&TYPESCRIPT_COMPILER, python_tool())
+        let tools: Vec<(String, Vec<&str>)> = language_tools(&TYPESCRIPT_COMPILER, &*PYREFLY_TOOL)
             .into_iter()
             .map(|(tool, langs)| (tool.name().to_string(), langs))
             .collect();
@@ -1004,7 +1030,7 @@ mod tests {
                 ("rust-analyzer".to_string(), vec!["rust"]),
             ]
         );
-        assert!(tool_of("bash").is_none());
+        assert!(!has_tool("bash"));
     }
 
     #[test]
@@ -1426,7 +1452,7 @@ mod tests {
     #[test]
     fn with_the_state_folder_inside_the_repo_nothing_of_a_toolchain_is_asked_after_its_copy_is_found()
      {
-        use code_graph_tools::{pyrefly::PYREFLY_TOOL, ty::TY_TOOL};
+        use code_graph_tools::ty::TY_TOOL;
         let cases = [
             ToolchainCase {
                 file: "a.go",

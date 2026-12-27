@@ -8,7 +8,7 @@ use code_graph_build::layer::layer_is_current;
 use code_graph_read::{
     EXTRACTOR_VERSION, GRAPH_SCHEMA_VERSION, Graph, GraphError, LayerInfo, js_json,
 };
-use code_graph_tools::CopyPlaces;
+use code_graph_tools::{CopyPlaces, ProcessEnv};
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
 use std::path::{Component, Path, PathBuf};
@@ -40,9 +40,9 @@ pub fn resolve(cwd: &Path, dir: &str) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// git's output for `args` run in `dir`, or `None` when git fails or is missing.
-fn git(dir: &str, args: &[&str]) -> Option<String> {
-    output_of(Command::new("git"), dir, args)
+/// git's output for `args` run in `dir` with the environment `env`, or `None` when git fails or is missing.
+fn git(env: &ProcessEnv, dir: &str, args: &[&str]) -> Option<String> {
+    output_of(env.command("git"), dir, args)
 }
 
 /// The output of `command` for `args` run in `dir`, or `None` when it fails or is missing.
@@ -60,13 +60,29 @@ fn output_of(mut command: Command, dir: &str, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Where a command runs: the folder a path it is given is read against, and its environment.
+pub struct Here {
+    pub cwd: PathBuf,
+    pub env: ProcessEnv,
+}
+
+impl Here {
+    /// The process's folder and environment now, taken once as the command starts.
+    pub fn now() -> Here {
+        Here {
+            cwd: current_dir(),
+            env: ProcessEnv::now(),
+        }
+    }
+}
+
 /// `repoTop(cwd, dir)`: the top folder of the git repo holding `dir`; refused when there is none.
-pub fn repo_top(cwd: &Path, dir: Option<&str>) -> Result<String, String> {
-    let asked = resolve(cwd, dir.unwrap_or("."));
+pub fn repo_top(here: &Here, dir: Option<&str>) -> Result<String, String> {
+    let asked = resolve(&here.cwd, dir.unwrap_or("."));
     if !Path::new(&asked).is_dir() {
         return Err(format!("{asked} is not a folder"));
     }
-    let top = git(&asked, &["rev-parse", "--show-toplevel"])
+    let top = git(&here.env, &asked, &["rev-parse", "--show-toplevel"])
         .map(|out| js_trim(&out).to_string())
         .unwrap_or_default();
     if top.is_empty() {
@@ -98,8 +114,9 @@ pub fn js_trim(text: &str) -> &str {
 }
 
 /// The commit `reference` names, or `None`.
-fn resolve_commit(repo: &str, reference: &str) -> Option<String> {
+fn resolve_commit(env: &ProcessEnv, repo: &str, reference: &str) -> Option<String> {
     let out = git(
+        env,
         repo,
         &[
             "rev-parse",
@@ -124,8 +141,8 @@ fn real_paths<'a>(
 /// The folder of the git folder all of `repo`'s checkouts share, where git keeps one folder per
 /// linked worktree, and the name of `repo`'s own there, `None` for the main checkout; `None` when
 /// git does not say.
-fn worktrees_folder(repo: &str) -> Option<(PathBuf, Option<String>)> {
-    let out = git(repo, &["rev-parse", "--git-dir", "--git-common-dir"])?;
+fn worktrees_folder(env: &ProcessEnv, repo: &str) -> Option<(PathBuf, Option<String>)> {
+    let out = git(env, repo, &["rev-parse", "--git-dir", "--git-common-dir"])?;
     let mut folders = real_paths(repo, out.lines());
     let (own, shared) = (folders.next()??, folders.next()??);
     let worktrees = shared.join("worktrees");
@@ -138,8 +155,8 @@ fn worktrees_folder(repo: &str) -> Option<(PathBuf, Option<String>)> {
 
 /// The layer `code-graph index` builds in the checkout `repo`; `None` when git does not say which
 /// checkout it is.
-pub fn own_layer(repo: &str) -> Option<String> {
-    worktrees_folder(repo).map(|(_, name)| checkout_layer(name.as_deref()))
+pub fn own_layer(env: &ProcessEnv, repo: &str) -> Option<String> {
+    worktrees_folder(env, repo).map(|(_, name)| checkout_layer(name.as_deref()))
 }
 
 /// The layer a read of `repo` answers from when none is named, of its checkout's own layer and
@@ -148,11 +165,12 @@ pub fn own_layer(repo: &str) -> Option<String> {
 /// neither is there but the main checkout's layer is, that one: a linked worktree shares its file,
 /// so a new one has answers before its first `index`. `None` when there is none of them.
 pub fn read_layer(
+    env: &ProcessEnv,
     db: &Connection,
     repo: &str,
     target: Option<&str>,
 ) -> rusqlite::Result<Option<String>> {
-    let mut held = own_or_base(db, repo)?;
+    let mut held = own_or_base(env, db, repo)?;
     let at_target = |row: &LayerRow| target == Some(row.commit_sha.as_str());
     if !held.iter().any(at_target) {
         held.extend(layer_row(db, &checkout_layer(None))?.filter(at_target));
@@ -161,9 +179,12 @@ pub fn read_layer(
 }
 
 /// The rows of the checkout's own layer and `base`, in that order, those the graph holds.
-fn own_or_base(db: &Connection, repo: &str) -> rusqlite::Result<Vec<LayerRow>> {
+fn own_or_base(env: &ProcessEnv, db: &Connection, repo: &str) -> rusqlite::Result<Vec<LayerRow>> {
     let mut held = Vec::new();
-    for layer in own_layer(repo).into_iter().chain([BASE_LAYER.to_string()]) {
+    for layer in own_layer(env, repo)
+        .into_iter()
+        .chain([BASE_LAYER.to_string()])
+    {
         held.extend(layer_row(db, &layer)?);
     }
     Ok(held)
@@ -191,16 +212,16 @@ pub fn current_layer(
     places: &CopyPlaces,
     typescript_script: Option<&str>,
 ) -> rusqlite::Result<Option<String>> {
-    let mut held = own_or_base(db, repo)?;
+    let mut held = own_or_base(&places.env, db, repo)?;
     held.retain(|row| layer_is_current(row, commit, strategy, repo, places, typescript_script));
     Ok(first_choice(held, Some(commit)))
 }
 
 /// The layers of the worktrees git lists for `repo`; `None` when it cannot list them. A worktree
 /// whose folder is missing is listed until git prunes it, which removes its folder here.
-fn listed_worktree_layers(repo: &str) -> Option<Vec<String>> {
-    git(repo, &["worktree", "list", "--porcelain"])?;
-    let (folder, _) = worktrees_folder(repo)?;
+fn listed_worktree_layers(env: &ProcessEnv, repo: &str) -> Option<Vec<String>> {
+    git(env, repo, &["worktree", "list", "--porcelain"])?;
+    let (folder, _) = worktrees_folder(env, repo)?;
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
         // git removes the folder with its last linked worktree.
@@ -217,7 +238,11 @@ fn listed_worktree_layers(repo: &str) -> Option<Vec<String>> {
 
 /// Drops the checkout layers of the worktrees git no longer lists for `repo`, and no other layer;
 /// none when git cannot list them.
-pub fn drop_gone_checkouts(db: &mut Connection, repo: &str) -> rusqlite::Result<()> {
+pub fn drop_gone_checkouts(
+    env: &ProcessEnv,
+    db: &mut Connection,
+    repo: &str,
+) -> rusqlite::Result<()> {
     // Read before git lists the worktrees, so one added meanwhile is not taken for one gone.
     let mut held = checkout_layers(db)?;
     let main = checkout_layer(None);
@@ -225,7 +250,7 @@ pub fn drop_gone_checkouts(db: &mut Connection, repo: &str) -> rusqlite::Result<
     if held.is_empty() {
         return Ok(());
     }
-    let Some(listed) = listed_worktree_layers(repo) else {
+    let Some(listed) = listed_worktree_layers(env, repo) else {
         return Ok(());
     };
     held.retain(|layer| !listed.contains(layer));
@@ -238,8 +263,8 @@ pub const DATA_DIR_NAME: &str = ".code-graph";
 /// The graph file of the folder `repo`, for the command, the MCP server and the package's
 /// `graphDbPath` alike: the one in its main checkout when it is the top of a linked worktree
 /// (`main_checkout_of`), else the one in the folder itself.
-pub fn graph_file(repo: &str) -> String {
-    let main = main_checkout_of(repo);
+pub fn graph_file(env: &ProcessEnv, repo: &str) -> String {
+    let main = main_checkout_of(env, repo);
     let top = main.as_deref().unwrap_or(repo).trim_end_matches('/');
     format!("{top}/{DATA_DIR_NAME}/graph.db")
 }
@@ -247,23 +272,27 @@ pub fn graph_file(repo: &str) -> String {
 /// The main checkout of the linked worktree whose top folder is `dir`; `None` for any other folder,
 /// and for a worktree whose main checkout is bare, missing or cannot be told. A main checkout's
 /// `.git` is a folder, so it is told apart without running git.
-fn main_checkout_of(dir: &str) -> Option<String> {
+fn main_checkout_of(env: &ProcessEnv, dir: &str) -> Option<String> {
     if !Path::new(dir).join(".git").is_file() {
         return None;
     }
-    let out = git_of_folder(dir, &["rev-parse", "--git-dir", "--git-common-dir"])?;
+    let out = git_of_folder(env, dir, &["rev-parse", "--git-dir", "--git-common-dir"])?;
     let mut folders = real_paths(dir, out.lines());
     let (own, shared) = (folders.next()??, folders.next()??);
     if own == shared {
         return None;
     }
-    let listed = git_of_folder(dir, &["worktree", "list", "--porcelain"])?;
+    let listed = git_of_folder(env, dir, &["worktree", "list", "--porcelain"])?;
     let main = listed.lines().next()?.strip_prefix("worktree ")?;
     // With a separate git folder git lists that folder itself, which holds no `.git`.
     if !Path::new(main).join(".git").exists() {
         return None;
     }
-    let out = git_of_folder(main, &["rev-parse", "--is-bare-repository", "--git-dir"])?;
+    let out = git_of_folder(
+        env,
+        main,
+        &["rev-parse", "--is-bare-repository", "--git-dir"],
+    )?;
     let mut lines = out.lines();
     let checked_out = lines.next() == Some("false");
     let its_own = real_paths(main, lines).next()?? == shared;
@@ -272,8 +301,8 @@ fn main_checkout_of(dir: &str) -> Option<String> {
 
 /// `git` for the repo the folder `dir` itself is in, whatever repo the environment names: in a hook
 /// git sets GIT_DIR, which would answer for that checkout in every folder.
-fn git_of_folder(dir: &str, args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
+fn git_of_folder(env: &ProcessEnv, dir: &str, args: &[&str]) -> Option<String> {
+    let mut command = env.command("git");
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"] {
         command.env_remove(name);
     }
@@ -500,12 +529,14 @@ pub struct Source {
 /// chooses, refused when it has none; it builds nothing. Both ways open the file only to read it: the
 /// TypeScript command line would upgrade an older graph in place, which this binary leaves to `code-graph index`.
 pub fn open_read(
+    env: &ProcessEnv,
     repo: &str,
     reference: Option<&str>,
     read_only: bool,
     name_repo: bool,
 ) -> Result<GraphRead, String> {
     open_source(
+        env,
         repo,
         reference,
         read_only,
@@ -520,6 +551,7 @@ pub fn open_read(
 /// that keeps graphs open across reads hands one it holds. Choosing the layer and every lookup of the
 /// answer run in one read transaction, begun here (`GraphRead`).
 pub fn open_source(
+    env: &ProcessEnv,
     repo: &str,
     reference: Option<&str>,
     read_only: bool,
@@ -542,14 +574,14 @@ pub fn open_source(
             "no code graph at {file}; name the graph database file a code-graph index or a host built"
         ));
     }
-    let file = source_file(repo, source);
+    let file = source_file(env, repo, source);
     if named.is_none() && !Path::new(&file).exists() {
         return Err(no_graph());
     }
     let target_commit = match reference {
-        None => resolve_commit(repo, "HEAD"),
+        None => resolve_commit(env, repo, "HEAD"),
         Some(reference) => Some(
-            resolve_commit(repo, reference)
+            resolve_commit(env, repo, reference)
                 .ok_or_else(|| format!("{reference} names no commit in {repo}"))?,
         ),
     };
@@ -573,7 +605,7 @@ pub fn open_source(
     graph.begin_reading().map_err(|error| error.message)?;
     let layer_name = match &source.layer {
         Some(layer) => Some(layer.clone()),
-        None => read_layer(graph.connection(), repo, target_commit.as_deref())
+        None => read_layer(env, graph.connection(), repo, target_commit.as_deref())
             .map_err(|error| format!("{file}: {error}"))?,
     };
     let info = match &layer_name {
@@ -592,7 +624,7 @@ pub fn open_source(
             };
             return Err(format!(
                 "the code graph at {file} holds the diff layers code-graph diff builds, but neither {}; {build}",
-                unnamed_layers(repo)
+                unnamed_layers(env, repo)
             ));
         }
         if named.is_none() && source.layer.is_none() {
@@ -603,7 +635,7 @@ pub fn open_source(
                 "no layer {}",
                 js_json::stringify(&Value::String(layer.clone()))
             ),
-            None => format!("neither {}", unnamed_layers(repo)),
+            None => format!("neither {}", unnamed_layers(env, repo)),
         };
         return Err(format!(
             "{missing} in the code graph at {file}; name a layer the graph holds"
@@ -649,8 +681,8 @@ pub fn refuse_other_schema(
 }
 
 /// The layers `read_layer` chooses between, as a refusal names them after "neither".
-fn unnamed_layers(repo: &str) -> String {
-    let own = own_layer(repo).map_or(String::new(), |layer| format!(" ({layer})"));
+fn unnamed_layers(env: &ProcessEnv, repo: &str) -> String {
+    let own = own_layer(env, repo).map_or(String::new(), |layer| format!(" ({layer})"));
     format!("this checkout's layer{own} nor the layer {BASE_LAYER}")
 }
 
@@ -677,8 +709,8 @@ fn named_file(source: &Source) -> Option<String> {
 
 /// The graph database file a read of `repo` from `source` opens: the one `source` names, else the
 /// repo's own.
-pub fn source_file(repo: &str, source: &Source) -> String {
-    named_file(source).unwrap_or_else(|| graph_file(repo))
+pub fn source_file(env: &ProcessEnv, repo: &str, source: &Source) -> String {
+    named_file(source).unwrap_or_else(|| graph_file(env, repo))
 }
 
 /// The folder a relative path in a message is read against: the current one.

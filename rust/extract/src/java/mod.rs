@@ -20,8 +20,8 @@ use crate::contract::{
 use crate::js::trim;
 use crate::kit::{member_hint, slash_file_row};
 use crate::tree16::{
-    self, COMMENT_TYPES, Source16, callable_signature, descendants_of_type, doc_of_with, end_line,
-    named, normalized_hash_with, signature_of, start, start_line,
+    self, COMMENT_TYPES, Source16, ancestors, callable_signature, descendants_of_type, doc_of_with,
+    end_line, named, normalized_hash_with, signature_of, start, start_line,
 };
 use builtins::{BUILTINS, JAVA_LANG_TYPES};
 use type_uses::{Named, kept, last_name, members_declared, type_use_at};
@@ -155,6 +155,9 @@ struct TypeDecl<'t> {
     symbol: usize,
     outer: Option<usize>,
 }
+
+/// The nodes that hold the statements a local class is declared among and in scope in (6.3).
+const LOCAL_SCOPES: &[&str] = &["block", "constructor_body", "switch_block_statement_group"];
 
 /// A declaration's place: a member of a named type, a member of an anonymous class, at the file's top level, or local to a block.
 enum Place<'t> {
@@ -1127,6 +1130,73 @@ impl<'t> Lookup<'_, '_, 't> {
         if self.hiding.contains(name) {
             return Found::Unknown;
         }
+        self.type_not_hidden(name, from, seen)
+    }
+
+    /// The type `new X()` creates by the simple name `name` (15.9.1): of the declarations whose scope
+    /// `call` is in, the nearest one's (6.3, 6.4.1), a local class among them.
+    fn type_created(&self, name: &str, call: Node<'t>, from: Option<usize>) -> Found {
+        if !self.hiding.contains(name) {
+            return self.type_not_hidden(name, from, &[]);
+        }
+        let is_named = |n: &Node<'_>| {
+            let own = n.child_by_field_name("name");
+            own.is_some_and(|own| self.text(own) == name)
+        };
+        let mut inner = call;
+        for at in ancestors(call) {
+            if LOCAL_SCOPES.contains(&at.kind()) {
+                if at.has_error() {
+                    return Found::Unknown;
+                }
+                // The scope of a local class is its own declaration and the rest of its block (6.3).
+                let local = named(at).into_iter().find(|n| {
+                    type_declaration(n.kind()).is_some() && is_named(n) && start(*n) <= start(inner)
+                });
+                if let Some(t) = local.and_then(|n| self.java.types.get(&n.id())) {
+                    return Found::Decl(*t);
+                }
+            } else if let Some(&t) = self.java.types.get(&at.id())
+                && at.child_by_field_name("body") == Some(inner)
+            {
+                match self.members_of(t, &[]) {
+                    Some(members) if members.builtin.contains(name) => return Found::Unknown,
+                    Some(members) => match members.types.get(name).map(Vec::as_slice) {
+                        Some([one]) => return Found::Decl(*one),
+                        Some(_) => return Found::Unknown,
+                        None => {}
+                    },
+                    None => return Found::Unknown,
+                }
+            } else if at.kind() == "class_body"
+                && at
+                    .parent()
+                    .is_some_and(|p| ANONYMOUS_HOLDERS.contains(&p.kind()))
+            {
+                // What an anonymous class does not declare it may inherit.
+                let own = named(at)
+                    .into_iter()
+                    .find(|n| type_declaration(n.kind()).is_some() && is_named(n));
+                return own
+                    .and_then(|n| self.java.types.get(&n.id()))
+                    .map_or(Found::Unknown, |t| Found::Decl(*t));
+            }
+            let parameters = at.child_by_field_name("type_parameters");
+            let is_parameter = |p: Node<'_>| {
+                let own = named(p).into_iter();
+                own.filter(|c| matches!(c.kind(), "type_identifier" | "identifier"))
+                    .any(|c| self.text(c) == name)
+            };
+            if parameters.is_some_and(|all| named(all).into_iter().any(is_parameter)) {
+                return Found::Unknown;
+            }
+            inner = at;
+        }
+        self.type_not_hidden(name, from, &[])
+    }
+
+    /// `type_named` for a name no local class or type parameter in scope has.
+    fn type_not_hidden(&self, name: &str, from: Option<usize>, seen: &[usize]) -> Found {
         let mut at = from;
         while let Some(t) = at {
             let Some(members) = self.members_of(t, seen) else {
@@ -1721,7 +1791,7 @@ impl<'t> Lookup<'_, '_, 't> {
                 }
                 let text = self.text(name);
                 let mark = if simple {
-                    let found = self.found_symbol(self.type_named(&text, from, &[]));
+                    let found = self.found_symbol(self.type_created(&text, call, from));
                     Self::found_mark(found, &text)
                 } else {
                     Mark::default()

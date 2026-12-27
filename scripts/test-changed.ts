@@ -19,7 +19,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
-const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts", "python-constructions"];
+const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts", "python-constructions", "python-narrowing"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
 const JAVA_TOOL = ["java-tool", "java-may-edges", "java-type-uses", "java-cross-file-reads"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
@@ -41,7 +41,7 @@ const RESOLVE = ["native/resolve", "native/name-based-reasons", "imports", "impo
 export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build": ["native/build", "native/graph-db", "cli/checkout-layers"],
   "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
-  "rust/build/src/git_source": ["native/rest-tooling", "no-commit"],
+  "rust/build/src/git_source": ["native/call-environment", "native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice", "stylesheet-selectors"],
   "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "sql-call-site", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
@@ -60,19 +60,20 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/tools.json": ["mcp/server", ...SAVED_TOOL_LIST],
 
   "rust/core": ["package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
+  "rust/core/src/build": ["native/call-environment", "package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
   "rust/core/src/handle": ["native/graph-database", "graph-read-only"],
   "rust/core/src/knowledge": ["native/knowledge-writes", "native/rest-knowledge", "knowledge-transfer"],
 
   "rust/extract": ["functions", "common-kinds", "link-position", "call-states", "doc-comments"],
   "rust/extract/src/bash": ["bash", "native/code-languages"],
-  "rust/extract/src/c": ["c", "c-type-uses", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/c": ["constructors", "c", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
   "rust/extract/src/cpp": ["cpp", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/css": ["stylesheets", "stylesheet-selectors"],
   "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go-type-uses", "go", "go-fields", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages"],
   "rust/extract/src/html": ["selector-links"],
-  "rust/extract/src/java": ["java-type-uses", "java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
+  "rust/extract/src/java": ["java-type-uses", "local-class-scope", "java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
   "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "python-type-uses", "native/python", "dead-languages"],
   "rust/extract/src/python/flow": ["python-bindings", "python-possible-bindings", "native/python"],
@@ -117,7 +118,8 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/card": ["card-rows", "native/lookup-symbol", "setting-order", "setting-readers", "table-readers", "type-uses"],
   "rust/read/src/concept_list": ["concept-queries"],
   "rust/read/src/concepts": ["concept-queries", "native/knowledge"],
-  "rust/read/src/dead_code": ["dead-code", "concept-queries", "typescript/namespace-reexports", "native/audits", "type-uses", "value-references", "typescript/field-instantiation", "typescript/function-values", "dead-interfaces", "typescript/missed-uses", "dead-languages"],
+  "rust/read/src/constructors": ["constructors", "impact", "card-rows", "dead-code", "cli/diff"],
+  "rust/read/src/dead_code": ["dead-code", "constructors", "concept-queries", "typescript/namespace-reexports", "native/audits", "type-uses", "value-references", "typescript/field-instantiation", "typescript/function-values", "dead-interfaces", "typescript/missed-uses", "dead-languages"],
   "rust/read/src/diff": ["cli/diff", "type-uses"],
   "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
   "rust/read/src/find": ["find-ranking", "native/find", "setting-order", "signature-search", "impact", "stylesheets"],
@@ -152,6 +154,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run", "native/language-tools"],
   "rust/tools/src/clangd": ["c-tool", "native/c-cpp-tools", "cpp-may-edges"],
+  "rust/tools/src/environment": ["native/call-environment", "native/build-installs", "tool-cannot-run"],
   "rust/tools/src/go": [...GO_TOOL, "native/go-tools", "helper-failures"],
   "rust/tools/src/java": [...JAVA_TOOL, "native/java-tools", "helper-failures"],
   "rust/tools/src/lsp": ["c-tool", "native/c-cpp-tools", "native/ty-tool", "native/language-tools"],
@@ -165,7 +168,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/room": ["cli/diff"],
   "rust/tools/src/running": ["cli/diff-interrupt", "helper-failures", "native/typescript-tools", "native/go-tools", "native/java-tools", "native/rust-tools", "pyrefly-tool"],
   "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates", "rust-vendored-crates"],
-  "rust/tools/src/ty": ["native/ty-tool", "python-scripts", "python-constructions"],
+  "rust/tools/src/ty": ["native/ty-tool", "python-scripts", "python-constructions", "python-narrowing"],
   "rust/tools/src/typescript": ["native/typescript-tools", ...COMPILER_FAILURES],
 
   "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],

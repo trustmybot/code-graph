@@ -4,8 +4,8 @@
 use crate::handle::GraphRef;
 use code_graph_build::database::open_graph_db_at;
 use code_graph_build::layer::{BuildOptions, build_layer};
-use code_graph_cli::build_setup::{TYPE_BASED, download, install_build_tools};
-use code_graph_tools::{CopyPlaces, machine_places};
+use code_graph_cli::build_setup::{Downloads, TYPE_BASED, install_build_tools};
+use code_graph_tools::{CopyPlaces, ProcessEnv, machine_places};
 use napi::bindgen_prelude::{AsyncTask, Error, Result, Status};
 use napi::{Env, Task};
 use napi_derive::napi;
@@ -35,8 +35,9 @@ pub fn build_layer_by_name(
         .unwrap_or(code_graph_read::PROGRAM_NAME)
         .to_string();
     crate::forget_stale_graph(&db_file);
-    let mut db =
-        open_graph_db_at(Path::new(&db_file), &writer, Some(repo_dir.as_str())).map_err(failure)?;
+    let env = ProcessEnv::now();
+    let repo = Some((&env, repo_dir.as_str()));
+    let mut db = open_graph_db_at(Path::new(&db_file), &writer, repo).map_err(failure)?;
     let options = BuildOptions {
         force: force.unwrap_or(false),
         program: Some(writer),
@@ -70,26 +71,31 @@ pub struct BuildLayer {
     commit: String,
     layer: String,
     writer: String,
-    /// The places a type-based build installs the tools it misses into; none when it installs nothing.
-    installs_into: Option<CopyPlaces>,
-    build: Option<BuildOptions>,
+    /// Where the tools are found, with the environment copied as the call began: all the build
+    /// reads of it, and what its programs start with.
+    places: CopyPlaces,
+    /// What a type-based build installs the tools it misses with; none when it installs nothing.
+    downloads: Option<Downloads>,
+    build: BuildOptions,
 }
 
 impl BuildLayer {
     fn run(&mut self) -> Result<String> {
-        if let Some(places) = &self.installs_into {
+        let places = &self.places;
+        if let Some(downloads) = &self.downloads {
             // A failure never fails the build: the layer's note says why and names `tools install`.
-            let _ = install_build_tools(&self.repo_dir, &self.commit, places, &download);
+            let fetch = |url: &str| downloads.fetch(url);
+            let _ = install_build_tools(&self.repo_dir, &self.commit, places, &fetch);
         }
-        let build = self.build.take().unwrap_or_default();
         let writer = &self.writer;
         let (repo_dir, commit, layer) = (&self.repo_dir, &self.commit, &self.layer);
         let open = |file: &str| {
             crate::forget_stale_graph(file);
-            open_graph_db_at(Path::new(file), writer, Some(repo_dir.as_str())).map_err(failure)
+            let repo = Some((&places.env, repo_dir.as_str()));
+            open_graph_db_at(Path::new(file), writer, repo).map_err(failure)
         };
         let stats = self.db.on(open, |db| {
-            build_layer(db, repo_dir, commit, layer, &build).map_err(failure)
+            build_layer(db, repo_dir, commit, layer, &self.build).map_err(failure)
         })?;
         serde_json::to_string(&stats).map_err(failure)
     }
@@ -138,17 +144,16 @@ pub fn build_layer_with(
         .or_else(|| options.places.as_ref().and_then(|p| p.program.clone()))
         .unwrap_or_else(|| code_graph_read::PROGRAM_NAME.to_string());
     let strategy_is_type_based = options.strategy.as_deref() == Some(TYPE_BASED);
-    let installs_into = (options.install_tools && strategy_is_type_based).then(|| {
-        options.places.clone().unwrap_or_else(|| {
-            let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-            machine_places(&env, &writer)
-        })
-    });
+    // Here, on JavaScript's thread: while the build runs, JavaScript may change the environment.
+    let places = options
+        .places
+        .unwrap_or_else(|| machine_places(&ProcessEnv::now(), &writer));
+    let downloads = (options.install_tools && strategy_is_type_based).then(Downloads::now);
     let build = BuildOptions {
         force: options.force,
         program: Some(writer.clone()),
         strategy: options.strategy,
-        places: options.places,
+        places: Some(places.clone()),
         typescript_script: options.typescript_script,
     };
     Ok(AsyncTask::new(BuildLayer {
@@ -157,7 +162,8 @@ pub fn build_layer_with(
         commit,
         layer,
         writer,
-        installs_into,
-        build: Some(build),
+        places,
+        downloads,
+        build,
     }))
 }

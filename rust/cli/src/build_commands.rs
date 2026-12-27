@@ -11,19 +11,18 @@ use code_graph_build::layer::{BuildOptions, build_layer};
 use code_graph_build::tool_edges::tool_in;
 use code_graph_cli::args::{self, Opt, Parsed, flag, text};
 use code_graph_cli::build_setup::{
-    TYPE_BASED, download, ignore_graph_folder, install_build_tools, strategy_of, typescript_script,
+    Downloads, TYPE_BASED, ignore_graph_folder, install_build_tools, strategy_of, typescript_script,
 };
 use code_graph_cli::commands::Fail;
-use code_graph_cli::repo::{self, OnDamage, PROGRAM};
+use code_graph_cli::repo::{self, Here, OnDamage, PROGRAM};
 use code_graph_cli::usage;
 use code_graph_extract::holds_no_code;
 use code_graph_read::{Graph, GraphError, js_json, text as lines};
 use code_graph_tools::{
-    CopyPlaces, InstallResult, LanguageTool, ToolCopy, ToolOf, install_tool, machine_places,
-    missing_tools, tool_line, tool_rows,
+    CopyPlaces, InstallResult, LanguageTool, ProcessEnv, ToolCopy, ToolOf, install_tool,
+    machine_places, missing_tools, tool_line, tool_rows,
 };
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// What a build command writes and its exit code.
@@ -48,16 +47,12 @@ impl Done {
     }
 }
 
-fn environment() -> HashMap<String, String> {
-    std::env::vars().collect()
-}
-
 fn parse(args: &[String], options: &[Opt]) -> Result<Parsed, Fail> {
     args::parse(args, options).map_err(Fail::Usage)
 }
 
 /// `indexCommand(args)`.
-pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
+pub fn index(args: &[String], here: &Here) -> Result<Done, Fail> {
     let values = parse(args, &[text("ref"), text("strategy"), flag("force")])?;
     if values.flag("help") {
         return Ok(Done::out(vec![usage::INDEX_USAGE.to_string()]));
@@ -70,9 +65,9 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
     }
     let strategy = strategy_of(values.text("strategy"))?;
     let name_repo = values.text("repo").is_some();
-    let repo = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
+    let repo = repo::repo_top(here, values.text("repo")).map_err(Fail::Failure)?;
     let reference = values.text("ref").unwrap_or("HEAD");
-    if values.text("ref").is_none() && has_no_commit(&repo) {
+    if values.text("ref").is_none() && has_no_commit(&here.env, &repo) {
         // The graph is built from a commit, and there is none yet.
         return Ok(Done::out(vec![if values.flag("json") {
             stringify(&json!({ "repo": repo, "skipped": "no commit yet" }))
@@ -83,14 +78,14 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
             )
         }]));
     }
-    let commit = resolve_commit(&repo, reference)
+    let commit = resolve_commit(&here.env, &repo, reference)
         .ok_or_else(|| Fail::Failure(format!("{reference} names no commit in {repo}")))?;
-    let own_layer = repo::own_layer(&repo).ok_or_else(|| {
+    let own_layer = repo::own_layer(&here.env, &repo).ok_or_else(|| {
         Fail::Failure(format!(
             "git does not say which checkout {repo} is, so there is no layer to build; run `git -C {repo} rev-parse --git-dir --git-common-dir` to see why"
         ))
     })?;
-    let file = repo::graph_file(&repo);
+    let file = repo::graph_file(&here.env, &repo);
     let asked = Asked {
         repo: repo.clone(),
         reference,
@@ -100,7 +95,7 @@ pub fn index(args: &[String], cwd: &Path) -> Result<Done, Fail> {
         force: values.flag("force"),
         json: values.flag("json"),
     };
-    index_into(&file, asked)
+    index_into(&here.env, &file, asked)
         .map_err(|fail| fail.with_damage_advice(OnDamage::Export, &file, &repo, name_repo))
 }
 
@@ -116,7 +111,7 @@ struct Asked<'a> {
 }
 
 /// Builds what was asked in the graph file `file`, unless it holds that already.
-fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
+fn index_into(env: &ProcessEnv, file: &str, asked: Asked) -> Result<Done, Fail> {
     let Asked {
         repo,
         reference,
@@ -129,17 +124,17 @@ fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
     let sql_failure = |e: rusqlite::Error| Fail::from(GraphError::from(e));
     let mut db = open_graph_db(Path::new(file), PROGRAM)?;
     ignore_graph_folder(file).map_err(Fail::Failure)?;
-    let env = environment();
-    let places = machine_places(&env, PROGRAM);
+    let places = machine_places(env, PROGRAM);
     // Before the layer is judged current, so a tool installed now makes a layer built without it stale.
     let (installed, failed) = if strategy == TYPE_BASED {
-        install_build_tools(&repo, &commit, &places, &download)
+        let downloads = Downloads::now();
+        install_build_tools(&repo, &commit, &places, &|url: &str| downloads.fetch(url))
     } else {
         Default::default()
     };
     let mut err: Vec<String> = installed;
     err.extend(failed.iter().map(|line| format!("{PROGRAM}: {line}")));
-    let typescript_script = typescript_script(&env);
+    let typescript_script = typescript_script(env);
     // The checkout's own layer, or a host's `base` a read would answer from just as well.
     let current = if force {
         None
@@ -149,8 +144,8 @@ fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
     };
     if let Some(layer) = current {
         // Before a layer is dropped: the rows may follow the one to go, which is then built last no more.
-        recheck_against_current(&mut db, PROGRAM, &repo, &layer, &commit)?;
-        repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
+        recheck_against_current(&mut db, PROGRAM, (env, &repo), &layer, &commit)?;
+        repo::drop_gone_checkouts(env, &mut db, &repo).map_err(sql_failure)?;
         return Ok(Done::with_err(
             vec![if json {
                 stringify(
@@ -179,7 +174,7 @@ fn index_into(file: &str, asked: Asked) -> Result<Done, Fail> {
     };
     let stats = build_layer(&mut db, &repo, &commit, &own_layer, &options)?;
     // After the build, which reuses the parses the dropped layers held.
-    repo::drop_gone_checkouts(&mut db, &repo).map_err(sql_failure)?;
+    repo::drop_gone_checkouts(env, &mut db, &repo).map_err(sql_failure)?;
     drop(db);
     let graph = Graph::open(file).map_err(Fail::from)?;
     let languages = code_graph_read::language_counts(&graph, &own_layer).map_err(Fail::from)?;
@@ -244,18 +239,18 @@ fn report_tool_of(language: &str, places: &CopyPlaces, repo: &Path) -> ToolOf {
 }
 
 /// `toolsCommand(args)`.
-pub fn tools(args: &[String], cwd: &Path) -> Result<Done, Fail> {
+pub fn tools(args: &[String], here: &Here) -> Result<Done, Fail> {
     let values = parse(args, &[])?;
     if values.flag("help") {
         return Ok(Done::out(vec![usage::TOOLS_USAGE.to_string()]));
     }
-    let places = machine_places(&environment(), PROGRAM);
+    let places = machine_places(&here.env, PROGRAM);
     // The repo the build would read, so the report and the install name the tool it runs.
-    let repo = PathBuf::from(repo::resolve(cwd, values.text("repo").unwrap_or(".")));
+    let repo = PathBuf::from(repo::resolve(&here.cwd, values.text("repo").unwrap_or(".")));
     let tool_of = |language: &str| tool_in(language, &places, Some(&repo));
     match values.positionals.split_first() {
         Some((action, languages)) if action == "install" => {
-            return install_tools(languages, &values, cwd, &places, &tool_of);
+            return install_tools(languages, &values, here, &places, &tool_of);
         }
         Some(_) => {
             return Err(Fail::Usage(format!(
@@ -290,24 +285,24 @@ fn is_language(name: &str) -> bool {
 }
 
 /// `indexedLanguages`: the languages of the repo's indexed code; refused when it has no graph yet.
-fn indexed_languages(cwd: &Path, repo_option: Option<&str>) -> Result<Vec<String>, Fail> {
-    let repo = repo::repo_top(cwd, repo_option).map_err(Fail::Failure)?;
+fn indexed_languages(here: &Here, repo_option: Option<&str>) -> Result<Vec<String>, Fail> {
+    let repo = repo::repo_top(here, repo_option).map_err(Fail::Failure)?;
     let refusal = || {
         Fail::Failure(format!(
             "no indexed code in {repo} to read the languages of; run {}, or name a language: `{PROGRAM} tools install <language>`",
             repo::index_command_text(&repo, "HEAD", repo_option.is_some())
         ))
     };
-    let file = repo::graph_file(&repo);
+    let file = repo::graph_file(&here.env, &repo);
     if !Path::new(&file).exists() {
         return Err(refusal());
     }
     let db = open_graph_db(Path::new(&file), PROGRAM)?;
     let failure = |e: rusqlite::Error| Fail::Failure(e.to_string());
-    let head = resolve_commit(&repo, "HEAD");
+    let head = resolve_commit(&here.env, &repo, "HEAD");
     // One read transaction, so a layer a host drops meanwhile is still read whole.
     let reading = db.unchecked_transaction().map_err(failure)?;
-    let layer = repo::read_layer(&reading, &repo, head.as_deref())
+    let layer = repo::read_layer(&here.env, &reading, &repo, head.as_deref())
         .map_err(failure)?
         .ok_or_else(refusal)?;
     code_graph_tools::layer_languages(&reading, &layer).map_err(failure)
@@ -318,7 +313,7 @@ fn indexed_languages(cwd: &Path, repo_option: Option<&str>) -> Result<Vec<String
 fn install_tools(
     named: &[String],
     values: &Parsed,
-    cwd: &Path,
+    here: &Here,
     places: &CopyPlaces,
     tool_of: &dyn Fn(&str) -> Option<&'static dyn LanguageTool>,
 ) -> Result<Done, Fail> {
@@ -349,7 +344,7 @@ fn install_tools(
         ));
     }
     let languages: Vec<String> = if named.is_empty() {
-        indexed_languages(cwd, values.text("repo"))?
+        indexed_languages(here, values.text("repo"))?
     } else {
         named
             .iter()
@@ -370,6 +365,8 @@ fn install_tools(
             ));
         }
         notes.extend(missing_notes);
+        let downloads = Downloads::now();
+        let fetch = |url: &str| downloads.fetch(url);
         for offer in offers {
             // The tool the offer names, which is what is installed.
             let Some(tool) = offer
@@ -380,7 +377,7 @@ fn install_tools(
             else {
                 continue;
             };
-            match install_tool(tool.copy(), places, None, None, &download) {
+            match install_tool(tool.copy(), places, None, None, &fetch) {
                 InstallResult::Installed(path) => installed.push(json!({
                     "tool": offer.tool,
                     "languages": offer.languages,

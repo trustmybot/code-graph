@@ -39,11 +39,11 @@ afterEach(() => {
 
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
-/** Each call of the graph as "file caller > name: target or state (reason)", by place, and the layer's note; `targetLine` adds the target's line, which tells overloads apart. */
+/** Each call of the graph as "file caller > name: target or state (reason)", by place, and the layer's note; `targetLine` adds the target's line, which tells overloads apart, and `references` the method references. */
 type Built = { calls: string[]; may: string[]; note: string | null };
 
 let repos = 0;
-async function index(files: Record<string, string>, targetLine = false): Promise<Built> {
+async function index(files: Record<string, string>, targetLine = false, references = false): Promise<Built> {
   const dir = path.join(scratch, `repo${repos++}`);
   const sha = gitRepo(dir, { ".gitignore": ".code-graph/\n", ...files });
   const db = openGraphDb(dir, null);
@@ -53,7 +53,7 @@ async function index(files: Record<string, string>, targetLine = false): Promise
       .query(
         `SELECT s.path, s.qualified_name AS caller, e.dst_name AS name, d.qualified_name${targetLine ? " || ':' || d.start_line" : ""} AS target, e.call_state AS state, e.reason, e.strategy
            FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
-          WHERE e.call_state IS NOT NULL ORDER BY s.path, e.pos`,
+          WHERE e.call_state IS NOT NULL ${references ? "OR e.kind = 'references'" : ""} ORDER BY s.path, e.pos`,
       )
       .all() as { path: string; caller: string; name: string; target: string | null; state: string; reason: string | null; strategy: string }[];
     const may = db
@@ -233,7 +233,7 @@ jdkDescribe("javac's adapter", () => {
   }
 
   /** A `java` whose threads have a small stack. */
-  const smallStack = (): void => standIn(`exec "${JAVA}" -Xss400k "$@"`);
+  const smallStack = (size = "400k"): void => standIn(`exec "${JAVA}" -Xss${size} "$@"`);
 
   /** A `java` that runs a copy of the adapter with `step`, a Java statement, where `anchor` ends. */
   function patched(anchor: string, step: string, ...options: string[]): void {
@@ -382,6 +382,75 @@ jdkDescribe("javac's adapter", () => {
     expect(note).toBe("2 files are nested deeper than 1000 levels; not parsed, such as p/Fn.java");
   });
 
+  /** `p/List.java`, `p/Fn.java` and `p/Up.java`, each nested deeper than code-graph reads, and one more name of each: a second type in a file, a member type and a field. */
+  const deepBeside = (files: Record<string, string>): Record<string, string> => {
+    const deep = `static int deep() { return ${"(".repeat(1100)}1${")".repeat(1100)}; }`;
+    return {
+      "p/List.java": lines("package p;", "public class List {", "  public static List of() { return null; }", "  public int size() { return 1; }", `  ${deep}`, "}", "class Record { static int tally() { return 1; } }"),
+      "p/Fn.java": lines("package p;", "public interface Fn {", "  int go();", `  ${deep}`, "}"),
+      "p/Up.java": lines("package p;", "public class Up {", "  /* a brace, { */ static class Node { static int id() { return 1; } }", "  public static StringBuilder out;", "  public static int max(int a, int b) { return a; }", `  ${deep}`, "}"),
+      ...files,
+    };
+  };
+  const inP = (name: string, imports: string, ...body: string[]): Record<string, string> => ({ [`p/${name}.java`]: lines("package p;", imports, `class ${name} {`, ...body, "}") });
+  const RUNS = ["  static int run(Runnable r) { return 1; }", '  static String run(Fn f) { return ""; }', "  static void put(int i) {}", "  static void put(String s) {}", "  static int one() { return 1; }"];
+
+  // Each call means what the left-out file declares, by the rule named; javac, without it, finds another.
+  test.each<[string, Record<string, string>, string[]]>([
+    ["a type of the package before an on-demand import's (JLS 6.4.1)", inP("User", "import java.util.*;", "  int a() { return List.of().size(); }", "  List made() { return null; }", "  int b() { return made().size(); }"), ["of: unresolved", "size: unresolved", "made: User.made", "size: unresolved"]],
+    ["a type of the package before java.lang's (7.3)", inP("User", "", "  int a() { return Record.tally(); }", "  void b(Record r) { r.toString(); }"), ["tally: unresolved", "toString: unresolved"]],
+    ["the type of a method's result in another file", { ...inP("User", "import java.util.*;", "  public static List made() { return null; }"), "q/Far.java": lines("package q;", "class Far {", "  int a() { return p.User.made().size(); }", "}") }, ["made: unresolved", "size: unresolved"]],
+    ["an overload that takes a type of it, given a lambda (15.12.2)", inP("User", "", ...RUNS, "  void a() { run(() -> one()); }"), ["run: unresolved", "one: User.one"]],
+    ["an overload chosen by the type of such a call, and of a `var` it gives", inP("User", "", ...RUNS, "  void a() { put(run(() -> one())); }", "  void b() { var x = run(() -> one()); put(x); }"), ["put: unresolved", "run: unresolved", "one: User.one", "run: unresolved", "one: User.one", "put: unresolved"]],
+    ["a method reference to a method with an overload that takes a type of it", inP("User", "", "  static Object at(Object o) { return o; }", "  static Object at(Fn f) { return f; }", "  Object a() { return (java.util.function.Function<String, Object>) User::at; }"), ["at: null"]],
+    ["a method an on-demand static import gives through a type below it (7.5.4)", { "p/Low.java": lines("package p;", "public class Low extends Up {}"), "q/User.java": lines("package q;", "import static java.lang.Math.*;", "import static p.Low.*;", "class User {", "  int a() { return max(1, 2) + abs(3); }", "}") }, ["max: unresolved", "abs: external"]],
+    ["a variable a single static import gives (7.5.3)", { "q/User.java": lines("package q;", "import static java.lang.System.*;", "import static p.Up.out;", "class User {", "  void a() { out.append(1); out.toString(); }", "}") }, ["append: unresolved", "toString: unresolved"]],
+    ["a member type inherited from it, before the package's (8.5)", { "p/Node.java": lines("package p;", "class Node { static int id() { return 2; } }"), "p/User.java": lines("package p;", "class User extends Up {", "  int a() { return Node.id(); }", "}") }, ["id: unresolved"]],
+  ])("javac's answer is not taken where a file nested too deeply may declare %s", async (_, files, expected) => {
+    const { calls } = await index(deepBeside(files), false, true);
+    expect(calls.map((call) => call.slice(call.indexOf(" > ") + 3))).toEqual(expected);
+  });
+
+  test("beside such a file, a call that cannot mean what it declares keeps its answer: arguments its types cannot take, a nearer declaration, an import of the name", async () => {
+    const { calls } = await index(
+      deepBeside({
+        ...inP("User", "import java.util.*;", ...RUNS, "  static void set(Integer i) {}", "  static void set(List l) {}", "  void a() { set(3); put(one()); new ArrayList<String>().size(); }", "  void b() { var x = one(); put(x); }"),
+        "q/Far.java": lines("package q;", "import java.util.Set;", "class Far {", "  static class Record { void tally() {} }", "  int a(Set<String> l) { new Record().tally(); return l.size(); }", "}"),
+      }),
+      true,
+    );
+    expect(calls.map((call) => call.slice(call.indexOf(" > ") + 3))).toEqual(["set: User.set:9", "put: User.put:6", "one: User.one:8", "ArrayList: external", "size: external", "one: User.one:8", "put: User.put:6", "Record: Far.Record:4", "tally: Far.Record.tally:4", "size: external"]);
+  });
+
+  test("one that declares a class of another source root too leaves a call from its own root unresolved", async () => {
+    const pack = (body: string) => lines("package p;", `public class Pack { public static int tie() { return ${body}; } }`);
+    const use = lines("package p;", "class Use { int use() { return Pack.tie(); } }");
+    const { calls } = await index({ "main/p/Pack.java": pack(`${"(".repeat(1100)}1${")".repeat(1100)}`), "main/p/Use.java": use, "test/p/Pack.java": pack("2"), "test/p/Use2.java": use.replace("Use", "Use2") });
+    expect(calls).toEqual(["main/p/Use.java Use.use > tie: unresolved", "test/p/Use2.java Use2.use > tie: Pack.tie"]);
+  });
+
+  test("a file too large to parse is left out the same way", async () => {
+    const large = lines("package p;", "public class List {", "  public static List of() { return null; }", `  // ${"x".repeat(1_000_000)}`, "}");
+    const { calls } = await index({ "p/List.java": large, ...inP("User", "import java.util.*;", "  Object a() { return List.of(); }") });
+    expect(calls).toEqual(["p/User.java User.a > of: unresolved"]);
+  });
+
+  test("a constant declared `var`, which no field may be, keeps its value where javac fails at its file", async () => {
+    smallStack();
+    const big = lines("class Big {", "  public static final var WIDE = 1 << 16;", `  static int sound() { return ${DEEP}; }`, "}");
+    const use = lines("class Use {", "  static void f(byte x) {}", "  static void f(int x) {}", "  void at(boolean c, byte b) { f(c ? b : Big.WIDE); }", "}");
+    const { calls } = await index({ "Big.java": big, "Use.java": use }, true);
+    expect(calls.filter((call) => call.startsWith("Use.java"))).toEqual(["Use.java Use.at > f: Use.f:3"]);
+  });
+
+  test("a file's own syntax error beside a body that is left out is no new one", async () => {
+    smallStack();
+    const dock = lines("class Dock {", "  int tide() { return 2; }", `  static Object sound = ${DEEP}`, "  int depth() { return 3; }", "}");
+    const { calls, note } = await index({ "Boat.java": HARBOR["Boat.java"], "Dock.java": dock });
+    expect(note).toStartWith(HEAD);
+    expect(calls.filter((call) => call.startsWith("Boat.java"))).toEqual(WHOLE.filter((call) => call.startsWith("Boat.java")));
+  });
+
   test("one that declares a healthy file's class costs that file nothing", async () => {
     const node = lines("class Node {", "  static int tie() { return knot(); }", "  static int knot() { return 1; }", "}");
     const use = lines("class Use {", "  int use() { return Node.tie(); }", "}");
@@ -390,8 +459,9 @@ jdkDescribe("javac's adapter", () => {
   });
 
   test("a file javac cannot parse leaves Java to name-based resolution, and the note names the file", async () => {
-    smallStack();
-    const { calls, note } = await index(beside(900));
+    // Small enough that javac overflows as it parses, however fast its own code runs by then.
+    smallStack("300k");
+    const { calls, note } = await index(beside(980));
     expect(calls.length).toBeGreaterThan(0);
     expect(calls.filter((call) => !call.endsWith(" name-based"))).toEqual([]);
     expect(note).toBe("java: javac failed (the javac adapter failed: javac cannot read p/Fn.java: StackOverflowError), so name-based resolution");

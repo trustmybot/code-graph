@@ -15,9 +15,8 @@ use crate::contract::{LanguageTool, ToolAnswer, ToolCall, ToolNode};
 use crate::copy::{
     TOOL_PATHS_FILE, copy_name, installer_places, tool_folder, tool_paths, user_copy,
 };
-use crate::kit::{
-    CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, cwd, file_name, join, machine_places, on_path,
-};
+use crate::environment::ProcessEnv;
+use crate::kit::{CopyPlaces, PATH_DELIMITER, cwd, file_name, join, on_path};
 use crate::python_init::Constructions;
 use crate::running::stopped;
 
@@ -412,7 +411,7 @@ static CHOICES: LazyLock<Mutex<HashMap<ChoiceKey, PythonChoice>>> =
 /// process for each setting, places, repo and programs found ([`programs_found`]). `repo` is any folder in the repo, None the working
 /// folder; its top ([`repo_top`]) is the repo read, or the folder given when none is found above.
 pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice {
-    let setting = std::env::var(PYTHON_TOOL_ENV).ok();
+    let setting = places.env.get(PYTHON_TOOL_ENV).map(str::to_string);
     let top = match repo {
         Some(repo) => repo_top(repo).or_else(|| Some(repo.to_path_buf())),
         None => repo_top(Path::new(".")),
@@ -438,13 +437,6 @@ pub fn python_tool_in(places: &CopyPlaces, repo: Option<&Path>) -> PythonChoice 
         choices.insert(key, choice.clone());
     }
     choice
-}
-
-/// Python's tool, as it is chosen for the machine's places and the working folder's repo.
-pub fn python_tool() -> &'static dyn LanguageTool {
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let places = machine_places(&env, PROGRAM_NAME);
-    python_tool_in(&places, None).tool
 }
 
 /// The environment variable that chooses Python's modules: a comma list of module names, or
@@ -573,9 +565,9 @@ impl PythonModules {
         Ok(on)
     }
 
-    /// The modules [`PYTHON_MODULES_ENV`] turns on now for a tool.
-    pub fn chosen(tool: PythonTool) -> Result<PythonModules, String> {
-        PythonModules::named(std::env::var(PYTHON_MODULES_ENV).ok().as_deref(), tool)
+    /// The modules [`PYTHON_MODULES_ENV`] of `env` turns on for a tool.
+    pub fn chosen(tool: PythonTool, env: &ProcessEnv) -> Result<PythonModules, String> {
+        PythonModules::named(env.get(PYTHON_MODULES_ENV), tool)
     }
 }
 
@@ -723,8 +715,8 @@ mod choice_tests {
             CopyPlaces {
                 search_path: self.at("bin").to_string_lossy().into_owned(),
                 state_dir: self.at("state").to_string_lossy().into_owned(),
-                program: None,
                 home: Some(self.at("home").to_string_lossy().into_owned()),
+                ..CopyPlaces::default()
             }
         }
 

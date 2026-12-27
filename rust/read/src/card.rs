@@ -1,6 +1,9 @@
 //! A symbol's card and the lookups that answer with cards: a symbol by name and the calls to it.
 //! A key the answer has only when present is absent otherwise.
 use crate::areas::{self, Area, SymbolAreas, SymbolAt};
+use crate::constructors::{
+    self, CONSTRUCTION, MAY_CONSTRUCTION, MAY_COPY, Run, SEVERAL_CONSTRUCTORS,
+};
 use crate::find::{
     self, FILE_KIND, NamedRows, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row,
 };
@@ -440,6 +443,33 @@ fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<V
         .collect()
 }
 
+/// The constructions that run or may run the one constructor of `runs`: `refsInto`, each with how many
+/// constructors that is one of and its edge kind.
+fn constructions_of(db: &Connection, runs: &[Run]) -> rusqlite::Result<Vec<(Ref, i64, String)>> {
+    if runs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let runs = constructors::by_class(runs);
+    let ids: Vec<i64> = runs.keys().copied().collect();
+    db.prepare_cached(&format!(
+        "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.line, e.dst_id, e.kind, {MAY_COPY} FROM edges e {NAMED_SOURCE}
+          WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND {CONSTRUCTION} ORDER BY s.path, e.line"
+    ))?
+    .query_map([json_ids(&ids)], |row| {
+        let from = Ref {
+            id: row.get(0)?,
+            qualified_name: row.get(1)?,
+            kind: row.get(2)?,
+            path: row.get(3)?,
+            line: row.get(4)?,
+            type_only: false,
+        };
+        let class: i64 = row.get(5)?;
+        Ok((from, runs[&class][0].one_of(row.get(7)?), row.get(6)?))
+    })?
+    .collect()
+}
+
 /// `refRows`: one row per referring symbol (or file), with its lines.
 fn ref_rows(refs: &[Ref]) -> Vec<RefRow> {
     let loading: HashSet<i64> = refs.iter().filter(|r| !r.type_only).map(|r| r.id).collect();
@@ -598,6 +628,106 @@ fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result
     db.prepare_cached(&sql)?
         .query_map(params![layer, json_ids(ids)], may_edge_ref)?
         .collect()
+}
+
+/// The possible calls into the constructor `id`: a construction of its class when that has several, and
+/// the may edges into its class.
+fn may_constructions_into(
+    db: &Connection,
+    layer: &str,
+    id: i64,
+) -> rusqlite::Result<Vec<MayEdgeRef>> {
+    let runs = constructors::run_by(db, &[id])?;
+    let mut refs: Vec<MayEdgeRef> = constructions_of(db, &runs)?
+        .into_iter()
+        .filter(|(from, of, _)| from.id != id && *of > 1)
+        .map(|(from, of, edge)| MayEdgeRef {
+            id: from.id,
+            qualified_name: from.qualified_name,
+            kind: from.kind,
+            path: from.path,
+            line: from.line,
+            edge,
+            rule: SEVERAL_CONSTRUCTORS.to_string(),
+            candidates: of,
+        })
+        .collect();
+    if runs.is_empty() {
+        return Ok(refs);
+    }
+    let runs = constructors::by_class(&runs);
+    let classes: Vec<i64> = runs.keys().copied().collect();
+    let sql = format!(
+        "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.kind AS edge, e.rule, e.candidates, e.dst_id AS target FROM may_edges e {NAMED_SOURCE}
+          WHERE e.layer = ? AND e.dst_id IN (SELECT value FROM json_each(?)) AND {MAY_CONSTRUCTION} ORDER BY s.path, e.line"
+    );
+    let mut into_classes = db.prepare_cached(&sql)?;
+    let mut rows = into_classes.query(params![layer, json_ids(&classes)])?;
+    while let Some(row) = rows.next()? {
+        let mut possible = may_edge_ref(row)?;
+        let class: i64 = row.get(8)?;
+        possible.candidates *= runs[&class][0].one_of(false);
+        refs.push(possible);
+    }
+    Ok(refs)
+}
+
+/// The possible calls into a constructor by the constructions `row` writes, proven or not.
+fn may_constructions_out_of(
+    db: &Connection,
+    layer: &str,
+    row: &SymbolRow,
+) -> rusqlite::Result<Vec<MayEdgeRef>> {
+    let from = "(e.src_id = ?1 OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?1))";
+    // A construction in place of a may edge has no candidates of its own.
+    let written: Vec<(i64, Option<i64>, String, String, Option<i64>, bool)> = db
+        .prepare_cached(&format!(
+            "SELECT e.dst_id, e.line, e.kind, '{SEVERAL_CONSTRUCTORS}', NULL, {MAY_COPY} FROM edges e WHERE {from} AND e.dst_id IS NOT NULL AND {CONSTRUCTION}
+            UNION ALL SELECT e.dst_id, e.line, e.kind, e.rule, e.candidates, 0 FROM may_edges e WHERE {from} AND e.layer = ?2 AND {MAY_CONSTRUCTION} ORDER BY 2, 1"
+        ))?
+        .query_map(params![row.id, layer], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let classes: Vec<i64> = written.iter().map(|(class, ..)| *class).collect();
+    let runs = constructors::by_class(&constructors::run_in(db, &classes)?);
+    let named = constructors_named(db, runs.values().flatten())?;
+    let mut refs = Vec::new();
+    for (class, line, edge, rule, candidates, may_copy) in written {
+        for run in runs.get(&class).into_iter().flatten() {
+            // A proven run is a callee, and a constructor's own `this(…)` never runs itself.
+            let of = run.one_of(may_copy);
+            if candidates.is_none() && (of == 1 || run.constructor == row.id) {
+                continue;
+            }
+            let to = &named[&run.constructor];
+            refs.push(MayEdgeRef {
+                id: to.id,
+                qualified_name: to.qualified_name.clone(),
+                kind: to.kind.clone(),
+                path: to.path.clone(),
+                line,
+                edge: edge.clone(),
+                rule: rule.clone(),
+                candidates: candidates.unwrap_or(1) * of,
+            });
+        }
+    }
+    Ok(refs)
+}
+
+/// The symbols of the constructors of `runs`, by id.
+fn constructors_named<'a>(
+    db: &Connection,
+    runs: impl Iterator<Item = &'a Run>,
+) -> rusqlite::Result<HashMap<i64, SymbolRow>> {
+    let ids: Vec<i64> = runs.map(|run| run.constructor).collect();
+    db.prepare_cached(&format!(
+        "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s WHERE s.id IN (SELECT value FROM json_each(?))"
+    ))?
+    .query_map([json_ids(&ids)], symbol_row)?
+    .map(|row| row.map(|row| (row.id, row)))
+    .collect()
 }
 
 /// `mayEdgesOutOf`: may edges out of the symbol `id` and the unnamed functions it owns, each to its target.
@@ -794,6 +924,7 @@ fn setting_reader_rows(
 }
 
 /// One edge out of a symbol as its callees read it.
+#[derive(Clone)]
 struct CalleeEdge {
     dst_name: String,
     kind: String,
@@ -804,13 +935,48 @@ struct CalleeEdge {
     dst_id: Option<i64>,
     target_name: Option<String>,
     target_path: Option<String>,
+    /// Whether it may copy an object where it constructs a class (`MAY_COPY`).
+    may_copy: bool,
+}
+
+/// `edges` with, after each construction, one to each constructor it is proven to run: a further end
+/// of the one call, so with no call state.
+fn with_constructors(db: &Connection, edges: Vec<CalleeEdge>) -> rusqlite::Result<Vec<CalleeEdge>> {
+    let constructed = |e: &CalleeEdge| {
+        let call = ["calls", "instantiates"].contains(&e.kind.as_str());
+        e.dst_id
+            .filter(|_| call && e.call_state.as_deref() == Some("resolved"))
+    };
+    let classes: Vec<i64> = edges.iter().filter_map(constructed).collect();
+    let runs = constructors::run_in(db, &classes)?;
+    let named = constructors_named(db, runs.iter())?;
+    let runs = constructors::by_class(&runs);
+    let mut all = Vec::new();
+    for edge in edges {
+        let class = constructed(&edge);
+        all.push(edge.clone());
+        let runs = class.and_then(|id| runs.get(&id)).into_iter().flatten();
+        for run in runs.filter(|run| run.one_of(edge.may_copy) == 1) {
+            let to = &named[&run.constructor];
+            all.push(CalleeEdge {
+                dst_name: to.name.clone(),
+                call_state: None,
+                dst_id: Some(to.id),
+                target_name: Some(to.qualified_name.clone()),
+                target_path: Some(to.path.clone()),
+                ..edge.clone()
+            });
+        }
+    }
+    Ok(all)
 }
 
 /// The callees of `row`: what it and the unnamed functions it owns reference, one row each, reads
-/// of keys and fields, the types it names, what it re-exports and the trait it implements, left out.
+/// of keys and fields, the types it names, what it re-exports and the trait it implements, left out. A
+/// construction's class is followed by the constructor it is proven to run.
 fn callee_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<CalleeRow>> {
     let sql = format!(
-        "SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path
+        "SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path, {MAY_COPY}
            FROM edges e LEFT JOIN symbols d ON d.id = e.dst_id
           WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}', '{TYPE_USE_EDGE}', '{RE_EXPORT_EDGE}', '{IMPLEMENTS_EDGE}') ORDER BY e.line"
     );
@@ -827,9 +993,11 @@ fn callee_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<CalleeR
                 dst_id: r.get(6)?,
                 target_name: r.get(7)?,
                 target_path: r.get(8)?,
+                may_copy: r.get(9)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let edges = with_constructors(db, edges)?;
     let groups = grouped(
         edges,
         |e| {
@@ -1052,7 +1220,7 @@ fn callers_and_importers(
         vec![row.id]
     };
     let targets: HashSet<i64> = target_ids.iter().copied().collect();
-    let callers: Vec<Ref> = refs_into(
+    let mut callers: Vec<Ref> = refs_into(
         db,
         if is_module {
             std::slice::from_ref(&row.id)
@@ -1064,6 +1232,14 @@ fn callers_and_importers(
     .into_iter()
     .filter(|r| !targets.contains(&r.id) || !is_module)
     .collect();
+    if !is_module {
+        let mut constructing = constructions_of(db, &constructors::run_by(db, &[row.id])?)?;
+        constructing.retain(|(_, of, _)| *of == 1);
+        if !constructing.is_empty() {
+            callers.extend(constructing.into_iter().map(|(from, ..)| from));
+            callers.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
+        }
+    }
     let importers: Vec<Ref> = refs_into(db, &target_ids, &["imports"])?
         .into_iter()
         .filter(|r| r.path != row.path)
@@ -1155,13 +1331,15 @@ pub fn symbol_card(
     let type_user_rows = ref_rows(&refs_into(db, &[row.id], &[TYPE_USE_EDGE])?);
     let has_type_users = !type_user_rows.is_empty();
     // May edges are read apart and feed none of the must edge lists, counts or tests.
-    let may_caller_rows = may_edge_rows(
-        may_edges_into(db, layer, &target_ids)?
-            .into_iter()
-            .filter(|r| !is_module || !targets.contains(&r.id))
-            .collect(),
-    );
-    let may_callee_rows = may_edge_rows(may_edges_out_of(db, layer, row.id)?);
+    let mut may_callers = may_edges_into(db, layer, &target_ids)?;
+    may_callers.retain(|r| !is_module || !targets.contains(&r.id));
+    if !is_module {
+        may_callers.extend(may_constructions_into(db, layer, row.id)?);
+    }
+    let may_caller_rows = may_edge_rows(may_callers);
+    let mut may_callees = may_edges_out_of(db, layer, row.id)?;
+    may_callees.extend(may_constructions_out_of(db, layer, row)?);
+    let may_callee_rows = may_edge_rows(may_callees);
     let table_readers = table_reader_rows(db, layer, row.id)?;
     let accessors: &[i64] = if is_module {
         &target_ids

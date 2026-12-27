@@ -4,7 +4,7 @@
 //! Each read answers from the layer `repo::read_layer` chooses as it was built,
 //! says what it was read from, and says when the graph is behind HEAD (or --ref).
 use crate::args::{self, Opt, Parsed, flag, text, texts};
-use crate::repo::{self, GraphRead, OnDamage, js_trim};
+use crate::repo::{self, GraphRead, Here, OnDamage, js_trim};
 use crate::usage;
 use code_graph_read::{
     self as read, AreaEdgesOptions, DeadCodeOptions, DuplicatesOptions, GraphError, ImpactOptions,
@@ -13,7 +13,6 @@ use code_graph_read::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
-use std::path::Path;
 
 /// How a command fails: a usage error exits 2 and prints the command's usage; a failure it
 /// explains exits 1.
@@ -67,7 +66,7 @@ pub type Out = Vec<String>;
 pub struct Command {
     pub name: &'static str,
     pub usage: &'static str,
-    pub run: fn(&[String], &Path) -> Result<Out, Fail>,
+    pub run: fn(&[String], &Here) -> Result<Out, Fail>,
 }
 
 /// The read commands, and those that declare areas, concepts and databases, by name.
@@ -192,14 +191,14 @@ pub fn with_note(answer: Value, note: Map<String, Value>) -> Value {
 /// as JSON with --json, else as the freshness lines and the answer's lines.
 pub(crate) fn answer_read(
     values: &Parsed,
-    cwd: &Path,
+    here: &Here,
     answer: impl FnOnce(&GraphRead) -> Result<Value, Fail>,
     to_lines: fn(&Value) -> Vec<String>,
 ) -> Result<Out, Fail> {
     let name_repo = values.text("repo").is_some();
-    let top = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
-    let read =
-        repo::open_read(&top, values.text("ref"), false, name_repo).map_err(Fail::Failure)?;
+    let top = repo::repo_top(here, values.text("repo")).map_err(Fail::Failure)?;
+    let read = repo::open_read(&here.env, &top, values.text("ref"), false, name_repo)
+        .map_err(Fail::Failure)?;
     let result = read.answer(answer(&read)?);
     if values.flag("json") {
         return Ok(vec![js_json::stringify_indented(&result, "  ")]);
@@ -313,7 +312,7 @@ fn is_empty_list(answer: &Value, key: &str) -> bool {
         .is_some_and(Vec::is_empty)
 }
 
-fn find(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn find(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(args, &[REF])?;
     if values.flag("help") {
         return help(usage::FIND_USAGE);
@@ -326,7 +325,7 @@ fn find(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     }
     answer_read(
         &values,
-        cwd,
+        here,
         |read| find_answer(read, &query, None, None),
         lines::find_lines,
     )
@@ -393,7 +392,7 @@ pub fn impact_answer(read: &GraphRead, name: &str, options: &ImpactOptions) -> R
     Ok(result)
 }
 
-fn symbol(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn symbol(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(args, &[REF, text("path")])?;
     if values.flag("help") {
         return help(usage::SYMBOL_USAGE);
@@ -408,13 +407,13 @@ fn symbol(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let path = values.text("path").map(str::to_string);
     answer_read(
         &values,
-        cwd,
+        here,
         |read| symbol_answer(read, &name, path.as_deref()),
         lines::symbol_lines,
     )
 }
 
-fn scope(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn scope(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(
         args,
         &[REF, text("objective"), texts("anchor"), text("path")],
@@ -446,13 +445,13 @@ fn scope(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     };
     answer_read(
         &values,
-        cwd,
+        here,
         |read| scope_answer(read, &options),
         lines::scope_lines,
     )
 }
 
-fn map(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn map(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(args, &[REF, text("depth")])?;
     if values.flag("help") {
         return help(usage::MAP_USAGE);
@@ -475,7 +474,7 @@ fn map(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let start = values.positionals.first().cloned();
     answer_read(
         &values,
-        cwd,
+        here,
         |read| {
             value(read::project_map(
                 &read.graph,
@@ -493,7 +492,7 @@ pub fn stats_answer(read: &GraphRead) -> Result<Value, Fail> {
     value(read::stats(&read.graph, &read.layer)?)
 }
 
-fn stats(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn stats(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(args, &[REF])?;
     if values.flag("help") {
         return help(usage::STATS_USAGE);
@@ -504,10 +503,10 @@ fn stats(args: &[String], cwd: &Path) -> Result<Out, Fail> {
             values.positionals.join(" ")
         )));
     }
-    answer_read(&values, cwd, stats_answer, lines::stats_lines)
+    answer_read(&values, here, stats_answer, lines::stats_lines)
 }
 
-fn edges(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn edges(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(
         args,
         &[
@@ -557,7 +556,7 @@ fn edges(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     };
     answer_read(
         &values,
-        cwd,
+        here,
         |read| {
             value(area_edges::area_edges_of(
                 &read.graph,
@@ -581,7 +580,7 @@ pub const UNRESOLVED_CALL_REASONS: [&str; 8] = [
     "not-stated",
 ];
 
-fn unresolved_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn unresolved_command(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(
         args,
         &[
@@ -631,7 +630,7 @@ fn unresolved_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     };
     answer_read(
         &values,
-        cwd,
+        here,
         |read| {
             value(unresolved::unresolved_calls_of(
                 &read.graph,
@@ -655,7 +654,7 @@ const DUPLICATE_KINDS: [&str; 8] = [
     "selector",
 ];
 
-fn duplicates_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn duplicates_command(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(
         args,
         &[
@@ -704,7 +703,7 @@ fn duplicates_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     };
     answer_read(
         &values,
-        cwd,
+        here,
         |read| {
             value(duplicates::duplicates_of(
                 &read.graph,
@@ -719,7 +718,7 @@ fn duplicates_command(args: &[String], cwd: &Path) -> Result<Out, Fail> {
 const DEAD_CODE_CATEGORIES: [&str; 4] = ["unused", "test-only", "file-local", "unwritten-table"];
 const DEAD_CODE_KINDS: [&str; 4] = ["function", "method", "type", "data_source"];
 
-fn dead(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn dead(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(
         args,
         &[
@@ -767,13 +766,13 @@ fn dead(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     };
     answer_read(
         &values,
-        cwd,
+        here,
         |read| value(dead_code::dead_code_of(&read.graph, &read.layer, &options)?),
         lines::dead_lines,
     )
 }
 
-fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn impact(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(
         args,
         &[
@@ -806,19 +805,19 @@ fn impact(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     };
     answer_read(
         &values,
-        cwd,
+        here,
         |read| impact_answer(read, &name, &options),
         lines::impact_lines,
     )
 }
 
 /// `concept <subcommand>`: what the graph's concepts are asked, and the writes of one.
-fn concept(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn concept(args: &[String], here: &Here) -> Result<Out, Fail> {
     match args.split_first() {
         Some((subcommand, rest)) => match subcommand.as_str() {
-            "list" => crate::concept_list::list(rest, cwd),
-            "set" => crate::declare::concept_set(rest, cwd),
-            "remove" => crate::declare::concept_remove(rest, cwd),
+            "list" => crate::concept_list::list(rest, here),
+            "set" => crate::declare::concept_set(rest, here),
+            "remove" => crate::declare::concept_remove(rest, here),
             "--help" | "-h" => help(usage::CONCEPT_USAGE),
             other => Err(usage_error(format!("concept has no subcommand {other}"))),
         },
@@ -828,7 +827,7 @@ fn concept(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     }
 }
 
-fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn tests_for(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(args, &[REF, text("path"), text("limit")])?;
     if values.flag("help") {
         return help(usage::TESTS_FOR_USAGE);
@@ -847,7 +846,7 @@ fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let limit = whole_number("limit", values.text("limit"), 1.0, Some(500.0))?;
     answer_read(
         &values,
-        cwd,
+        here,
         |read| {
             value(read::tests_for(
                 &read.graph,
@@ -861,7 +860,7 @@ fn tests_for(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     )
 }
 
-fn path(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn path(args: &[String], here: &Here) -> Result<Out, Fail> {
     let values = parse(args, &[REF, text("path"), text("max-depth")])?;
     if values.flag("help") {
         return help(usage::PATH_USAGE);
@@ -877,7 +876,7 @@ fn path(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     let (from, to) = (positionals[0].clone(), positionals[1].clone());
     answer_read(
         &values,
-        cwd,
+        here,
         |read| {
             value(read::call_paths(
                 &read.graph,

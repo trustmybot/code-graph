@@ -5,10 +5,10 @@
 mod build_commands;
 
 use code_graph_cli::commands::{COMMANDS, Fail};
+use code_graph_cli::repo::Here;
 use code_graph_cli::{args, mcp, repo, usage};
 use code_graph_read::GraphError;
 use std::io::Write;
-use std::path::Path;
 use std::process::ExitCode;
 
 /// What a run writes and its exit code.
@@ -37,14 +37,14 @@ impl Run {
 }
 
 /// `runCli(args)` for every command but the build ones and `mcp`'s serving.
-fn run_command(name: &str, rest: &[String], cwd: &Path) -> Run {
+fn run_command(name: &str, rest: &[String], here: &Here) -> Run {
     let Some(command) = COMMANDS.iter().find(|command| command.name == name) else {
         return Run::err(
             format!("{}: no command {name}\n{}", repo::PROGRAM, usage::USAGE),
             2,
         );
     };
-    match (command.run)(rest, cwd) {
+    match (command.run)(rest, here) {
         Ok(out) => Run {
             out,
             err: Vec::new(),
@@ -66,7 +66,7 @@ fn failed(name: &str, usage: &str, fail: Fail) -> Run {
 }
 
 /// `mcpCommand(args)`: the repo to serve, or what the command line got wrong.
-fn mcp_repo(rest: &[String], cwd: &Path) -> Result<Option<String>, Fail> {
+fn mcp_repo(rest: &[String], here: &Here) -> Result<Option<String>, Fail> {
     let values = args::parse(rest, &[]).map_err(Fail::Usage)?;
     if values.flag("help") {
         return Ok(None);
@@ -82,22 +82,22 @@ fn mcp_repo(rest: &[String], cwd: &Path) -> Result<Option<String>, Fail> {
             "mcp speaks MCP on stdout and takes no --json".into(),
         ));
     }
-    repo::repo_top(cwd, values.text("repo"))
+    repo::repo_top(here, values.text("repo"))
         .map(Some)
         .map_err(Fail::Failure)
 }
 
 /// A command that builds or sets up the graph.
-type BuildCommand = fn(&[String], &Path) -> Result<build_commands::Done, Fail>;
+type BuildCommand = fn(&[String], &Here) -> Result<build_commands::Done, Fail>;
 
 /// `index` or `tools`, which write to both streams and pick their own exit code.
-fn run_build(name: &str, rest: &[String], cwd: &Path) -> Run {
+fn run_build(name: &str, rest: &[String], here: &Here) -> Run {
     let (run, usage): (BuildCommand, &str) = if name == "index" {
         (build_commands::index, usage::INDEX_USAGE)
     } else {
         (build_commands::tools, usage::TOOLS_USAGE)
     };
-    match run(rest, cwd) {
+    match run(rest, here) {
         Ok(done) => Run {
             out: done.out,
             err: done.err,
@@ -155,23 +155,23 @@ fn main() -> ExitCode {
     #[cfg(unix)]
     stop_tools_when_interrupted();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let cwd = repo::current_dir();
+    let here = Here::now();
     let Some((name, rest)) = args.split_first() else {
         write(&Run::err(usage::USAGE, 2));
         return ExitCode::from(2);
     };
     let run = match name.as_str() {
         "--help" | "-h" | "help" => Run::out(usage::USAGE, 0),
-        "mcp" => match mcp_repo(rest, &cwd) {
+        "mcp" => match mcp_repo(rest, &here) {
             Ok(None) => Run::out(usage::MCP_USAGE, 0),
-            Ok(Some(repo)) => match mcp::serve(repo) {
+            Ok(Some(repo)) => match mcp::serve(repo, here.env) {
                 Ok(()) => return ExitCode::SUCCESS,
                 Err(error) => Run::err(format!("{} mcp: {error}", repo::PROGRAM), 1),
             },
             Err(fail) => failed("mcp", usage::MCP_USAGE, fail),
         },
-        "index" | "tools" => run_build(name, rest, &cwd),
-        _ => run_command(name, rest, &cwd),
+        "index" | "tools" => run_build(name, rest, &here),
+        _ => run_command(name, rest, &here),
     };
     // The tools were stopped by a signal, so the answer is not whole: the program ends by that signal
     // (`stop_tools_when_interrupted`), never by a failure the stop caused.

@@ -85,6 +85,14 @@ A script with no `.py` ending is in both tools' copies under a name that has one
 
 A `ty server` that ends midway leaves the calls it had answered; each other call is stored unresolved, `tool-error`, and the note counts them. The fixtures, value following and the overlays each add their answers only when ty answered all they asked, so one cut short adds none, and the note says so. With no call answered, name-based resolution makes Python's edges. When Pyrefly fails, the note gives its own error, without the log it writes first.
 
+## A value an isinstance test narrows
+
+In `if isinstance(x, C): x.m()`, and after `if not isinstance(x, C): return`, the type checker takes `x` for a `C`, so the call resolves to `C.m`, the method that runs, whatever type `x` is declared with: a `Protocol`, a base class of `C` or a union with `C` in it. Pyrefly and ty both answer so.
+
+**A class `C` has nothing to do with.** For `x: Other`, where neither class extends the other, both tools name `C.m` and `Other.m`, and the graph has a must edge to each. Such an `x` is an instance of a class that extends both, `class Both(Other, C)`, and which `m` runs depends on the order of its bases, which the call does not show.
+
+**Pyrefly gives one wrong answer.** For an `x` declared with a type variable that has a bound, `T = TypeVar("T", bound=Bindable)` and `x: T`, Pyrefly 1.5.3's report names two methods for the call, `C.m` and the bound's `Bindable.m`, so the graph has a must edge to each. Only the one to `C.m` is right. code-graph keeps the report as it is: it lists the methods of a union in the same way, and both of those are right. ty 1.5.0 names `C.m` alone; `CODE_GRAPH_PYTHON_TOOL=ty` chooses it. The cases are in `tests/unit/python-narrowing.test.ts`.
+
 ## The fixture module
 
 pytest fills a test's parameter `app` with the fixture named `app`. No type checker knows that, so pyright gives no answer for `app.route()` or `client.get()` in a test, and the call stays unresolved. The fixture module tells pyright each such parameter's type, and pyright answers the calls (`modules/pytest/fixtures.ts`, the pytest module's reading, run by `tool.ts` through the module registry before it asks any call; [The module contract](#the-module-contract)). It is part of type-based resolution with pyright alone. pyright's answer stands: the module only changes what pyright reads, in memory, and nothing on disk changes.

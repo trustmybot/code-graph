@@ -216,9 +216,23 @@ pub enum Answered {
     Unavailable(String),
 }
 
+/// Reads the files of a tool's languages that it is not given: each one's path and text.
+pub type LeftOut<'a> = dyn Fn() -> Result<Vec<(String, String)>, String> + 'a;
+
 /// A tool opened for one repo. `Err` is a failure, as a thrown error in TypeScript: its message.
 pub trait OpenedTool {
     fn answer(&self, input: &ToolInput, sink: &mut dyn ToolSink) -> Result<Answered, String>;
+    /// As `answer`, where the repo has files of the tool's languages that the tool is not given, since
+    /// code-graph does not parse them: `left_out` reads the path and the text of each. A tool that
+    /// says nothing wrong without them ignores it.
+    fn answer_beside(
+        &self,
+        input: &ToolInput,
+        _left_out: &LeftOut,
+        sink: &mut dyn ToolSink,
+    ) -> Result<Answered, String> {
+        self.answer(input, sink)
+    }
 }
 
 /// A tool opened for one repo, or why it cannot run there.
@@ -285,7 +299,7 @@ pub trait LanguageTool: Sync {
     ) -> BuiltWith;
     /// The program code-graph builds to run the tool with the copy found; None for a tool that
     /// needs none, or a copy that does not say what it would build. It builds nothing.
-    fn helper(&self, _found: &FoundCopy, _state_dir: &str) -> Option<BuiltHelper> {
+    fn helper(&self, _found: &FoundCopy, _places: &CopyPlaces) -> Option<BuiltHelper> {
         None
     }
 }

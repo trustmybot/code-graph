@@ -11,6 +11,7 @@ use code_graph_read::{
     NotRead, PROGRAM_NAME, SymbolCard, UnresolvedCallCount, informational_note_parts, js_json,
     note_parts, symbol_reads,
 };
+use code_graph_tools::ProcessEnv;
 use napi::bindgen_prelude::{Error, Result, Status};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
@@ -187,7 +188,9 @@ pub fn graph_db_path(
     data_dir: Option<String>,
 ) -> String {
     match (repo, data_dir) {
-        (None, None) => path_normalize(&graph_file(&path_join(&[&project_dir]))),
+        (None, None) => {
+            path_normalize(&graph_file(&ProcessEnv::now(), &path_join(&[&project_dir])))
+        }
         (None, Some(data_dir)) => path_join(&[&project_dir, &data_dir, "graph.db"]),
         (Some(repo), data_dir) => {
             let data_dir = data_dir.unwrap_or_else(|| DATA_DIR_NAME.to_string());

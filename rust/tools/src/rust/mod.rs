@@ -27,12 +27,13 @@ use crate::contract::{
     Answered, BuiltWith, FoundCopy, LanguageTool, Opened, OpenedTool, ProgramCopy, ReleaseArchive,
     ReleaseAsset, ToolCopy, ToolInput, ToolRelease, ToolSink,
 };
+use crate::environment::ProcessEnv;
 use crate::kit::{self, CopyPlaces, at_least, join, version_numbers};
 use crate::lsp::{HERE, PathStyle};
 use crate::quoted::cut;
 use crate::running::output_of;
 use crate::scratch::{ScratchPlace, folder_to_ask_in};
-use crate::spawn::{command_on, program_path, set_search_path, spawn_failure};
+use crate::spawn::{command_on, program_path, spawn_failure};
 
 pub use answers::answer_calls;
 use scip::{ScipDocument, read_scip};
@@ -61,20 +62,8 @@ pub const LOWEST_COMMIT_DAY: &str = "2025-09-14";
 pub const RUST_ANALYZER_RELEASE: &str = "2026-11-09";
 const RELEASE_PAGE: &str = "https://github.com/rust-lang/rust-analyzer/releases";
 
-/// An environment, by variable.
-pub type Env = HashMap<String, String>;
-
-/// The process's environment now.
-pub fn process_env() -> Env {
-    std::env::vars_os()
-        .map(|(k, v)| {
-            (
-                k.to_string_lossy().into_owned(),
-                v.to_string_lossy().into_owned(),
-            )
-        })
-        .collect()
-}
+/// The environment rust-analyzer, rustc and Cargo run in.
+pub type Env = ProcessEnv;
 
 /// `rust-analyzer --version`: `rust-analyzer <version> (<commit> <day>)`.
 static VERSION_LINE: LazyLock<Regex> = LazyLock::new(|| {
@@ -177,13 +166,13 @@ pub fn rust_analyzer_pin() -> ToolRelease {
 
 /// A variable of the environment, when it is set and not empty.
 fn set<'a>(env: &'a Env, key: &str) -> Option<&'a str> {
-    env.get(key).map(String::as_str).filter(|v| !v.is_empty())
+    env.get(key).filter(|v| !v.is_empty())
 }
 
 /// The user's home folder, as Node's `os.homedir` finds it.
 fn home_dir(env: &Env) -> String {
     set(env, "HOME").map(str::to_string).unwrap_or_else(|| {
-        std::env::home_dir()
+        env.home_dir()
             .map(|dir| dir.to_string_lossy().into_owned())
             .unwrap_or_default()
     })
@@ -333,10 +322,7 @@ fn toolchain_program(env: &Env, program: &str) -> String {
     if cfg!(windows) {
         names.insert(0, format!("{program}.exe"));
     }
-    let path = kit::variable(HERE, env, "PATH")
-        .cloned()
-        .unwrap_or_default();
-    for dir in path.split(kit::PATH_DELIMITER) {
+    for dir in env.search_path().split(kit::PATH_DELIMITER) {
         for name in &names {
             let file = join(&[dir, name]);
             if !dir.is_empty() && Path::new(&file).exists() {
@@ -354,17 +340,10 @@ fn toolchain_program(env: &Env, program: &str) -> String {
 }
 
 /// A command of the tool, run in `folder`, or in the program's own when none is given. Its
-/// environment is the process's, then TOOL_ENV, then `more`.
+/// environment is `env`, then TOOL_ENV, then `more`.
 fn command(program: &str, env: &Env, more: &[(&str, &str)], folder: Option<&Path>) -> Command {
-    let search_path = kit::variable(HERE, env, "PATH").map(String::as_str);
-    let mut run = command_on(program, search_path.unwrap_or_default(), folder);
-    run.env_clear()
-        .envs(env)
-        .envs(TOOL_ENV)
-        .envs(more.iter().copied());
-    if let Some(search_path) = search_path {
-        set_search_path(&mut run, search_path);
-    }
+    let mut run = command_on(env, program, folder);
+    run.envs(TOOL_ENV).envs(more.iter().copied());
     run
 }
 
@@ -686,7 +665,7 @@ pub fn run_rust_analyzer(
     let roots = workspace_roots(&write_repo(input, &repo)?);
     let settings = scratch.join("settings.json");
     let settings_json = serde_json::json!({
-        "cargo": { "buildScripts": { "enable": false, "overrideCommand": [program_path(program), "--version"] } },
+        "cargo": { "buildScripts": { "enable": false, "overrideCommand": [program_path(env, program), "--version"] } },
         "procMacro": { "enable": false },
     });
     std::fs::write(&settings, settings_json.to_string()).map_err(|e| e.to_string())?;
@@ -912,7 +891,7 @@ impl LanguageTool for RustAnalyzerTool {
 
     fn open(&self, repo_dir: &Path, found: &FoundCopy, places: &CopyPlaces) -> Opened {
         let program = found.path.clone();
-        match OpenedRustAnalyzer::new(program, process_env(), places, Some(repo_dir)) {
+        match OpenedRustAnalyzer::new(program, places.env.clone(), places, Some(repo_dir)) {
             Ok(opened) => Opened::Tool(Box::new(opened)),
             Err(why) => Opened::Unavailable(why),
         }
@@ -929,7 +908,7 @@ impl LanguageTool for RustAnalyzerTool {
             return BuiltWith { packages: why };
         }
         built_with_in(
-            &process_env(),
+            &copy_places.env,
             Some(repo_dir),
             places,
             &copy_places.state_dir,
@@ -953,8 +932,8 @@ pub static RUST_ANALYZER_TOOL: LazyLock<RustAnalyzerTool> = LazyLock::new(|| Rus
             "rust-analyzer of Rust {LOWEST_TOOLCHAIN}, or a release of rust-analyzer's own from {LOWEST_COMMIT_DAY}"
         ),
         supported: Box::new(supported_rust_analyzer),
-        user_places: Some(Box::new(|_places| {
-            vec![join(&[&cargo_home(&process_env()), "bin"])]
+        user_places: Some(Box::new(|places| {
+            vec![join(&[&cargo_home(&places.env), "bin"])]
         })),
         program_installs: true,
         release: Some(rust_analyzer_pin()),

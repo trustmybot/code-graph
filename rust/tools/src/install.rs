@@ -462,8 +462,7 @@ mod tests {
             CopyPlaces {
                 search_path: join(&[&self.0, "empty-path"]),
                 state_dir: join(&[&self.0, "state"]),
-                program: None,
-                home: None,
+                ..CopyPlaces::default()
             }
         }
     }

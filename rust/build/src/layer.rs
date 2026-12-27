@@ -17,6 +17,7 @@ use crate::selector_links::{SELECTOR_NAME_RULE, feeds_selector_links, selector_l
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
+use code_graph_extract::c::family::MAY_COPY;
 use code_graph_extract::contract::{
     ArgumentPlace, CNameIs, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts,
     ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem, UnfinishedPath,
@@ -33,7 +34,9 @@ use code_graph_resolve::{
     unresolved_reason, without_load,
 };
 use code_graph_tools::running::{self, ToolRun};
-use code_graph_tools::{CopyPlaces, MayEdgeGroup, ToolAnswer, machine_places, may_candidates};
+use code_graph_tools::{
+    CopyPlaces, MayEdgeGroup, ProcessEnv, ToolAnswer, machine_places, may_candidates,
+};
 use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -415,11 +418,16 @@ fn settle_paths(planned: &mut Planned) {
 
 /// `planCommit`: reads and parses every file of `commit`, reusing the parse of each blob seen
 /// before and storing each new one.
-fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, GraphError> {
+fn plan_commit(
+    db: &Connection,
+    env: &ProcessEnv,
+    repo_dir: &str,
+    commit: &str,
+) -> Result<Planned, GraphError> {
     let table = linguist()?;
     let mut left_out = Counts::default();
-    let tree = list_tree(repo_dir, commit)?;
-    let attributes = commit_attributes(repo_dir, &tree)?;
+    let tree = list_tree(env, repo_dir, commit)?;
+    let attributes = commit_attributes(env, repo_dir, &tree)?;
     let mut waiting: HashSet<String> = HashSet::new();
     let mut need_text: Vec<String> = Vec::new();
     let mut need_start: Vec<String> = Vec::new();
@@ -477,8 +485,8 @@ fn plan_commit(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned,
             need_start.push(entry.blob.clone());
         }
     }
-    let texts = read_blobs(repo_dir, &as_refs(&need_text))?;
-    let starts = read_blobs(repo_dir, &as_refs(&need_start))?;
+    let texts = read_blobs(env, repo_dir, &as_refs(&need_text))?;
+    let starts = read_blobs(env, repo_dir, &as_refs(&need_start))?;
     let mut configs: Vec<(String, String)> = Vec::new();
     for plan in &plans {
         if is_import_config_path(&plan.entry.path)
@@ -1418,6 +1426,11 @@ fn apply_layer(
                 call_state: state.map(|s| state_text(s).to_string()),
                 strategy: Some(provenance.to_string()),
                 reason,
+                hint: edge.hint.clone().filter(|hint| {
+                    hint != MAY_COPY
+                        || target
+                            .is_some_and(|t| symbol_rows[t.dst as usize].1.kind == labels::TYPE)
+                }),
                 ..edge_row(*symbol_index, edge)
             },
         )?;
@@ -1619,7 +1632,8 @@ pub struct BuildOptions {
     /// The layer's resolution strategy: name-based when not given.
     pub strategy: Option<String>,
     /// Where the tools' copies are found and their helpers kept, for a type-based layer: this
-    /// machine's places, for `program`, when not given.
+    /// machine's places, for `program`, when not given. git and the tools run with their
+    /// environment, so a build off the thread its call began on is given them.
     pub places: Option<CopyPlaces>,
     /// The TypeScript compiler's process script (src/languages/typescript/process.ts), for a
     /// type-based layer of TypeScript, TSX and JavaScript: without it, the compiler cannot run.
@@ -1690,7 +1704,11 @@ fn build_on_this_stack(
     options: &BuildOptions,
 ) -> Result<BuildStats, GraphError> {
     let recipe = Recipe::of(options);
-    let prepared = ask_tools(repo_dir, plan(db, repo_dir, commit)?, &recipe)?;
+    let prepared = ask_tools(
+        repo_dir,
+        plan(db, &recipe.places.env, repo_dir, commit)?,
+        &recipe,
+    )?;
     write_prepared(db, repo_dir, commit, layer, prepared, &recipe)
 }
 
@@ -1726,8 +1744,8 @@ fn build_two_on_this_stack(
 ) -> Result<(), GraphError> {
     let recipe = Recipe::of(options);
     let [(first_commit, first_layer), (second_commit, second_layer)] = sides;
-    let first = plan(db, repo_dir, first_commit)?;
-    let second = match plan(db, repo_dir, second_commit) {
+    let first = plan(db, &recipe.places.env, repo_dir, first_commit)?;
+    let second = match plan(db, &recipe.places.env, repo_dir, second_commit) {
         Ok(second) if room([most_bytes_read(&first), most_bytes_read(&second)]) => second,
         second => {
             let prepared = ask_tools(repo_dir, first, &recipe)?;
@@ -1830,10 +1848,10 @@ impl<'a> Recipe<'a> {
             force: options.force,
             // Name-based when not named: the callers that read settings apply graph_resolution.
             strategy: options.strategy.as_deref().unwrap_or(NAME_BASED),
-            places: options.places.clone().unwrap_or_else(|| {
-                let env: HashMap<String, String> = std::env::vars().collect();
-                machine_places(&env, program)
-            }),
+            places: options
+                .places
+                .clone()
+                .unwrap_or_else(|| machine_places(&ProcessEnv::now(), program)),
             typescript_script: options.typescript_script.as_deref(),
         }
     }
@@ -1846,8 +1864,13 @@ struct Prepared {
 }
 
 /// The first part of a build: every file of `commit` read and parsed, each new parse stored.
-fn plan(db: &Connection, repo_dir: &str, commit: &str) -> Result<Planned, GraphError> {
-    let mut planned = plan_commit(db, repo_dir, commit)?;
+fn plan(
+    db: &Connection,
+    env: &ProcessEnv,
+    repo_dir: &str,
+    commit: &str,
+) -> Result<Planned, GraphError> {
+    let mut planned = plan_commit(db, env, repo_dir, commit)?;
     settle_paths(&mut planned);
     Ok(planned)
 }
@@ -1905,7 +1928,7 @@ fn write_prepared(
         Ok((unresolved_calls_of(db, layer)?, calls_of(db, layer)?))
     };
     let recheck = |db: &Connection| -> Result<(), GraphError> {
-        let mut read = commit_reader(repo_dir, &planned.tree);
+        let mut read = commit_reader(&places.env, repo_dir, &planned.tree);
         code_graph_knowledge::recheck_concepts(db, layer, commit, &mut read)?;
         code_graph_knowledge::recheck_areas(db, layer, commit, places.program.as_deref())?;
         if layer == BASE_LAYER {

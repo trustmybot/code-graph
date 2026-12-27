@@ -7,10 +7,11 @@
 //! version number it prints at or above `lowestVersion`; or a library.
 use std::collections::HashMap;
 
+use code_graph_cli::build_setup::Downloads;
 use code_graph_extract::holds_no_code;
 use code_graph_tools::{
-    self as tools, Answered, CopyPlaces, Fetched, LanguageTool, LibraryCopy, Opened, ProgramCopy,
-    ToolCall, ToolCopy, ToolInput, ToolNode, ToolOf, ToolRelease, ToolRow,
+    self as tools, Answered, CopyPlaces, Fetched, LanguageTool, LibraryCopy, Opened, ProcessEnv,
+    ProgramCopy, ToolCall, ToolCopy, ToolInput, ToolNode, ToolOf, ToolRelease, ToolRow,
     clangd::{self, CLANGD_TOOL},
     go::{self, GO_TYPE_CHECKER},
     java::{self, JAVAC_TOOL},
@@ -300,7 +301,7 @@ pub fn tools_base_languages(db: crate::handle::GraphRef) -> Result<Vec<String>> 
 #[napi(js_name = "toolsMachinePlaces")]
 pub fn tools_machine_places(env: String, program: String) -> Result<String> {
     let env: HashMap<String, String> = parse("env", &env)?;
-    Ok(to_json(&tools::machine_places(&env, &program)))
+    Ok(to_json(&tools::machine_places(&env.into(), &program)))
 }
 
 /// The tools folder and one tool's folder in a state folder, as `toolsFolder` and `toolFolder` name them.
@@ -411,7 +412,11 @@ pub fn go_supported(report: String) -> bool {
 /// `goHelper` answers: JSON text of it, or null when the `go` does not say what it is.
 #[napi(js_name = "goHelper")]
 pub fn go_helper(program: String, state_dir: String) -> Option<String> {
-    go::go_helper(&program, &state_dir).map(|helper| to_json(&helper))
+    let places = CopyPlaces {
+        state_dir,
+        ..CopyPlaces::default()
+    };
+    go::go_helper(&program, &places).map(|helper| to_json(&helper))
 }
 
 /// The helper's key from its parts, as `helperKey` makes it.
@@ -650,7 +655,7 @@ impl tools::ToolSink for HeardSink {
 /// An environment as JSON text of its variables: the one the caller's TypeScript half spawns with,
 /// which the process's own may not be.
 fn env_of(env: &str) -> Result<rust_tool::Env> {
-    parse("env", env)
+    Ok(parse::<HashMap<String, String>>("env", env)?.into())
 }
 
 /// rust-analyzer's answers for the calls, opened with the program at `program` and run as the
@@ -858,6 +863,7 @@ pub fn typescript_answer(
         compiler,
         repo_dir,
         timeout: typescript_tool::PROCESS_TIMEOUT,
+        env: ProcessEnv::now(),
     };
     let commit = input.commit;
     let read = move |path: &str| commit.get(path).cloned();
@@ -989,7 +995,7 @@ pub fn language_tool(
 ) -> Result<Option<String>> {
     let places = match places {
         Some(places) => parse("places", &places)?,
-        None => tools::machine_places(&std::env::vars().collect(), tools::PROGRAM_NAME),
+        None => tools::machine_places(&ProcessEnv::now(), tools::PROGRAM_NAME),
     };
     let repo = repo.as_deref().map(std::path::Path::new);
     Ok(code_graph_build::tool_edges::tool_in(&language, &places, repo).map(described_tool))
@@ -1042,6 +1048,7 @@ pub struct InstallTool {
     copy: CopyOf,
     places: CopyPlaces,
     platform: Option<String>,
+    downloads: Downloads,
 }
 
 impl Task for InstallTool {
@@ -1055,7 +1062,7 @@ impl Task for InstallTool {
             &self.places,
             self.platform.as_deref(),
             None,
-            &code_graph_cli::build_setup::download,
+            &|url: &str| self.downloads.fetch(url),
         )))
     }
 
@@ -1080,15 +1087,18 @@ pub fn tools_install_named(
         copy,
         places,
         platform,
+        downloads: Downloads::now(),
     }))
 }
 
 /// The process environment's lock: a task running on libuv's thread pool (a build, an install)
 /// holds a read guard while it runs, and `syncEnvironment` the write guard while it changes a
-/// variable, so on Bun the environment never changes under a running task's C code (getaddrinfo, a
-/// tool's spawn), which reads it without Rust's own lock. On Node nothing takes the write guard: a
-/// write to `process.env` changes the C environment at once, and one made while a build runs can make
-/// the build's spawns fail (trustmybot/code-graph#80).
+/// variable, so on Bun the environment never changes under the C code a running task calls, which
+/// reads it without Rust's own lock: the lookup of a server's name (getaddrinfo) in a download, and
+/// SQLite's choice of a folder for temporary files. On Node nothing takes the write guard, as a write
+/// to `process.env` changes the C environment at once. So a task reads no variable itself, on
+/// either: it is given the copy its call took on JavaScript's thread (`ProcessEnv`), and its programs
+/// start with that copy (trustmybot/code-graph#199).
 static ENVIRONMENT: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// A read guard on the process environment, which a task holds while it runs.

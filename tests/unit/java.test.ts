@@ -458,11 +458,12 @@ describe("name-based resolution", () => {
       expect(state("Base();")).toEqual(["resolved", "garden/Kit.java:Kit.Base"]);
       // A public type of java.lang (7.3) is external.
       expect(state("Runnable() {")).toEqual(["external", null]);
-      // Through an outer object (15.9.1), a scoped name, a single-type import and a local class: unresolved.
+      // Through an outer object (15.9.1), a scoped name and a single-type import: unresolved.
       expect(state("Inner() {")).toEqual(["unresolved", null]);
       expect(state("Tool() {", 1)).toEqual(["unresolved", null]);
       expect(state("ArrayList<String>() {")).toEqual(["unresolved", null]);
-      expect(state("Local() {")).toEqual(["unresolved", null]);
+      // A local class, in its scope (6.3).
+      expect(state("Local() {")).toEqual(["resolved", "garden/Kit.java:Local"]);
     } finally {
       db.close();
     }

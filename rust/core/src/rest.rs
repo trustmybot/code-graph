@@ -13,7 +13,9 @@ use code_graph_knowledge::diagrams::{
 };
 use code_graph_read::areas::{AreaFilter, AreaFilterError};
 use code_graph_read::{area_list, concepts, duplicates};
-use code_graph_tools::{CopyPlaces, PROGRAM_NAME, REASON_NOT_STATED, UNRESOLVED_REASONS, kit};
+use code_graph_tools::{
+    CopyPlaces, PROGRAM_NAME, ProcessEnv, REASON_NOT_STATED, UNRESOLVED_REASONS, kit,
+};
 use napi::bindgen_prelude::{Error, External, Result, Status};
 use napi_derive::napi;
 use rusqlite::{Connection, OpenFlags};
@@ -241,33 +243,26 @@ pub fn diagram_mermaid_export(diagram: String) -> Result<String> {
 /// `resolveCommit(repoDir, ref)`: the commit a ref names, or null.
 #[napi(js_name = "resolveCommit")]
 pub fn resolve_commit(repo_dir: String, reference: String) -> Option<String> {
-    git_source::resolve_commit(&repo_dir, &reference)
+    git_source::resolve_commit(&ProcessEnv::now(), &repo_dir, &reference)
 }
 
 /// `hasNoCommit(repoDir)`: whether the repository has no commit yet.
 #[napi(js_name = "hasNoCommit")]
 pub fn has_no_commit(repo_dir: String) -> bool {
-    git_source::has_no_commit(&repo_dir)
+    git_source::has_no_commit(&ProcessEnv::now(), &repo_dir)
 }
 
 /// `baseCommit(repoDir, baseBranch)`: the newest commit of the base branch, or null.
 #[napi(js_name = "baseCommit")]
 pub fn base_commit(repo_dir: String, base_branch: String) -> Option<String> {
-    git_source::base_commit(&repo_dir, &base_branch)
+    git_source::base_commit(&ProcessEnv::now(), &repo_dir, &base_branch)
 }
 
 // The tooling.
 
-/// The environment of this process, as a map.
-fn process_env() -> HashMap<String, String> {
-    std::env::vars_os()
-        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
-        .collect()
-}
-
 /// An environment given as JSON text of a string record, a key whose value is not a string left
 /// out; this process's when absent.
-fn env_of(env: Option<String>) -> Result<HashMap<String, String>> {
+fn env_of(env: Option<String>) -> Result<ProcessEnv> {
     match env {
         Some(text) => {
             let all: HashMap<String, Option<String>> =
@@ -275,9 +270,10 @@ fn env_of(env: Option<String>) -> Result<HashMap<String, String>> {
             Ok(all
                 .into_iter()
                 .filter_map(|(key, value)| Some((key, value?)))
-                .collect())
+                .collect::<HashMap<_, _>>()
+                .into())
         }
-        None => Ok(process_env()),
+        None => Ok(ProcessEnv::now()),
     }
 }
 
@@ -296,7 +292,11 @@ pub fn still_built_with_export(
 ) -> Result<bool> {
     let places: CopyPlaces = match places {
         Some(text) => serde_json::from_str(&text).map_err(|error| invalid("places", error))?,
-        None => kit::machine_places(&env_of(env)?, PROGRAM_NAME),
+        // The places are those `env` names; the tools run with the process's own environment.
+        None => CopyPlaces {
+            env: ProcessEnv::now(),
+            ..kit::machine_places(&env_of(env)?, PROGRAM_NAME)
+        },
     };
     Ok(still_built_with(
         &repo_dir,

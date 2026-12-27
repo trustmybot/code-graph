@@ -15,7 +15,6 @@
 //! folder conda lists in its own record of its environments. Any other is no environment.
 //! `site-package-path` names more folders to read, and no environment: it leaves the order as it is.
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -26,7 +25,8 @@ use code_graph_resolve::parse_jsonc;
 use regex::{Captures, Regex};
 use tree_sitter::{Node, Parser};
 
-use crate::kit::{PATH_DELIMITER, on_path};
+use crate::environment::ProcessEnv;
+use crate::kit::{CopyPlaces, PATH_DELIMITER, on_path};
 use crate::running::{output_of, output_within};
 use crate::scratch::ScratchPlace;
 use crate::spawn::command_in;
@@ -537,15 +537,16 @@ fn of_python_on_path(facts: &EnvironmentFacts, program: &String) -> Environment 
     Environment::Interpreter(program.clone())
 }
 
-/// The environment for the repo at `root` as the machine is now, the PATH being `search_path`.
-pub fn environment_of(root: &Path, search_path: &str) -> Environment {
+/// The environment for the repo at `root` as the machine is now, by the PATH and the environment
+/// of `places`.
+pub fn environment_of(root: &Path, places: &CopyPlaces) -> Environment {
     choose(&EnvironmentFacts {
         root,
         configured: root_config_environment(root),
-        conda_environments: conda_environments(),
+        conda_environments: conda_environments(&places.env),
         tops: tops_of(root),
-        python_on_path: python_on(search_path),
-        tracked: &git_tracks,
+        python_on_path: python_on(&places.search_path),
+        tracked: &|file| git_tracks(&places.env, file),
     })
 }
 
@@ -569,8 +570,8 @@ fn root_config_environment(root: &Path) -> Option<Named> {
 }
 
 /// The folders conda's record lists; none when there is no record.
-fn conda_environments() -> Vec<String> {
-    std::env::home_dir()
+fn conda_environments(env: &ProcessEnv) -> Vec<String> {
+    env.home_dir()
         .and_then(|home| std::fs::read_to_string(home.join(CONDA_RECORD)).ok())
         .map(|text| text.lines().map(|line| line.trim().to_string()).collect())
         .unwrap_or_default()
@@ -616,12 +617,12 @@ fn interpreter_files(program: &str) -> Vec<String> {
 }
 
 /// Whether git tracks this file itself, asked from its folder; a file in no repo is not.
-pub fn git_tracks(file: &Path) -> bool {
+pub fn git_tracks(env: &ProcessEnv, file: &Path) -> bool {
     let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
         return false;
     };
     output_of(
-        Command::new("git")
+        env.command("git")
             .arg("--literal-pathspecs")
             .arg("-C")
             .arg(dir)
@@ -689,7 +690,7 @@ pub struct Packages {
 /// gave none.
 pub fn ask_packages(program: &str, place: &ScratchPlace) -> Result<Packages, String> {
     let empty = place.make()?;
-    let stdout = run_for(program, empty.path())?;
+    let stdout = run_for(program, empty.path(), place.env())?;
     let value: serde_json::Value =
         serde_json::from_str(stdout.trim()).map_err(|e| format!("its answer is not JSON ({e})"))?;
     let paths = value
@@ -711,9 +712,9 @@ pub fn ask_packages(program: &str, place: &ScratchPlace) -> Result<Packages, Str
     })
 }
 
-fn run_for(program: &str, cwd: &Path) -> Result<String, String> {
+fn run_for(program: &str, cwd: &Path, env: &ProcessEnv) -> Result<String, String> {
     let output = output_within(
-        command_in(program, cwd).args(["-c", PATHS_SCRIPT]),
+        command_in(env, program, cwd).args(["-c", PATHS_SCRIPT]),
         ASK_TIMEOUT,
     )
     .map_err(|e| e.to_string())?

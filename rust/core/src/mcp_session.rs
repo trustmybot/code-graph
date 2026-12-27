@@ -7,6 +7,7 @@ use code_graph_cli::mcp::{self, Session};
 use code_graph_cli::old_names;
 use code_graph_cli::repo::Source;
 use code_graph_read::js_json;
+use code_graph_tools::ProcessEnv;
 use napi::bindgen_prelude::{AsyncTask, Error, External, Result, Status};
 use napi::{Env, Task};
 use napi_derive::napi;
@@ -68,6 +69,7 @@ pub fn graph_session_call(
         })?),
     };
     Ok(js_json::stringify(&session.0.call(
+        &ProcessEnv::now(),
         &name,
         args.as_ref(),
         freshness.unwrap_or(true),
@@ -78,7 +80,7 @@ pub fn graph_session_call(
 /// a line it leaves unanswered, such as a notification.
 #[napi(js_name = "graphSessionHandle")]
 pub fn graph_session_handle(session: GraphSessionHandle, line: String) -> Option<String> {
-    mcp::handle_line(&session.0, &line)
+    mcp::handle_line(&session.0, &ProcessEnv::now(), &line)
 }
 
 /// The tools as JSON text: each tool by name with its group, its own description
@@ -91,6 +93,7 @@ pub fn tools_json() -> String {
 /// Serving one repo's tools on stdin and stdout, off the JavaScript thread.
 pub struct ServeStdio {
     repo: String,
+    env: ProcessEnv,
 }
 
 impl Task for ServeStdio {
@@ -98,7 +101,7 @@ impl Task for ServeStdio {
     type JsValue = ();
 
     fn compute(&mut self) -> Result<()> {
-        mcp::serve(self.repo.clone())
+        mcp::serve(self.repo.clone(), self.env.clone())
             .map_err(|error| Error::new(Status::GenericFailure, format!("mcp: {error}")))
     }
 
@@ -108,8 +111,11 @@ impl Task for ServeStdio {
 }
 
 /// `serveTools(repo)` over stdio: serves the repo's tools on stdin and stdout until stdin ends,
-/// resolving then.
+/// resolving then. Every request is answered with the environment as it is now.
 #[napi(js_name = "serveStdio")]
 pub fn serve_stdio(repo: String) -> AsyncTask<ServeStdio> {
-    AsyncTask::new(ServeStdio { repo })
+    AsyncTask::new(ServeStdio {
+        repo,
+        env: ProcessEnv::now(),
+    })
 }

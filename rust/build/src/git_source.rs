@@ -1,11 +1,12 @@
 //! A repo at one commit, read straight from git's objects, never from the
 //! working folder. It runs the git command with the TypeScript's arguments, so both halves read
 //! the same tree, the same bytes and the same answer to a ref, whatever git's version and config.
+//! Each function runs git with the environment `env` it is given.
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use code_graph_tools::ProcessEnv;
 use code_graph_tools::running::{output_given, output_of};
 
 /// One file of a commit's tree: its path, its blob and its size in bytes.
@@ -17,8 +18,8 @@ pub struct TreeEntry {
 }
 
 /// git's output when it exits 0, else `None`.
-fn git(repo_dir: &str, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
-    let mut command = Command::new("git");
+fn git(env: &ProcessEnv, repo_dir: &str, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
+    let mut command = env.command("git");
     command.args(args).current_dir(repo_dir);
     let output = match input {
         Some(input) => output_given(&mut command, input),
@@ -29,8 +30,9 @@ fn git(repo_dir: &str, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
 }
 
 /// `resolveCommit`: the commit a ref names, or `None` when it names none.
-pub fn resolve_commit(repo_dir: &str, reference: &str) -> Option<String> {
+pub fn resolve_commit(env: &ProcessEnv, repo_dir: &str, reference: &str) -> Option<String> {
     let out = git(
+        env,
         repo_dir,
         &[
             "rev-parse",
@@ -46,9 +48,9 @@ pub fn resolve_commit(repo_dir: &str, reference: &str) -> Option<String> {
 
 /// `hasNoCommit`: whether the git repository at `repo_dir` has no commit yet: HEAD names none and
 /// git says nothing of it. False for a folder that is no git repository, where git says so.
-pub fn has_no_commit(repo_dir: &str) -> bool {
+pub fn has_no_commit(env: &ProcessEnv, repo_dir: &str) -> bool {
     let Ok(output) = output_of(
-        Command::new("git")
+        env.command("git")
             .args(["rev-parse", "--verify", "--quiet", "HEAD"])
             .current_dir(repo_dir),
     ) else {
@@ -59,8 +61,9 @@ pub fn has_no_commit(repo_dir: &str) -> bool {
 }
 
 /// `isAncestor`: whether `ancestor` is reachable from `descendant`.
-pub fn is_ancestor(repo_dir: &str, ancestor: &str, descendant: &str) -> bool {
+pub fn is_ancestor(env: &ProcessEnv, repo_dir: &str, ancestor: &str, descendant: &str) -> bool {
     git(
+        env,
         repo_dir,
         &["merge-base", "--is-ancestor", ancestor, descendant],
         None,
@@ -70,12 +73,12 @@ pub fn is_ancestor(repo_dir: &str, ancestor: &str, descendant: &str) -> bool {
 
 /// `baseCommit`: the newest commit of the base branch: the local branch or origin's copy of it,
 /// whichever holds the other; the local branch when they have diverged. `None` when neither exists.
-pub fn base_commit(repo_dir: &str, base_branch: &str) -> Option<String> {
-    let local = resolve_commit(repo_dir, &format!("refs/heads/{base_branch}"));
-    let remote = resolve_commit(repo_dir, &format!("refs/remotes/origin/{base_branch}"));
+pub fn base_commit(env: &ProcessEnv, repo_dir: &str, base_branch: &str) -> Option<String> {
+    let local = resolve_commit(env, repo_dir, &format!("refs/heads/{base_branch}"));
+    let remote = resolve_commit(env, repo_dir, &format!("refs/remotes/origin/{base_branch}"));
     match (local, remote) {
         (Some(local), Some(remote)) => {
-            if local != remote && is_ancestor(repo_dir, &local, &remote) {
+            if local != remote && is_ancestor(env, repo_dir, &local, &remote) {
                 Some(remote)
             } else {
                 Some(local)
@@ -86,8 +89,8 @@ pub fn base_commit(repo_dir: &str, base_branch: &str) -> Option<String> {
 }
 
 /// `listTree`: every file of the commit's tree; submodules and links are left out.
-pub fn list_tree(repo_dir: &str, commit: &str) -> Result<Vec<TreeEntry>, String> {
-    let out = git(repo_dir, &["ls-tree", "-r", "-l", "-z", commit], None)
+pub fn list_tree(env: &ProcessEnv, repo_dir: &str, commit: &str) -> Result<Vec<TreeEntry>, String> {
+    let out = git(env, repo_dir, &["ls-tree", "-r", "-l", "-z", commit], None)
         .ok_or_else(|| format!("git could not list the tree of {commit}"))?;
     let text = String::from_utf8_lossy(&out);
     let mut entries = Vec::new();
@@ -115,10 +118,11 @@ pub fn list_tree(repo_dir: &str, commit: &str) -> Result<Vec<TreeEntry>, String>
 /// `commitReader`: a reader of the files of a commit by path, from its tree's entries; each file is
 /// read from git once, and a path the tree lacks is `None`.
 pub fn commit_reader(
+    env: &ProcessEnv,
     repo_dir: &str,
     entries: &[TreeEntry],
 ) -> impl FnMut(&str) -> Result<Option<String>, String> + use<> {
-    let repo_dir = repo_dir.to_string();
+    let (env, repo_dir) = (env.clone(), repo_dir.to_string());
     let blob_of: HashMap<String, String> = entries
         .iter()
         .map(|e| (e.path.clone(), e.blob.clone()))
@@ -129,7 +133,7 @@ pub fn commit_reader(
             return Ok(text.clone());
         }
         let text = match blob_of.get(file) {
-            Some(blob) => read_blobs(&repo_dir, &[blob])?.remove(blob),
+            Some(blob) => read_blobs(&env, &repo_dir, &[blob])?.remove(blob),
             None => None,
         };
         read.insert(file.to_string(), text.clone());
@@ -140,15 +144,20 @@ pub fn commit_reader(
 /// The `commit_reader` of `commit`, its tree listed when the first file is asked for: a re-check that
 /// reads no file never runs git.
 pub fn lazy_commit_reader(
+    env: &ProcessEnv,
     repo_dir: &str,
     commit: &str,
 ) -> impl FnMut(&str) -> Result<Option<String>, String> + use<> {
-    let (repo_dir, commit) = (repo_dir.to_string(), commit.to_string());
+    let (env, repo_dir, commit) = (env.clone(), repo_dir.to_string(), commit.to_string());
     let mut reader = None;
     move |path| {
         let read = match &mut reader {
             Some(read) => read,
-            None => reader.insert(commit_reader(&repo_dir, &list_tree(&repo_dir, &commit)?)),
+            None => reader.insert(commit_reader(
+                &env,
+                &repo_dir,
+                &list_tree(&env, &repo_dir, &commit)?,
+            )),
         };
         read(path)
     }
@@ -156,7 +165,11 @@ pub fn lazy_commit_reader(
 
 /// `readBlobs`: the text of each blob, read in one `git cat-file --batch`, each decoded as
 /// JavaScript decodes UTF-8, with U+FFFD for each malformed sequence.
-pub fn read_blobs(repo_dir: &str, blobs: &[&str]) -> Result<HashMap<String, String>, String> {
+pub fn read_blobs(
+    env: &ProcessEnv,
+    repo_dir: &str,
+    blobs: &[&str],
+) -> Result<HashMap<String, String>, String> {
     let mut texts = HashMap::new();
     let mut wanted: Vec<&str> = Vec::new();
     for blob in blobs {
@@ -168,8 +181,13 @@ pub fn read_blobs(repo_dir: &str, blobs: &[&str]) -> Result<HashMap<String, Stri
         return Ok(texts);
     }
     let input = format!("{}\n", wanted.join("\n"));
-    let out = git(repo_dir, &["cat-file", "--batch"], Some(input.as_bytes()))
-        .ok_or_else(|| "git could not read the files' contents".to_string())?;
+    let out = git(
+        env,
+        repo_dir,
+        &["cat-file", "--batch"],
+        Some(input.as_bytes()),
+    )
+    .ok_or_else(|| "git could not read the files' contents".to_string())?;
     let mut at = 0;
     while at < out.len() {
         let Some(line_end) = out[at..].iter().position(|b| *b == b'\n').map(|p| at + p) else {
@@ -192,12 +210,17 @@ pub fn read_blobs(repo_dir: &str, blobs: &[&str]) -> Result<HashMap<String, Stri
     Ok(texts)
 }
 
-/// git's output when it exits 0, with `env` set for it; else what it wrote on stderr.
-fn git_with_env(repo_dir: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+/// git's output when it exits 0, with `more` set for it; else what it wrote on stderr.
+fn git_with_env(
+    env: &ProcessEnv,
+    repo_dir: &str,
+    args: &[&str],
+    more: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
     let output = output_of(
-        Command::new("git")
+        env.command("git")
             .args(args)
-            .envs(env.iter().copied())
+            .envs(more.iter().copied())
             .current_dir(repo_dir),
     )
     .map_err(|error| format!("git could not run: {error}"))?;
@@ -210,8 +233,8 @@ fn git_with_env(repo_dir: &str, args: &[&str], env: &[(&str, &str)]) -> Result<V
 
 /// `mergeBase`: the merge base of `a` and `b` that `git diff a...b` compares against, or `None`
 /// when they have none.
-pub fn merge_base(repo_dir: &str, a: &str, b: &str) -> Option<String> {
-    let out = git(repo_dir, &["merge-base", a, b], None)?;
+pub fn merge_base(env: &ProcessEnv, repo_dir: &str, a: &str, b: &str) -> Option<String> {
+    let out = git(env, repo_dir, &["merge-base", a, b], None)?;
     let sha = String::from_utf8_lossy(&out).trim().to_string();
     (!sha.is_empty()).then_some(sha)
 }
@@ -224,6 +247,7 @@ struct TempIndex {
     folder: PathBuf,
     index: String,
     hooks: String,
+    env: ProcessEnv,
 }
 
 impl Drop for TempIndex {
@@ -234,10 +258,10 @@ impl Drop for TempIndex {
 
 static TEMP_INDEXES: AtomicUsize = AtomicUsize::new(0);
 
-/// A new folder in the temp folder only this user can open. Its name is predictable, so one that
+/// A new folder in the temp folder `temp` only this user can open. Its name is predictable, so one that
 /// already exists there (a folder, a file or a link someone planted) is never used: the next name
 /// is tried instead.
-fn private_temp_folder() -> Result<PathBuf, String> {
+fn private_temp_folder(temp: &Path) -> Result<PathBuf, String> {
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -245,7 +269,7 @@ fn private_temp_folder() -> Result<PathBuf, String> {
         builder.mode(0o700);
     }
     for _ in 0..1000 {
-        let folder = std::env::temp_dir().join(format!(
+        let folder = temp.join(format!(
             "code-graph-index-{}-{}",
             std::process::id(),
             TEMP_INDEXES.fetch_add(1, Ordering::Relaxed)
@@ -256,21 +280,21 @@ fn private_temp_folder() -> Result<PathBuf, String> {
             Err(error) => {
                 return Err(format!(
                     "could not make a folder for a copy of the index in {}: {error}",
-                    std::env::temp_dir().display()
+                    temp.display()
                 ));
             }
         }
     }
     Err(format!(
         "could not make a folder for a copy of the index in {}: every name tried was taken",
-        std::env::temp_dir().display()
+        temp.display()
     ))
 }
 
 impl TempIndex {
     /// A copy of `repo_dir`'s index; HEAD's tree read into a new one when the repo has no index file.
-    fn of(repo_dir: &str) -> Result<TempIndex, String> {
-        let folder = private_temp_folder()?;
+    fn of(env: &ProcessEnv, repo_dir: &str) -> Result<TempIndex, String> {
+        let folder = private_temp_folder(env.temp_dir())?;
         let path_text = |path: PathBuf| {
             path.to_str().map(str::to_string).ok_or_else(|| {
                 format!(
@@ -283,10 +307,11 @@ impl TempIndex {
             index: path_text(folder.join("index"))?,
             hooks: path_text(folder.join("hooks"))?,
             folder,
+            env: env.clone(),
         };
         std::fs::create_dir(&temp.hooks)
             .map_err(|error| format!("could not make an empty hooks folder: {error}"))?;
-        let out = git_with_env(repo_dir, &["rev-parse", "--git-path", "index"], &[])
+        let out = git_with_env(env, repo_dir, &["rev-parse", "--git-path", "index"], &[])
             .map_err(|error| format!("git could not find the index of {repo_dir}: {error}"))?;
         let index = Path::new(repo_dir).join(String::from_utf8_lossy(&out).trim());
         if index.is_file() {
@@ -310,15 +335,15 @@ impl TempIndex {
         Ok(temp)
     }
 
-    /// git's output for `args` run on this copy of the index with no repo hook, `env` set too;
+    /// git's output for `args` run on this copy of the index with no repo hook, `more` set too;
     /// else what it wrote on stderr.
-    fn git(&self, repo_dir: &str, args: &[&str], env: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    fn git(&self, repo_dir: &str, args: &[&str], more: &[(&str, &str)]) -> Result<Vec<u8>, String> {
         let hooks = format!("core.hooksPath={}", self.hooks);
         let mut all = vec!["-c", hooks.as_str()];
         all.extend_from_slice(args);
         let mut with_index = vec![("GIT_INDEX_FILE", self.index.as_str())];
-        with_index.extend_from_slice(env);
-        git_with_env(repo_dir, &all, &with_index)
+        with_index.extend_from_slice(more);
+        git_with_env(&self.env, repo_dir, &all, &with_index)
     }
 }
 
@@ -338,10 +363,10 @@ fn identity(line: &str) -> Option<(String, String, String)> {
 /// dates, so the same tree on the same HEAD is always the same commit. Like `git stash create`'s,
 /// it is referenced by no ref, and git's gc removes it.
 fn commit_of_tree(repo_dir: &str, index: &TempIndex, tree: &str) -> Result<String, String> {
-    let head = resolve_commit(repo_dir, "HEAD").ok_or_else(|| {
+    let head = resolve_commit(&index.env, repo_dir, "HEAD").ok_or_else(|| {
         format!("{repo_dir} has no commit yet; the index and the working folder are compared against HEAD, so commit first")
     })?;
-    let object = git_with_env(repo_dir, &["cat-file", "commit", &head], &[])
+    let object = git_with_env(&index.env, repo_dir, &["cat-file", "commit", &head], &[])
         .map_err(|error| format!("git could not read HEAD's commit: {error}"))?;
     let object = String::from_utf8_lossy(&object);
     let header = |key: &str| {
@@ -354,7 +379,7 @@ fn commit_of_tree(repo_dir: &str, index: &TempIndex, tree: &str) -> Result<Strin
     };
     let (author, author_email, author_date) = header("author")?;
     let (committer, committer_email, committer_date) = header("committer")?;
-    let env = [
+    let more = [
         ("GIT_AUTHOR_NAME", author.as_str()),
         ("GIT_AUTHOR_EMAIL", author_email.as_str()),
         ("GIT_AUTHOR_DATE", author_date.as_str()),
@@ -374,7 +399,7 @@ fn commit_of_tree(repo_dir: &str, index: &TempIndex, tree: &str) -> Result<Strin
                 "code-graph diff",
                 tree,
             ],
-            &env,
+            &more,
         )
         .map_err(|error| format!("git could not write a commit of tree {tree}: {error}"))?;
     Ok(String::from_utf8_lossy(&out).trim().to_string())
@@ -390,8 +415,8 @@ fn write_tree(repo_dir: &str, index: &TempIndex, what: &str) -> Result<String, S
 
 /// `indexCommit`: a commit of what the index stages, as `git diff --cached` reads it. git writes
 /// the tree from a copy of the index, so the user's index, HEAD, refs and files stay as they were.
-pub fn index_commit(repo_dir: &str) -> Result<String, String> {
-    let index = TempIndex::of(repo_dir)?;
+pub fn index_commit(env: &ProcessEnv, repo_dir: &str) -> Result<String, String> {
+    let index = TempIndex::of(env, repo_dir)?;
     let tree = write_tree(repo_dir, &index, "the index")?;
     commit_of_tree(repo_dir, &index, &tree)
 }
@@ -401,8 +426,8 @@ pub fn index_commit(repo_dir: &str) -> Result<String, String> {
 /// of the index, so the user's index, HEAD, refs and files stay as they were. During a merge
 /// conflict `git add -u` stages each unmerged path as its working-folder file, conflict markers
 /// included, so the copy has no unmerged entries left when git writes it as a tree.
-pub fn working_folder_commit(repo_dir: &str) -> Result<String, String> {
-    let index = TempIndex::of(repo_dir)?;
+pub fn working_folder_commit(env: &ProcessEnv, repo_dir: &str) -> Result<String, String> {
+    let index = TempIndex::of(env, repo_dir)?;
     index
         .git(repo_dir, &["add", "-u", "--", ":/"], &[])
         .map_err(|error| format!("git could not read the working folder: {error}"))?;
@@ -414,6 +439,7 @@ pub fn working_folder_commit(repo_dir: &str) -> Result<String, String> {
 /// `pathspecs`, as `git diff --name-only base candidate -- <pathspecs>` run in `dir` lists them,
 /// each relative to the repo's top folder. A pathspec is read as git reads it, relative to `dir`.
 pub fn changed_paths(
+    env: &ProcessEnv,
     dir: &str,
     base: &str,
     candidate: &str,
@@ -432,7 +458,7 @@ pub fn changed_paths(
         "--",
     ];
     args.extend(pathspecs.iter().map(String::as_str));
-    let out = git_with_env(dir, &args, &[])
+    let out = git_with_env(env, dir, &args, &[])
         .map_err(|error| format!("git could not list the files the paths name: {error}"))?;
     Ok(String::from_utf8_lossy(&out)
         .split('\0')
@@ -443,9 +469,14 @@ pub fn changed_paths(
 
 /// `unmergedPaths`: the paths the index holds unmerged, as during a merge conflict, each once in
 /// git's order, relative to the repo's top folder. git cannot write such an index as a tree.
-pub fn unmerged_paths(repo_dir: &str) -> Result<Vec<String>, String> {
-    let out = git_with_env(repo_dir, &["ls-files", "--unmerged", "-z", "--", ":/"], &[])
-        .map_err(|error| format!("git could not list the index's unmerged paths: {error}"))?;
+pub fn unmerged_paths(env: &ProcessEnv, repo_dir: &str) -> Result<Vec<String>, String> {
+    let out = git_with_env(
+        env,
+        repo_dir,
+        &["ls-files", "--unmerged", "-z", "--", ":/"],
+        &[],
+    )
+    .map_err(|error| format!("git could not list the index's unmerged paths: {error}"))?;
     let mut paths: Vec<String> = Vec::new();
     for record in String::from_utf8_lossy(&out).split('\0') {
         if let Some((_, path)) = record.split_once('\t')
@@ -460,6 +491,7 @@ pub fn unmerged_paths(repo_dir: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
     use std::sync::Mutex;
     use std::time::{Duration, SystemTime};
 
@@ -545,7 +577,7 @@ mod tests {
             }
         }
         std::fs::write(repo.join("a.py"), "def a():\n    return 2\n").unwrap();
-        let commit = working_folder_commit(repo.to_str().unwrap());
+        let commit = working_folder_commit(&ProcessEnv::now(), repo.to_str().unwrap());
         let left: Vec<String> = planted
             .iter()
             .map(|path| std::fs::read_to_string(path).unwrap())
@@ -568,7 +600,7 @@ mod tests {
     fn the_temp_index_and_its_folder_are_removed_when_dropped() {
         let _names = TEMP_INDEX_NAMES.lock().unwrap_or_else(|e| e.into_inner());
         let (_scratch, repo) = repo("dropped");
-        let temp = TempIndex::of(repo.to_str().unwrap()).unwrap();
+        let temp = TempIndex::of(&ProcessEnv::now(), repo.to_str().unwrap()).unwrap();
         let folder = temp.folder.clone();
         assert!(Path::new(&temp.index).is_file());
         assert!(Path::new(&temp.hooks).is_dir());
@@ -590,7 +622,7 @@ mod tests {
             &index,
             SystemTime::UNIX_EPOCH + Duration::new(1_600_000_000, 123_456_789),
         );
-        let temp = TempIndex::of(repo.to_str().unwrap()).unwrap();
+        let temp = TempIndex::of(&ProcessEnv::now(), repo.to_str().unwrap()).unwrap();
         let modified = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
         assert_eq!(modified(Path::new(&temp.index)), modified(&index));
     }
@@ -610,7 +642,7 @@ mod tests {
         set_modified(&repo.join(".git").join("index"), staged_at);
         std::fs::write(&file, "def a():\n    return 3\n").unwrap();
         set_modified(&file, staged_at);
-        let commit = working_folder_commit(repo.to_str().unwrap()).unwrap();
+        let commit = working_folder_commit(&ProcessEnv::now(), repo.to_str().unwrap()).unwrap();
         assert_eq!(
             git(&repo, &["cat-file", "-p", &format!("{commit}:a.py")]),
             "def a():\n    return 3"
@@ -620,7 +652,11 @@ mod tests {
     #[test]
     fn unmerged_paths_names_each_conflicted_path_once() {
         let (_scratch, repo) = repo("unmerged");
-        assert!(unmerged_paths(repo.to_str().unwrap()).unwrap().is_empty());
+        assert!(
+            unmerged_paths(&ProcessEnv::now(), repo.to_str().unwrap())
+                .unwrap()
+                .is_empty()
+        );
         git(&repo, &["checkout", "-q", "-b", "side"]);
         std::fs::write(repo.join("a.py"), "def a():\n    return 2\n").unwrap();
         git(&repo, &["commit", "-q", "--no-gpg-sign", "-am", "side"]);
@@ -628,7 +664,10 @@ mod tests {
         std::fs::write(repo.join("a.py"), "def a():\n    return 3\n").unwrap();
         git(&repo, &["commit", "-q", "--no-gpg-sign", "-am", "main"]);
         merge_with_conflict(&repo, "side");
-        assert_eq!(unmerged_paths(repo.to_str().unwrap()).unwrap(), ["a.py"]);
+        assert_eq!(
+            unmerged_paths(&ProcessEnv::now(), repo.to_str().unwrap()).unwrap(),
+            ["a.py"]
+        );
     }
 
     #[test]
@@ -646,7 +685,7 @@ mod tests {
         let index_before = std::fs::read(repo.join(".git").join("index")).unwrap();
         let on_disk = std::fs::read_to_string(repo.join("a.py")).unwrap();
         assert!(on_disk.contains("<<<<<<<"));
-        let commit = working_folder_commit(repo.to_str().unwrap()).unwrap();
+        let commit = working_folder_commit(&ProcessEnv::now(), repo.to_str().unwrap()).unwrap();
         let tree = git(&repo, &["rev-parse", &format!("{commit}^{{tree}}")]);
         let blob = git(&repo, &["rev-parse", &format!("{tree}:a.py")]);
         assert_eq!(git(&repo, &["cat-file", "-p", &blob]), on_disk.trim_end());
@@ -654,6 +693,9 @@ mod tests {
             std::fs::read(repo.join(".git").join("index")).unwrap(),
             index_before
         );
-        assert_eq!(unmerged_paths(repo.to_str().unwrap()).unwrap(), ["a.py"]);
+        assert_eq!(
+            unmerged_paths(&ProcessEnv::now(), repo.to_str().unwrap()).unwrap(),
+            ["a.py"]
+        );
     }
 }

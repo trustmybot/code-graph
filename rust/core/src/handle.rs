@@ -303,10 +303,11 @@ pub fn open_graph_connection(
         db
     } else {
         let writer = program.as_deref().unwrap_or(code_graph_read::PROGRAM_NAME);
+        let env = code_graph_tools::ProcessEnv::now();
         let db = code_graph_build::database::open_graph_db_at(
             Path::new(&file),
             writer,
-            repo_dir.as_deref(),
+            repo_dir.as_deref().map(|dir| (&env, dir)),
         )
         .map_err(failure)?;
         let wait = busy_timeout_ms.map_or(BUSY_TIMEOUT_MS, u64::from);

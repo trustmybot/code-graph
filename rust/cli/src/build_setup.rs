@@ -5,8 +5,7 @@ use crate::commands::Fail;
 use code_graph_build::git_source::list_tree;
 use code_graph_build::languages::LANGUAGES;
 use code_graph_build::tool_edges::tool_in;
-use code_graph_tools::{CopyPlaces, Fetched, InstallResult, install_missing};
-use std::collections::HashMap;
+use code_graph_tools::{CopyPlaces, Fetched, InstallResult, ProcessEnv, install_missing};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,9 +22,9 @@ const SHIPPED_SCRIPT: &str = "typescript-process.js";
 /// The TypeScript compiler's process script: the one `CODE_GRAPH_TYPESCRIPT_SCRIPT` names, else
 /// the one beside the binary (`typescript-process.js` in its folder, or process.ts of the package
 /// the binary was built in); `None` when there is none.
-pub fn typescript_script(env: &HashMap<String, String>) -> Option<String> {
+pub fn typescript_script(env: &ProcessEnv) -> Option<String> {
     if let Some(script) = env.get(TYPESCRIPT_SCRIPT_ENV).filter(|s| !s.is_empty()) {
-        return Some(script.clone());
+        return Some(script.to_string());
     }
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let shipped = exe.parent()?.join(SHIPPED_SCRIPT);
@@ -72,65 +71,87 @@ const CONNECT_LIMIT: Duration = Duration::from_secs(30);
 /// connection is open to the end of the answer.
 const NO_PROGRESS_LIMIT: Duration = Duration::from_secs(60);
 
-/// Downloads an address for an install, as `code-graph tools install` and a build do. A server or
-/// proxy that stops answering fails the download; one that is slow but still sends does not.
-pub fn download(url: &str) -> Fetched {
-    download_within(url, CONNECT_LIMIT, NO_PROGRESS_LIMIT)
+/// Downloads the addresses an install asks for, as `code-graph tools install` and a build do. A
+/// server or proxy that stops answering fails the download; one that is slow but still sends does
+/// not.
+pub struct Downloads {
+    config: ureq::config::Config,
+    connect: Duration,
+    no_progress: Duration,
 }
 
-/// `download` with its limits given. Each request of a chain of redirects has them anew, and ureq
-/// ends the chain at its own number of redirects.
-fn download_within(url: &str, connect: Duration, no_progress: Duration) -> Fetched {
-    // ureq looks a name up on a thread that may outlive the call when a limit covers the lookup, and
-    // the addon lets the environment, which the lookup reads, change after the call. So the server's
-    // lookup has no limit, and connecting has none when ureq's own reading of the environment gives
-    // a proxy, as that limit covers the lookup of the proxy's name. NO_PROXY is not asked, since a
-    // redirect may leave the servers it lists for one behind the proxy, under the same limits.
-    let proxy = ureq::Proxy::try_from_env();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(proxy.is_none().then_some(connect))
-        .proxy(proxy)
-        // Restarts at each read: of a proxy's answer, of the TLS handshake, of the answer's head and
-        // of its body. ureq's limits on the head and on the body are totals, which would end a slow
-        // download that still moves.
-        .timeout_per_read(Some(no_progress))
-        .build()
-        .into();
-    let failed = |error: ureq::Error| {
-        Fetched::Failed(match error {
-            ureq::Error::Timeout(ureq::Timeout::Connect) => format!(
-                "the server stopped answering: no connection within {} seconds",
-                connect.as_secs_f64()
-            ),
-            ureq::Error::Timeout(ureq::Timeout::PerRead) => format!(
-                "the server, or a proxy before it, stopped answering: nothing arrived for {} seconds",
-                no_progress.as_secs_f64()
-            ),
-            error => error.to_string(),
-        })
-    };
-    match agent.get(url).call() {
-        Ok(mut response) => {
-            let status = response.status().as_u16();
-            match response
-                .body_mut()
-                .with_config()
-                .limit(u64::MAX)
-                .read_to_vec()
-            {
-                Ok(body) => Fetched::Response { status, body },
-                Err(error) => failed(error),
-            }
+impl Downloads {
+    /// Downloads through the proxy the process's environment names now: ureq reads the proxy's
+    /// variables from there alone, so a call makes this as it starts, where it copies its
+    /// environment (`ProcessEnv::now`), and no download reads them again.
+    pub fn now() -> Downloads {
+        Downloads::within(CONNECT_LIMIT, NO_PROGRESS_LIMIT)
+    }
+
+    /// `now` with its limits given. Each request of a chain of redirects has them anew, and ureq
+    /// ends the chain at its own number of redirects.
+    fn within(connect: Duration, no_progress: Duration) -> Downloads {
+        // ureq looks a name up on a thread that may outlive the call when a limit covers the lookup,
+        // and the addon lets the environment, which the lookup reads, change after the call. So the
+        // server's lookup has no limit, and connecting has none when ureq's own reading of the
+        // environment gives a proxy, as that limit covers the lookup of the proxy's name. NO_PROXY
+        // is not asked, since a redirect may leave the servers it lists for one behind the proxy,
+        // under the same limits.
+        let proxy = ureq::Proxy::try_from_env();
+        let config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(proxy.is_none().then_some(connect))
+            .proxy(proxy)
+            // Restarts at each read: of a proxy's answer, of the TLS handshake, of the answer's head
+            // and of its body. ureq's limits on the head and on the body are totals, which would end
+            // a slow download that still moves.
+            .timeout_per_read(Some(no_progress))
+            .build();
+        Downloads {
+            config,
+            connect,
+            no_progress,
         }
-        Err(error) => failed(error),
+    }
+
+    /// Downloads one address.
+    pub fn fetch(&self, url: &str) -> Fetched {
+        let agent = self.config.new_agent();
+        let failed = |error: ureq::Error| {
+            Fetched::Failed(match error {
+                ureq::Error::Timeout(ureq::Timeout::Connect) => format!(
+                    "the server stopped answering: no connection within {} seconds",
+                    self.connect.as_secs_f64()
+                ),
+                ureq::Error::Timeout(ureq::Timeout::PerRead) => format!(
+                    "the server, or a proxy before it, stopped answering: nothing arrived for {} seconds",
+                    self.no_progress.as_secs_f64()
+                ),
+                error => error.to_string(),
+            })
+        };
+        match agent.get(url).call() {
+            Ok(mut response) => {
+                let status = response.status().as_u16();
+                match response
+                    .body_mut()
+                    .with_config()
+                    .limit(u64::MAX)
+                    .read_to_vec()
+                {
+                    Ok(body) => Fetched::Response { status, body },
+                    Err(error) => failed(error),
+                }
+            }
+            Err(error) => failed(error),
+        }
     }
 }
 
 /// The languages of the commit's files, by the endings each language module names as its own, in
 /// the order LANGUAGES lists them; none when git cannot list the tree.
-pub fn commit_languages(repo: &str, commit: &str) -> Vec<String> {
-    let paths: Vec<String> = list_tree(repo, commit)
+pub fn commit_languages(env: &ProcessEnv, repo: &str, commit: &str) -> Vec<String> {
+    let paths: Vec<String> = list_tree(env, repo, commit)
         .unwrap_or_default()
         .into_iter()
         .map(|entry| entry.path.to_lowercase())
@@ -156,7 +177,7 @@ pub fn install_build_tools(
     places: &CopyPlaces,
     fetch: &dyn Fn(&str) -> Fetched,
 ) -> (Vec<String>, Vec<String>) {
-    let languages = commit_languages(repo, commit);
+    let languages = commit_languages(&places.env, repo, commit);
     let repo_path = Path::new(repo);
     let tool_of = |language: &str| tool_in(language, places, Some(repo_path));
     let mut installed = Vec::new();
@@ -216,7 +237,7 @@ mod tests {
     fn fetched(url: &str) -> Fetched {
         let (sender, receiver) = mpsc::channel();
         let url = url.to_string();
-        thread::spawn(move || sender.send(download_within(&url, CONNECT, NO_PROGRESS)));
+        thread::spawn(move || sender.send(Downloads::within(CONNECT, NO_PROGRESS).fetch(&url)));
         receiver
             .recv_timeout(Duration::from_secs(10))
             .expect("the download still waits for the server")
@@ -302,8 +323,7 @@ mod tests {
             CopyPlaces {
                 search_path: self.0.join("no-programs").to_string_lossy().into_owned(),
                 state_dir: self.0.join(".state").to_string_lossy().into_owned(),
-                program: None,
-                home: None,
+                ..CopyPlaces::default()
             }
         }
     }
@@ -323,8 +343,11 @@ mod tests {
                 ("README.md", "#\n"),
             ],
         );
-        assert_eq!(commit_languages(&repo.path(), "HEAD"), ["typescript", "go"]);
-        assert!(commit_languages(&repo.path(), "no-such-commit").is_empty());
+        assert_eq!(
+            commit_languages(&ProcessEnv::now(), &repo.path(), "HEAD"),
+            ["typescript", "go"]
+        );
+        assert!(commit_languages(&ProcessEnv::now(), &repo.path(), "no-such-commit").is_empty());
     }
 
     #[test]

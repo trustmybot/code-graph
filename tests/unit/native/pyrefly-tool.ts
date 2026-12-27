@@ -17,6 +17,14 @@ export const realPyrefly: string = (() => {
   return "";
 })();
 
+/**
+ * The most must edges the runtime check on the 11 Python runtime keys leaves out as unjudged, the
+ * scorer's `unnamedClass` group (NOT_JUDGED_TARGETS in tests/benchmark/python.ts): a little above the
+ * 686 measured on 2026-12-27. A must precision holds only for the edges it judges, so a change that
+ * moves many wrong edges into this group fails here.
+ */
+export const UNJUDGED_CEILING = 700;
+
 /** The real `pyrefly`, or a failure naming the missing Pyrefly. */
 export function pyrefly(): string {
   if (realPyrefly === "") throw new Error("no Pyrefly found: `pyrefly --version` fails on PATH and in Homebrew's and a user install's folders; these tests need a real Pyrefly");

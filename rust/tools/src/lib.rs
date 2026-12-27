@@ -8,6 +8,7 @@
 pub mod clangd;
 pub mod contract;
 pub mod copy;
+pub mod environment;
 pub mod go;
 pub mod install;
 pub mod java;
@@ -43,6 +44,7 @@ pub use contract::{
     ToolRelease, ToolSink, UNRESOLVED_REASONS, UnresolvedReason, VersionOutput, may_candidates,
 };
 pub use copy::{find_copy, installs_off, machine_kind, tool_folder, tool_paths};
+pub use environment::ProcessEnv;
 pub use install::{
     BuildInstall, Fetched, InstallResult, Offer, install_missing, install_tool, missing_tools,
 };

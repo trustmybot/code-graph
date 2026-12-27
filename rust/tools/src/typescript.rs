@@ -23,6 +23,7 @@ use crate::contract::{
     ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCopy, ToolInput, ToolRelease, ToolSink,
     UnresolvedReason,
 };
+use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, PATH_DELIMITER, join, on_path};
 use crate::marked::{new_mark, read_marked};
 use crate::quoted::cut;
@@ -109,14 +110,15 @@ fn is_node(runtime: &str) -> bool {
 }
 
 /// The compiler opened for one repo: the runtimes that can run the process, the first that is not
-/// too old doing so, the process's script, the compiler's folder, the repo's folder (where its installed packages are read) and how long the
-/// process may run.
+/// too old doing so, the process's script, the compiler's folder, the repo's folder (where its installed packages are read) how long the
+/// process may run and the environment it runs with.
 pub struct OpenedTypeScript {
     pub runtimes: Vec<String>,
     pub script: String,
     pub compiler: String,
     pub repo_dir: String,
     pub timeout: Duration,
+    pub env: ProcessEnv,
 }
 
 /// What the process answers in its last line.
@@ -283,7 +285,7 @@ impl OpenedTypeScript {
     ) -> Result<Reply, Failure> {
         let mark = new_mark();
         let script = absolute(&self.script);
-        let mut command = command_in(runtime, &folder_of(&script));
+        let mut command = command_in(&self.env, runtime, &folder_of(&script));
         if is_node(runtime) {
             command.args(["-e", NODE_START]);
         }
@@ -619,6 +621,7 @@ impl LanguageTool for TypeScriptCompiler {
             compiler: found.path.clone(),
             repo_dir: repo_dir.to_string_lossy().into_owned(),
             timeout: PROCESS_TIMEOUT,
+            env: places.env.clone(),
         }))
     }
 
@@ -683,6 +686,7 @@ mod tests {
             compiler: "/compiler".to_string(),
             repo_dir: dir.to_string_lossy().into_owned(),
             timeout,
+            env: ProcessEnv::now(),
         }
     }
 

@@ -26,6 +26,7 @@ use code_graph_read::{
     GraphError, ImpactOptions, LookupError, UnresolvedOptions, answer_cap, area_edges, area_list,
     dead_code, duplicates, js_json, text as lines, unresolved,
 };
+use code_graph_tools::ProcessEnv;
 use code_graph_tools::running::{self, ToolRun};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -603,11 +604,17 @@ impl Session {
     }
 
     /// Opens the graph for one read, with the file kept open since the last read when unchanged.
-    fn open(&self) -> Result<GraphRead, String> {
+    fn open(&self, env: &ProcessEnv) -> Result<GraphRead, String> {
         let mut graphs = self.graphs();
-        repo::open_source(&self.repo, None, true, true, &self.source, &mut |file| {
-            graphs.take(file).map_err(|error| error.message)
-        })
+        repo::open_source(
+            env,
+            &self.repo,
+            None,
+            true,
+            true,
+            &self.source,
+            &mut |file| graphs.take(file).map_err(|error| error.message),
+        )
     }
 
     /// Ends the read and hands its graph back to be kept open for the next read; a graph whose
@@ -619,8 +626,12 @@ impl Session {
     }
 
     /// Runs `answer` on a read of the graph, then keeps the graph open.
-    fn with_read<T>(&self, answer: impl FnOnce(&GraphRead) -> T) -> Result<T, String> {
-        let read = self.open()?;
+    fn with_read<T>(
+        &self,
+        env: &ProcessEnv,
+        answer: impl FnOnce(&GraphRead) -> T,
+    ) -> Result<T, String> {
+        let read = self.open(env)?;
         let result = answer(&read);
         self.done(read);
         Ok(result)
@@ -656,8 +667,15 @@ impl Session {
 
     /// `call(name, args, { freshness })`: the tool's answer, or an isError answer saying what was
     /// wrong. With `freshness` false the answer leaves out every line `Freshness::lines` makes; a
-    /// JSON answer keeps its `freshness` and `untrusted` fields.
-    pub fn call(&self, name: &str, args: Option<&Value>, freshness: bool) -> Value {
+    /// JSON answer keeps its `freshness` and `untrusted` fields. git and a diff's tools run with the
+    /// environment `env`.
+    pub fn call(
+        &self,
+        env: &ProcessEnv,
+        name: &str,
+        args: Option<&Value>,
+        freshness: bool,
+    ) -> Value {
         let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
             let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name.as_str()).collect();
             return text_result(
@@ -670,28 +688,41 @@ impl Session {
         };
         let empty = Value::Object(Map::new());
         let input = args.unwrap_or(&empty);
-        match self.answer(tool, input, freshness) {
+        match self.answer(env, tool, input, freshness) {
             Ok(texts) => text_result(texts, false),
             Err(message) => text_result(vec![message], true),
         }
     }
 
-    fn answer(&self, tool: &Tool, input: &Value, freshness: bool) -> Result<Vec<String>, String> {
+    fn answer(
+        &self,
+        env: &ProcessEnv,
+        tool: &Tool,
+        input: &Value,
+        freshness: bool,
+    ) -> Result<Vec<String>, String> {
         // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
         let checked = validate(tool, input)?;
         if tool.name == "code_graph_diff" {
             // A diff reads no layer the session serves: it builds its own sides' layers.
-            return self.diff(tool, &checked);
+            return self.diff(env, tool, &checked);
         }
-        self.with_read(|read| Self::answer_from(tool, read, &checked, freshness))?
+        self.with_read(env, |read| {
+            Self::answer_from(tool, read, &checked, freshness)
+        })?
     }
 
     /// `code_graph_diff`: the answer `code-graph diff --json` gives in the session's repo for the
     /// form the input names, a pathspec read from the repo's top, its layers built in the graph
     /// database the session's source names, the one every other tool reads.
-    fn diff(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
+    fn diff(
+        &self,
+        env: &ProcessEnv,
+        tool: &Tool,
+        input: &Map<String, Value>,
+    ) -> Result<Vec<String>, String> {
         self.diffs.within(|| {
-            let answer = self.diff_answer(tool, input);
+            let answer = self.diff_answer(env, tool, input);
             // What a stopped diff says, a failure included, comes of the stop.
             if running::stopped() {
                 return Err(DIFF_STOPPED.to_string());
@@ -700,10 +731,15 @@ impl Session {
         })
     }
 
-    fn diff_answer(&self, tool: &Tool, input: &Map<String, Value>) -> Result<Vec<String>, String> {
+    fn diff_answer(
+        &self,
+        env: &ProcessEnv,
+        tool: &Tool,
+        input: &Map<String, Value>,
+    ) -> Result<Vec<String>, String> {
         let form = diff_input_form(input)?;
         for reference in named_refs(&form) {
-            if resolve_commit(&self.repo, reference).is_none() {
+            if resolve_commit(env, &self.repo, reference).is_none() {
                 return Err(format!(
                     "diff takes git diff's forms: {DIFF_FORMS}; {reference} names no commit in {}",
                     self.repo
@@ -711,9 +747,9 @@ impl Session {
             }
         }
         let strategy = strategy_of(text_of(input, "strategy").as_deref()).map_err(fail_text)?;
-        let file = repo::source_file(&self.repo, &self.source);
+        let file = repo::source_file(env, &self.repo, &self.source);
         let answer =
-            diff_json(&self.repo, &file, &self.repo, &form, &strategy).map_err(fail_text)?;
+            diff_json(env, &self.repo, &file, &self.repo, &form, &strategy).map_err(fail_text)?;
         Ok(vec![answer_cap::cap_answer(
             &js_json::stringify(&answer),
             &tool.fields(),
@@ -809,7 +845,13 @@ fn call_params(params: Option<&Value>) -> Result<(String, Option<Value>), Vec<Va
 }
 
 /// The response to one request, as the TypeScript SDK writes it.
-fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) -> String {
+fn respond(
+    session: &Session,
+    env: &ProcessEnv,
+    method: &str,
+    params: Option<&Value>,
+    id: &Value,
+) -> String {
     let result = match method {
         "initialize" => {
             let asked = params
@@ -826,7 +868,7 @@ fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) 
         "ping" => Ok(json!({})),
         "tools/list" => Ok(session.list_tools()),
         "tools/call" => match call_params(params) {
-            Ok((name, args)) => Ok(session.call(&name, args.as_ref(), true)),
+            Ok((name, args)) => Ok(session.call(env, &name, args.as_ref(), true)),
             Err(issues) => Err((
                 -32603,
                 js_json::stringify_indented(&Value::Array(issues), "  "),
@@ -852,7 +894,7 @@ fn respond(session: &Session, method: &str, params: Option<&Value>, id: &Value) 
 
 /// The response line to one message line, as the TypeScript server writes it; `None` for a line
 /// that is no request, a notification or a response, which are read and left unanswered.
-pub fn handle_line(session: &Session, text: &str) -> Option<String> {
+pub fn handle_line(session: &Session, env: &ProcessEnv, text: &str) -> Option<String> {
     let Some(Value::Object(message)) = js_json::parse(text) else {
         return None;
     };
@@ -865,7 +907,7 @@ pub fn handle_line(session: &Session, text: &str) -> Option<String> {
     if !(id.is_string() || id.is_number()) {
         return None;
     }
-    Some(respond(session, method, message.get("params"), id))
+    Some(respond(session, env, method, message.get("params"), id))
 }
 
 /// Serves the session's tools on `input` and `output`, one JSON-RPC message a line, until `input`
@@ -874,6 +916,7 @@ pub fn handle_line(session: &Session, text: &str) -> Option<String> {
 /// The lookups still waiting are answered, as they are short; a diff still waiting is refused.
 pub fn serve_on(
     session: &Session,
+    env: &ProcessEnv,
     mut input: impl BufRead + Send + 'static,
     mut output: impl Write,
 ) -> std::io::Result<()> {
@@ -900,7 +943,7 @@ pub fn serve_on(
         }
         let text = String::from_utf8_lossy(&line);
         let text = text.trim_end_matches('\n').trim_end_matches('\r');
-        if let Some(response) = handle_line(session, text) {
+        if let Some(response) = handle_line(session, env, text) {
             output.write_all(response.as_bytes())?;
             output.write_all(b"\n")?;
             output.flush()?;
@@ -908,11 +951,12 @@ pub fn serve_on(
     }
 }
 
-/// Serves the repo's tools on stdin and stdout until stdin ends.
-pub fn serve(repo: String) -> std::io::Result<()> {
+/// Serves the repo's tools on stdin and stdout until stdin ends, every call with the environment `env`.
+pub fn serve(repo: String, env: ProcessEnv) -> std::io::Result<()> {
     let session = Session::new(repo, Source::default());
     serve_on(
         &session,
+        &env,
         BufReader::new(std::io::stdin()),
         std::io::stdout(),
     )
@@ -975,6 +1019,7 @@ pub fn tools_json() -> String {
 #[cfg(test)]
 mod tests {
     use super::{TOOLS, Tool, call_params, validate};
+    use code_graph_tools::ProcessEnv;
     use serde_json::json;
 
     fn tool(name: &str) -> &'static Tool {
@@ -1058,16 +1103,25 @@ mod tests {
     #[test]
     fn lines_that_are_no_request_get_no_answer() {
         let session = super::Session::new("/nowhere".into(), super::Source::default());
-        assert_eq!(super::handle_line(&session, "not json"), None);
+        assert_eq!(
+            super::handle_line(&session, &ProcessEnv::now(), "not json"),
+            None
+        );
         assert_eq!(
             super::handle_line(
                 &session,
+                &ProcessEnv::now(),
                 r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
             ),
             None
         );
         assert_eq!(
-            super::handle_line(&session, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).as_deref(),
+            super::handle_line(
+                &session,
+                &ProcessEnv::now(),
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#
+            )
+            .as_deref(),
             Some(r#"{"result":{},"jsonrpc":"2.0","id":1}"#)
         );
     }
@@ -1138,7 +1192,7 @@ mod tests {
 
     /// The text of a `tools/call` answer and whether it is an isError answer.
     fn call(session: &super::Session, args: serde_json::Value) -> (String, bool) {
-        let result = session.call("code_graph_diff", Some(&args), true);
+        let result = session.call(&ProcessEnv::now(), "code_graph_diff", Some(&args), true);
         let text = result["content"][0]["text"].as_str().unwrap().to_string();
         (text, result["isError"] == json!(true))
     }
@@ -1185,7 +1239,11 @@ mod tests {
                 at..at,
                 ["--strategy", "name-based", "--json"].map(String::from),
             );
-            let printed = crate::diff::diff(&args, &repo.0).ok().unwrap();
+            let here = crate::repo::Here {
+                cwd: repo.0.clone(),
+                env: ProcessEnv::now(),
+            };
+            let printed = crate::diff::diff(&args, &here).ok().unwrap();
             let expected: serde_json::Value = serde_json::from_str(&printed.join("\n")).unwrap();
             let mut tool = tool;
             tool["strategy"] = json!("name-based");
@@ -1235,7 +1293,12 @@ mod tests {
             )
             .unwrap();
         assert_eq!(diff_layers, 2);
-        let lookup = session.call("code_graph_find", Some(&json!({"query": "fresh"})), true);
+        let lookup = session.call(
+            &ProcessEnv::now(),
+            "code_graph_find",
+            Some(&json!({"query": "fresh"})),
+            true,
+        );
         assert_eq!(lookup["isError"], json!(true));
         let refusal = lookup["content"][0]["text"].as_str().unwrap();
         assert!(
@@ -1256,7 +1319,12 @@ mod tests {
             json!({"base": "HEAD~1", "candidate": "HEAD", "strategy": "name-based"}),
         );
         assert!(!is_error, "{text}");
-        let lookup = session.call("code_graph_find", Some(&json!({"query": "fresh"})), true);
+        let lookup = session.call(
+            &ProcessEnv::now(),
+            "code_graph_find",
+            Some(&json!({"query": "fresh"})),
+            true,
+        );
         assert_eq!(lookup["isError"], json!(true));
         let file = repo.0.join(".code-graph").join("graph.db");
         assert_eq!(
@@ -1288,7 +1356,7 @@ mod tests {
         use code_graph_build::layer::{BuildOptions, build_layer};
         let file = repo.0.join(".code-graph").join("graph.db");
         let mut host = code_graph_build::database::open_graph_db(&file, program).unwrap();
-        let head = super::resolve_commit(&repo.repo(), "HEAD").unwrap();
+        let head = super::resolve_commit(&ProcessEnv::now(), &repo.repo(), "HEAD").unwrap();
         for layer in layers {
             build_layer(
                 &mut host,
@@ -1313,13 +1381,18 @@ mod tests {
                 layer: Some("task:x".into()),
             },
         );
-        let read = session.open().unwrap();
+        let read = session.open(&ProcessEnv::now()).unwrap();
         let whole = found(&read);
         assert!(whole.contains("shop.py"), "{whole}");
         code_graph_build::database::drop_layers(&mut host, &["task:x".to_string()]).unwrap();
         assert_eq!(found(&read), whole);
         session.done(read);
-        let next = session.call("code_graph_find", Some(&json!({"query": "fresh"})), true);
+        let next = session.call(
+            &ProcessEnv::now(),
+            "code_graph_find",
+            Some(&json!({"query": "fresh"})),
+            true,
+        );
         assert_eq!(next["isError"], json!(true));
         let refusal = next["content"][0]["text"].as_str().unwrap();
         assert!(
@@ -1332,14 +1405,17 @@ mod tests {
     fn a_layer_a_host_drops_during_a_command_is_read_whole() {
         let repo = DiffRepo::new("dropped-in-command");
         let mut host = host_graph(&repo, &["base"]);
-        let read = crate::repo::open_read(&repo.repo(), None, false, false).unwrap();
+        let read =
+            crate::repo::open_read(&ProcessEnv::now(), &repo.repo(), None, false, false).unwrap();
         assert_eq!(read.layer, "base");
         let whole = found(&read);
         assert!(whole.contains("shop.py"), "{whole}");
         code_graph_build::database::drop_layers(&mut host, &["base".to_string()]).unwrap();
         assert_eq!(found(&read), whole);
         drop(read);
-        assert!(crate::repo::open_read(&repo.repo(), None, false, false).is_err());
+        assert!(
+            crate::repo::open_read(&ProcessEnv::now(), &repo.repo(), None, false, false).is_err()
+        );
     }
 
     #[test]
@@ -1351,12 +1427,13 @@ mod tests {
         let linked = DiffRepo(repo.0.with_extension("linked"));
         let _ = std::fs::remove_dir_all(&linked.0);
         repo.git(&["worktree", "add", "-q", "--detach", &linked.repo()]);
-        let read = crate::repo::open_read(&linked.repo(), None, false, false).unwrap();
+        let read =
+            crate::repo::open_read(&ProcessEnv::now(), &linked.repo(), None, false, false).unwrap();
         assert_eq!(read.layer, "checkout:main");
         let whole = found(&read);
         assert!(whole.contains("shop.py"), "{whole}");
         // The commit before, whose shop.py has no `fresh`.
-        let other = super::resolve_commit(&repo.repo(), "HEAD~1").unwrap();
+        let other = super::resolve_commit(&ProcessEnv::now(), &repo.repo(), "HEAD~1").unwrap();
         build_layer(
             &mut graph,
             &repo.repo(),
@@ -1368,7 +1445,7 @@ mod tests {
         assert_eq!(found(&read), whole);
         assert_eq!(read.freshness.json()["behind"], json!(false));
         drop(read);
-        let next = crate::repo::open_read(&linked.repo(), None, false, false);
+        let next = crate::repo::open_read(&ProcessEnv::now(), &linked.repo(), None, false, false);
         assert!(next.err().unwrap().starts_with("no code graph of "));
     }
 
@@ -1383,8 +1460,8 @@ mod tests {
                 .unwrap()
         };
         let session = repo.session();
-        session.done(session.open().unwrap());
-        let read = session.open().unwrap();
+        session.done(session.open(&ProcessEnv::now()).unwrap());
+        let read = session.open(&ProcessEnv::now()).unwrap();
         assert_eq!(session.graphs().opens(), 1, "the graph was not kept open");
         code_graph_build::database::drop_layers(&mut host, &["task:x".to_string()]).unwrap();
         assert!(blocked(&host), "the call reads in no transaction");

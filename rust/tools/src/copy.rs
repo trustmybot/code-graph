@@ -15,6 +15,7 @@ use crate::contract::{
     CopySearch, FoundCopy, LibraryCopy, ProgramCopy, ReleaseAsset, ToolCopy, ToolRelease,
     VersionOutput,
 };
+use crate::environment::ProcessEnv;
 use crate::kit::{
     self, CopyPlaces, PATH_DELIMITER, PROGRAM_NAME, file_name, join, on_path, runnable,
     tools_folder,
@@ -191,9 +192,9 @@ fn find_library(tool: &LibraryCopy, whole: &ToolCopy, places: &CopyPlaces) -> Co
 }
 
 /// A copy's version, as it reports it, or why it does not run.
-fn report_of(tool: &ProgramCopy, file: &str) -> Result<String, String> {
+fn report_of(tool: &ProgramCopy, file: &str, env: &ProcessEnv) -> Result<String, String> {
     let output = output_of(
-        command_in_own_folder(file)
+        command_in_own_folder(env, file)
             .args(&tool.version_args)
             .envs(tool.env.iter().map(|(k, v)| (k, v))),
     )
@@ -257,7 +258,7 @@ pub fn user_copy(tool: &ToolCopy, places: &CopyPlaces) -> Result<Option<String>,
     let Some(mine) = on_path(&spawned.program, &user_folders(spawned, places)) else {
         return Ok(None);
     };
-    match report_of(spawned, &mine) {
+    match report_of(spawned, &mine, &places.env) {
         Ok(report) => Ok((spawned.supported)(&report).then_some(mine)),
         Err(fails) => Err(does_not_run(spawned, &mine, &fails)),
     }
@@ -292,7 +293,7 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
                 spawned.program
             ));
         }
-        return match report_of(spawned, &file) {
+        return match report_of(spawned, &file, &places.env) {
             Err(fails) => missing(format!(
                 "the setting names {file} for `{}`, which does not run ({fails}); {fix}",
                 spawned.program
@@ -315,7 +316,7 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
     };
     let mut older: Option<String> = None;
     if let Some(mine) = on_path(&spawned.program, &user_folders(spawned, places)) {
-        let run = report_of(spawned, &mine);
+        let run = report_of(spawned, &mine, &places.env);
         if let Ok(report) = &run
             && (spawned.supported)(report)
         {
@@ -342,7 +343,7 @@ pub fn find_copy(tool: &ToolCopy, places: &CopyPlaces) -> CopySearch {
             &file_name(&spawned.program),
         ]);
         if runnable(&ours) {
-            return match report_of(spawned, &ours) {
+            return match report_of(spawned, &ours, &places.env) {
                 Ok(report) => CopySearch::Found(FoundCopy {
                     whose: program.to_string(),
                     path: ours,

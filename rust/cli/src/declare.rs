@@ -5,7 +5,7 @@
 use crate::args::{self, Opt, Parsed, text, texts};
 use crate::commands::{Fail, Out, REF, answer_read};
 use crate::mcp::{area_answer, area_list_answer};
-use crate::repo::{self, GraphRead, PROGRAM, js_trim};
+use crate::repo::{self, GraphRead, Here, PROGRAM, js_trim};
 use crate::usage;
 use code_graph_build::database::{BASE_LAYER, layer_row, open_graph_db};
 use code_graph_build::git_source::lazy_commit_reader;
@@ -52,41 +52,41 @@ const DATABASE: Entry = Entry {
 };
 
 /// `area list`, `area set` and `area remove`.
-pub fn area(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+pub fn area(args: &[String], here: &Here) -> Result<Out, Fail> {
     let (action, rest) = subcommand(args);
     match action {
         "list" => list_entries(
             &AREA,
             rest,
-            cwd,
+            here,
             |read| Ok(area_list_answer(read, None)?),
             lines::area_list_lines,
         ),
-        "set" => area_set(rest, cwd),
-        "remove" => remove(&AREA, rest, cwd, remove_area),
+        "set" => area_set(rest, here),
+        "remove" => remove(&AREA, rest, here, remove_area),
         "--help" | "-h" => Ok(vec![AREA.usage.to_string()]),
         other => Err(no_subcommand(&AREA, other)),
     }
 }
 
 /// `concept remove`.
-pub fn concept_remove(args: &[String], cwd: &Path) -> Result<Out, Fail> {
-    remove(&CONCEPT, args, cwd, remove_concept)
+pub fn concept_remove(args: &[String], here: &Here) -> Result<Out, Fail> {
+    remove(&CONCEPT, args, here, remove_concept)
 }
 
 /// `database list`, `database set` and `database remove`.
-pub fn database(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+pub fn database(args: &[String], here: &Here) -> Result<Out, Fail> {
     let (action, rest) = subcommand(args);
     match action {
         "list" => list_entries(
             &DATABASE,
             rest,
-            cwd,
+            here,
             databases_answer,
             lines::database_list_lines,
         ),
-        "set" => database_set(rest, cwd),
-        "remove" => remove(&DATABASE, rest, cwd, remove_database),
+        "set" => database_set(rest, here),
+        "remove" => remove(&DATABASE, rest, here, remove_database),
         "--help" | "-h" => Ok(vec![DATABASE.usage.to_string()]),
         other => Err(no_subcommand(&DATABASE, other)),
     }
@@ -155,7 +155,7 @@ fn list(values: &Parsed, option: &str) -> Vec<String> {
 fn list_entries(
     entry: &Entry,
     args: &[String],
-    cwd: &Path,
+    here: &Here,
     answer: fn(&GraphRead) -> Result<Value, Fail>,
     to_lines: fn(&Value) -> Vec<String>,
 ) -> Result<Out, Fail> {
@@ -170,7 +170,7 @@ fn list_entries(
             values.positionals.join(" ")
         )));
     }
-    answer_read(&values, cwd, answer, to_lines)
+    answer_read(&values, here, answer, to_lines)
 }
 
 /// The named databases, by name, as the package's `listDatabases` gives them.
@@ -208,18 +208,18 @@ impl Checked {
 /// opens it, with the same refusals, but never made here.
 fn write(
     values: &Parsed,
-    cwd: &Path,
+    here: &Here,
     work: impl FnOnce(&Connection, &Checked) -> Result<(Value, String), Fail>,
 ) -> Result<Out, Fail> {
     let name_repo = values.text("repo").is_some();
-    let repo = repo::repo_top(cwd, values.text("repo")).map_err(Fail::Failure)?;
+    let repo = repo::repo_top(here, values.text("repo")).map_err(Fail::Failure)?;
     let no_graph = || {
         Fail::Failure(format!(
             "no code graph of {repo} yet; run {} to build it first",
             repo::index_command_text(&repo, "HEAD", name_repo)
         ))
     };
-    let file = repo::graph_file(&repo);
+    let file = repo::graph_file(&here.env, &repo);
     if !Path::new(&file).exists() {
         return Err(no_graph());
     }
@@ -292,13 +292,13 @@ fn counted(n: usize, one: &str, many: &str) -> String {
 fn remove<T>(
     entry: &Entry,
     args: &[String],
-    cwd: &Path,
+    here: &Here,
     run: fn(&Connection, &str) -> rusqlite::Result<Written<T>>,
 ) -> Result<Out, Fail> {
     let Some((values, name)) = parse(entry, "remove", args, &[])? else {
         return Ok(vec![entry.usage.to_string()]);
     };
-    write(&values, cwd, |db, _| {
+    write(&values, here, |db, _| {
         if !holds(db, entry, &name)? {
             let held = names(db, entry)?;
             let held = if held.is_empty() {
@@ -346,7 +346,7 @@ fn symbols(values: &Parsed) -> Result<Option<Vec<Placement>>, Fail> {
         .map(Some)
 }
 
-fn area_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn area_set(args: &[String], here: &Here) -> Result<Out, Fail> {
     let options = [
         text("purpose"),
         texts("include"),
@@ -365,7 +365,7 @@ fn area_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         symbols: symbols(&values)?,
         name,
     };
-    write(&values, cwd, |db, checked| {
+    write(&values, here, |db, checked| {
         let existing = area_list::area_answer(db, &input.name).map_err(failure)?;
         let existed = existing.is_some();
         // `upsert_area` replaces the symbols placed by name with those given, so the ones to keep are given again.
@@ -399,7 +399,7 @@ fn area_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
 }
 
 /// `concept set`.
-pub fn concept_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+pub fn concept_set(args: &[String], here: &Here) -> Result<Out, Fail> {
     let options = [
         text("kind"),
         text("body"),
@@ -440,9 +440,9 @@ pub fn concept_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         anchors,
         design_page: values.text("design-page").map(str::to_string),
     };
-    write(&values, cwd, |db, checked| {
+    write(&values, here, |db, checked| {
         let existed = holds(db, &CONCEPT, &input.name)?;
-        let mut read = lazy_commit_reader(&checked.repo, &checked.commit);
+        let mut read = lazy_commit_reader(&here.env, &checked.repo, &checked.commit);
         let written =
             upsert_concept(db, &actor(), &input, &checked.commit, &mut read).map_err(failure)?;
         let Some(concept) = written.concept else {
@@ -476,7 +476,7 @@ pub fn concept_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
     })
 }
 
-fn database_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
+fn database_set(args: &[String], here: &Here) -> Result<Out, Fail> {
     let options = [text("purpose"), texts("include"), texts("exclude")];
     let Some((values, name)) = parse(&DATABASE, "set", args, &options)? else {
         return Ok(vec![DATABASE.usage.to_string()]);
@@ -487,7 +487,7 @@ fn database_set(args: &[String], cwd: &Path) -> Result<Out, Fail> {
         exclude: Some(list(&values, "exclude")),
         name,
     };
-    write(&values, cwd, |db, checked| {
+    write(&values, here, |db, checked| {
         let existed = holds(db, &DATABASE, &input.name)?;
         match upsert_database(db, &actor(), &input).map_err(failure)? {
             Written::Database { database } => {
