@@ -89,6 +89,11 @@ const FILES: Record<string, string> = {
     "def hidden(Row, x):",
     "    r: Row = x",
     "    return r",
+    "class Around:",
+    "    class Row: pass",
+    "    own: Row",
+    "    class Beside:",
+    "        row: Row",
   ),
   "shop/values.py": lines(
     "from .rows import Row, Color",
@@ -128,7 +133,7 @@ describeTypeUses("Python", FILES, { runs: true, required: true, name: "pyrefly" 
 
   test("a nearer class of the name wins, as Python's scopes give it", () => {
     const near = from("shop/near.py");
-    expect(near.filter((e) => !e.includes("reads"))).toEqual([`Outer.body -> ${ROW}`, "Outer.inner -> shop/near.py#Outer.Row"]);
+    expect(near.filter((e) => !e.includes("reads"))).toEqual(["Around -> shop/near.py#Around.Row", `Around.Beside -> ${ROW}`, `Outer.body -> ${ROW}`, "Outer.inner -> shop/near.py#Outer.Row"]);
     expect(near.filter((e) => e.includes("reads"))).toEqual([expect.stringMatching(/reads -> shop\/near\.py#.*Row$/)]);
   });
 

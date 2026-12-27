@@ -375,8 +375,13 @@ fn settle_paths(planned: &mut Planned) {
         }
         offset += extraction.symbols.len();
     }
-    let config = ImportConfig::new(&planned.configs);
-    let resolver = Resolver::new(candidates, &[], config, exports, &HashSet::new());
+    let resolver = Resolver::new(
+        candidates,
+        &[],
+        import_config(planned),
+        exports,
+        &HashSet::new(),
+    );
     let constants: Vec<(String, Vec<PathConstant>)> = extractions()
         .filter(|(_, e)| !e.constants.is_empty())
         .map(|(file, e)| (file.to_string(), e.constants.clone()))
@@ -694,6 +699,18 @@ struct Applied {
     not_read: NotRead,
 }
 
+/// The repo's import settings, with its Python files whose names do not say so.
+fn import_config(planned: &Planned) -> ImportConfig {
+    let mut config = ImportConfig::new(&planned.configs);
+    config.python_files = planned
+        .plans
+        .iter()
+        .filter(|plan| plan.lang == Some("python") && !plan.entry.path.ends_with(".py"))
+        .map(|plan| plan.entry.path.clone())
+        .collect();
+    config
+}
+
 /// `applyLayer`: writes one whole layer, replacing what it held, built by `strategy`; a call or an
 /// access a tool answered (`by_tool`) takes the tool's answer.
 fn apply_layer(
@@ -819,7 +836,7 @@ fn apply_layer(
     let resolver = Resolver::new(
         candidates,
         &resolvable,
-        ImportConfig::new(&planned.configs),
+        import_config(planned),
         exports,
         &tree_files,
     );

@@ -658,16 +658,20 @@ fn bound_around(p: &Parsed, at: Node<'_>, name: &str) -> Around {
                 return Around::Parameter;
             }
         }
+        let class_body = n
+            .child_by_field_name("body")
+            .filter(|b| n.kind() == "class_definition" && at.start_byte() >= b.start_byte());
         let body = match n.kind() {
             "module" => Some(n),
-            "class_definition" if crossed => None,
+            // A class's names are seen in its own body alone.
+            "class_definition" if crossed || class_body.is_none() => None,
             "class_definition" | "function_definition" => n.child_by_field_name("body"),
             _ => None,
         };
         if let Some(found) = body.and_then(|b| bindings_of(p, b).remove(name)) {
             return Around::Bound(found);
         }
-        crossed |= function;
+        crossed |= function || class_body.is_some();
         up = n.parent();
     }
     Around::Nothing
@@ -690,6 +694,19 @@ pub(crate) mod tests {
         let files = [("app.py".to_string(), text.to_string())];
         let constructions = Constructions::read(&files, &classes);
         constructions.runs_init(&classes, db, db)
+    }
+
+    #[test]
+    fn a_class_body_does_not_see_the_names_of_the_class_around_it() {
+        let rebound = |within: &str| {
+            format!(
+                "class Db:\n    def __init__(self):\n        pass\n\n\nclass Out:\n    from somelib import Db\n{within}"
+            )
+        };
+        // In `In`'s body `Db` is the module's class; in `Out`'s own it is the library's.
+        let below = rebound("    class In:\n        Db.__init__ = print\n");
+        assert!(!db_runs_init(&below, &[]));
+        assert!(db_runs_init(&rebound("    Db.__init__ = print\n"), &[]));
     }
 
     const DB: &str = "    def __init__(self):\n        self.n = 1\n";

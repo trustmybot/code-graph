@@ -247,6 +247,9 @@ pub struct ImportConfig {
     packages: HashMap<String, Vec<RepoPackage>>,
     /// The text of each go.mod, by its path.
     go_modules: HashMap<String, String>,
+    /// The files that are Python though their names do not end in `.py`, such as a script found by its
+    /// `#!` line; empty until the build names them.
+    pub python_files: HashSet<String>,
 }
 
 impl ImportConfig {
