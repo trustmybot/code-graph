@@ -11,8 +11,9 @@
 pub use crate::card::SymbolRef;
 use crate::card::{
     CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, Judged, NAMED_SOURCE, SETTING_READ_EDGE,
-    TYPE_USE_EDGE, TestJudge, unresolved_references,
+    TYPE_USE_EDGE, TestJudge, json_ids, unresolved_references,
 };
+use crate::constructors::{self, CONSTRUCTION, MAY_CONSTRUCTION, SEVERAL_CONSTRUCTORS};
 use crate::find::{FILE_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact;
 use rusqlite::{Connection, params};
@@ -352,8 +353,8 @@ struct References {
 }
 
 /// The must calls, uses as a type, field reads, settings reads and field writes into `id` on `layer`, each from the
-/// nearest named symbol around its site, itself left out, split by `References`. A use as a type comes
-/// after every call.
+/// nearest named symbol around its site, itself left out, split by `References`. A constructor's callers
+/// include what constructs its class (`constructors::run_by`). A use as a type comes after every call.
 fn references_of(
     db: &Connection,
     judge: &mut TestJudge,
@@ -370,14 +371,17 @@ fn references_of(
         ])
         .map(|k| format!("'{k}'"))
         .collect();
+    let mut runs = constructors::run_by(db, &[id])?;
+    runs.retain(|run| run.of == 1);
+    let classes: Vec<i64> = runs.iter().map(|run| run.class).collect();
     let sql = format!(
         "SELECT DISTINCT s.path, e.line, s.qualified_name, s.kind, e.kind, s.id FROM edges e {NAMED_SOURCE}
-          WHERE e.dst_id = ?1 AND s.id <> ?1 AND e.kind IN ({})",
+          WHERE e.dst_id IN (SELECT ?1 UNION SELECT value FROM json_each(?2)) AND s.id <> ?1 AND iif(e.dst_id = ?1, e.kind IN ({}), {CONSTRUCTION})",
         kinds.join(", ")
     );
     let mut rows: Vec<(Caller, i64)> = db
         .prepare_cached(&sql)?
-        .query_map(params![id], |r| {
+        .query_map(params![id, json_ids(&classes)], |r| {
             let caller = Caller {
                 path: r.get(0)?,
                 line: r.get(1)?,
@@ -429,14 +433,27 @@ fn may_callers_of(
     layer: &str,
     id: i64,
 ) -> rusqlite::Result<Vec<MayCaller>> {
+    let runs = constructors::by_class(&constructors::run_by(db, &[id])?);
+    let classes: Vec<i64> = runs.keys().copied().collect();
     let sql = format!(
-        "SELECT DISTINCT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id FROM may_edges e {NAMED_SOURCE}
-          WHERE e.layer = ?1 AND e.dst_id = ?2 AND s.id <> ?2 ORDER BY s.path, e.line, s.qualified_name"
+        "SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id, e.dst_id FROM may_edges e {NAMED_SOURCE}
+          WHERE e.layer = ?1 AND e.dst_id = ?2 AND s.id <> ?2
+        UNION SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id, e.dst_id FROM may_edges e {NAMED_SOURCE}
+          WHERE e.layer = ?1 AND e.dst_id IN (SELECT value FROM json_each(?3)) AND s.id <> ?2 AND {MAY_CONSTRUCTION}
+        UNION SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, '{SEVERAL_CONSTRUCTORS}', NULL, s.id, e.dst_id FROM edges e {NAMED_SOURCE}
+          WHERE e.dst_id IN (SELECT value FROM json_each(?3)) AND s.id <> ?2 AND {CONSTRUCTION}
+        ORDER BY 3, 4, 1"
     );
+    // A proven construction is possible only as one of the constructors of its class.
+    let of_class = |class: i64| runs.get(&class).map_or(1, |runs| runs[0].of);
     let all: Vec<(MayCaller, i64)> = db
         .prepare_cached(&sql)?
-        .query_map(params![layer, id], |r| {
-            let candidates: i64 = r.get(6)?;
+        .query_map(params![layer, id, json_ids(&classes)], |r| {
+            let of = of_class(r.get(8)?);
+            let candidates = match r.get::<_, Option<i64>>(6)? {
+                None if of == 1 => return Ok(None),
+                stored => stored.unwrap_or(1) * of,
+            };
             let caller = MayCaller {
                 qualified_name: r.get(0)?,
                 kind: r.get(1)?,
@@ -446,8 +463,9 @@ fn may_callers_of(
                 rule: r.get(5)?,
                 label: format!("possible, 1 of {candidates}"),
             };
-            Ok((caller, r.get(7)?))
+            Ok(Some((caller, r.get(7)?)))
         })?
+        .filter_map(rusqlite::Result::transpose)
         .collect::<rusqlite::Result<_>>()?;
     let sources: Vec<Judged> = all
         .iter()
@@ -689,10 +707,10 @@ mod tests {
     use std::collections::{BTreeSet, HashMap};
 
     const TABLES: &str = "
-CREATE TABLE files (layer TEXT, path TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
+CREATE TABLE files (layer TEXT, path TEXT, lang TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
 CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT,
-  signature TEXT DEFAULT '', doc TEXT DEFAULT '', exported INTEGER DEFAULT 0, start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER, marked_test INTEGER DEFAULT 0);
-CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, line INTEGER, resolution TEXT DEFAULT 'exact', call_state TEXT);
+  signature TEXT DEFAULT '', doc TEXT DEFAULT '', exported INTEGER DEFAULT 0, start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER, marked_test INTEGER DEFAULT 0, makes_objects INTEGER DEFAULT 0, constructs INTEGER DEFAULT 0);
+CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, hint TEXT, line INTEGER, resolution TEXT DEFAULT 'exact', call_state TEXT);
 CREATE TABLE may_edges (layer TEXT, src_id INTEGER, dst_id INTEGER, kind TEXT, line INTEGER, candidates INTEGER, rule TEXT);
 CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
 CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);

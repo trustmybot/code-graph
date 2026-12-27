@@ -888,11 +888,13 @@ impl<'t> Family<'t, '_> {
         }
         let reach = (ctx.local && !is_member).then_some("nested");
         let symbol = self.symbol_of(kind, &name, node, anchor, parent, exported, reach);
-        if self.cpp
-            && kind == labels::METHOD
-            && let Some(c) = cls
-            && own == self.class_infos[c].own
-        {
+        // One defined apart from its class says its class's name twice ([class.qual] p2) and states no
+        // type, whether or not the file defines the class.
+        let constructs = match cls {
+            Some(c) => own == self.class_infos[c].own,
+            None => !has_type && parts.len() > 1 && parts[parts.len() - 2] == own,
+        };
+        if self.cpp && kind == labels::METHOD && constructs {
             self.out.symbol_mut(symbol).constructs = Some(1);
         }
         self.symbol_by_node.insert(node.id(), symbol);

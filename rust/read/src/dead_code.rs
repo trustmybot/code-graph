@@ -6,6 +6,7 @@ use crate::card::{
     CALL_EDGES, IMPLEMENTS_EDGE, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node,
     json_ids, placeholders, text,
 };
+use crate::constructors::classes_of_constructors;
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact::page;
 use crate::js_number::{js_clamp, js_max};
@@ -72,7 +73,7 @@ const HERITAGE: &str = "<heritage>";
 /// The kind of an edge from a file to what it re-exports: `RE_EXPORT` in rust/extract/src/contract.rs.
 const RE_EXPORT: &str = "re_exports";
 /// Whether the symbol `s` is written in TypeScript or JavaScript.
-const IN_SCRIPT: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang IN ('typescript', 'tsx', 'javascript'))";
+pub(crate) const IN_SCRIPT: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang IN ('typescript', 'tsx', 'javascript'))";
 /// The SQL test that the data source `t` is the store alone, which a statement whose table name is
 /// made at run time reaches.
 const STORE_NODE: &str = "t.kind = 'data_source' AND t.signature = 'database'";
@@ -312,6 +313,8 @@ pub(crate) struct DeclaredSymbol {
     makes_objects: i64,
     constructs: i64,
     parent_id: Option<i64>,
+    /// The class of a constructor, which in C++ may be defined apart from it.
+    constructed: Option<i64>,
     default_export: i64,
     /// Whether it is a member of a class under a computed name (`has_computed_name`).
     computed_member: bool,
@@ -328,7 +331,7 @@ fn named_symbols_of_kinds(
 ) -> rusqlite::Result<Vec<DeclaredSymbol>> {
     let kinds = serde_json::to_string(kinds)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    db.prepare_cached(&format!(
+    let mut symbols: Vec<DeclaredSymbol> = db.prepare_cached(&format!(
         "SELECT {SYMBOL_ROW_COLUMNS}, s.makes_objects, s.constructs, s.parent_id, s.default_export,
             s.kind = '{METHOD_KIND}' AND {IN_SCRIPT}, EXISTS (SELECT 1 FROM symbols p WHERE p.id = s.parent_id AND p.kind = '{TYPE_KIND}')
         FROM symbols s WHERE s.layer = ? AND s.unnamed = 0 AND s.kind IN (SELECT value FROM json_each(?)) ORDER BY s.path, s.start_line, s.qualified_name"
@@ -348,10 +351,21 @@ fn named_symbols_of_kinds(
             makes_objects: row.get(10)?,
             constructs: row.get(11)?,
             parent_id: row.get(12)?,
+            constructed: None,
             default_export: row.get(13)?,
         })
     })?
-    .collect()
+    .collect::<rusqlite::Result<_>>()?;
+    let constructors: Vec<i64> = symbols
+        .iter()
+        .filter(|s| s.constructs == 1)
+        .map(|s| s.row.id)
+        .collect();
+    let classes = classes_of_constructors(db, &constructors)?;
+    for symbol in &mut symbols {
+        symbol.constructed = classes.get(&symbol.row.id).copied();
+    }
+    Ok(symbols)
 }
 
 /// `tablesOf`: the table nodes of the layer, by name.
@@ -859,13 +873,13 @@ fn string_length(text: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// `classOf`: the class whose uses are the symbol's too: that of a constructor held by its class, or
-/// of a member under a computed name.
+/// `classOf`: the class whose uses are the symbol's too: that of a constructor, or of a member under a
+/// computed name.
 pub(crate) fn class_of(symbol: &DeclaredSymbol) -> Option<i64> {
-    if symbol.constructs == 1 || symbol.computed_member {
+    if symbol.computed_member {
         symbol.parent_id
     } else {
-        None
+        symbol.constructed
     }
 }
 
@@ -1535,7 +1549,7 @@ pub(crate) fn product_callers(
 const EXTENDS: &str = "e.kind = 'instantiates' AND e.call_state IS NULL";
 
 /// `EXTENDS`, or the use of its base class a Java class's `extends` is, `s` and `d` both classes.
-fn extends_class() -> String {
+pub(crate) fn extends_class() -> String {
     format!(
         "({EXTENDS} OR e.kind = '{TYPE_USE_EDGE}' AND e.hint = '{HERITAGE}' AND s.makes_objects = 1 AND d.makes_objects = 1)"
     )

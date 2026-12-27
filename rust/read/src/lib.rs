@@ -10,6 +10,7 @@ pub mod areas;
 mod card;
 pub mod concept_list;
 pub mod concepts;
+mod constructors;
 pub mod dead_code;
 pub mod diff;
 pub mod duplicates;

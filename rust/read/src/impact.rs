@@ -7,6 +7,7 @@ use crate::card::{
     CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TYPE_USE_EDGE, TestCode, TestJudge, contained_in,
     json_ids, module_of, placeholders, text,
 };
+use crate::constructors::{self, CONSTRUCTION, MAY_CONSTRUCTION, Run};
 use crate::dead_code::DeadCodeError;
 use crate::find::{self, FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
@@ -653,14 +654,31 @@ fn run_importers(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
     .collect()
 }
 
-/// `mustEdgesInto`: the must edges of `kinds` into the symbols `ids`.
+/// `mustEdgesInto`: the must edges of `kinds` into the symbols `ids`; with the call kinds, a
+/// constructor's hold the constructions that are proven to run it (`constructors::run_by`), after the rest.
 fn must_edges_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<Vec<Edge>> {
+    let mut edges = stored_edges_into(db, ids, kinds, "TRUE")?;
+    if kinds.contains(&IMPACT_EDGES[0]) {
+        let mut runs = constructors::run_by(db, ids)?;
+        runs.retain(|run| run.of == 1);
+        let into = constructions(db, &runs)?;
+        edges.extend(into.into_iter().map(|(edge, _)| edge));
+    }
+    Ok(edges)
+}
+
+fn stored_edges_into(
+    db: &Connection,
+    ids: &[i64],
+    kinds: &[&str],
+    only: &str,
+) -> rusqlite::Result<Vec<Edge>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let sql = format!(
         "SELECT DISTINCT {EDGE_COLUMNS} FROM edges e {NAMED_SOURCE}
-        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line, s.qualified_name, e.kind",
+        WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) AND {only} ORDER BY s.path, e.line, s.qualified_name, e.kind",
         placeholders(kinds.len())
     );
     let values: Vec<Value> = std::iter::once(Value::Text(json_ids(ids)))
@@ -671,14 +689,68 @@ fn must_edges_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Re
         .collect()
 }
 
-/// `mayEdgesInto`: the may edges of the call kinds into the symbols `ids`, with their candidates.
+/// The constructions of the classes of `runs`, each as an edge into a constructor it runs or may
+/// run, with how many constructors it is one of.
+fn constructions(db: &Connection, runs: &[Run]) -> rusqlite::Result<Vec<(Edge, i64)>> {
+    let runs = constructors::by_class(runs);
+    let classes: Vec<i64> = runs.keys().copied().collect();
+    let edges = stored_edges_into(db, &classes, &IMPACT_EDGES, CONSTRUCTION)?;
+    Ok(into_constructors(&edges, &runs))
+}
+
+fn into_constructors(edges: &[Edge], runs: &HashMap<i64, Vec<Run>>) -> Vec<(Edge, i64)> {
+    let into = |edge: &Edge, run: &Run| {
+        let target = run.constructor;
+        let edge = Edge {
+            target,
+            ..edge.clone()
+        };
+        (edge, run.of)
+    };
+    edges
+        .iter()
+        .flat_map(|edge| runs[&edge.target].iter().map(move |run| into(edge, run)))
+        .collect()
+}
+
+/// `mayEdgesInto`: the may edges of the call kinds into the symbols `ids`, with their candidates; a
+/// constructor's hold the constructions that may run it, as one of its class's several or by a may edge.
 fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result<Vec<Edge>> {
+    let mut edges = stored_may_edges_into(db, layer, ids, "TRUE")?;
+    let runs = constructors::run_by(db, ids)?;
+    if runs.is_empty() {
+        return Ok(edges);
+    }
+    let several: Vec<Run> = runs.iter().copied().filter(|run| run.of > 1).collect();
+    let possible = |(edge, of): (Edge, i64)| Edge {
+        may: true,
+        candidates: Some(edge.candidates.unwrap_or(1) * of),
+        ..edge
+    };
+    edges.extend(constructions(db, &several)?.into_iter().map(possible));
+    let runs = constructors::by_class(&runs);
+    let classes: Vec<i64> = runs.keys().copied().collect();
+    let into_classes = stored_may_edges_into(db, layer, &classes, MAY_CONSTRUCTION)?;
+    edges.extend(
+        into_constructors(&into_classes, &runs)
+            .into_iter()
+            .map(possible),
+    );
+    Ok(edges)
+}
+
+fn stored_may_edges_into(
+    db: &Connection,
+    layer: &str,
+    ids: &[i64],
+    only: &str,
+) -> rusqlite::Result<Vec<Edge>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
     let sql = format!(
         "SELECT DISTINCT {EDGE_COLUMNS}, e.candidates FROM may_edges e {NAMED_SOURCE}
-        WHERE e.layer = ? AND e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) ORDER BY s.path, e.line, s.qualified_name",
+        WHERE e.layer = ? AND e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) AND {only} ORDER BY s.path, e.line, s.qualified_name",
         placeholders(IMPACT_EDGES.len())
     );
     let values: Vec<Value> = [text(layer), Value::Text(json_ids(ids))]
