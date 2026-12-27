@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExtractedEdge, GO_IMPORT, GO_PACKAGE, PACKAGE_ELEMENT, PACKAGE_NAME, PACKAGE_OPERAND, TYPE_USE,
-    labels,
+    ExtractedEdge, GO_IMPORT, GO_PACKAGE, PACKAGE_ELEMENT, PACKAGE_NAME, PACKAGE_OPERAND,
+    PACKAGE_UNPROVEN, TYPE_USE, labels,
 };
 use code_graph_extract::go::builtins::BUILTINS;
 
@@ -78,8 +78,14 @@ pub fn is_go_package_edge(edge: &ExtractedEdge) -> bool {
     [GO_PACKAGE, GO_IMPORT].contains(&edge.kind.as_str())
         || matches!(
             edge.bound.as_deref(),
-            Some(PACKAGE_NAME | PACKAGE_OPERAND | PACKAGE_ELEMENT)
+            Some(PACKAGE_NAME | PACKAGE_OPERAND | PACKAGE_ELEMENT | PACKAGE_UNPROVEN)
         )
+}
+
+/// Whether an edge is a read or a use of a type that Go's type checker is asked about too: its answer
+/// stands before this module's, which has none for a name declared once per build constraint.
+pub fn is_go_checked(edge: &ExtractedEdge) -> bool {
+    [VALUE_REFERENCE, TYPE_USE].contains(&edge.kind.as_str()) && is_go_package_edge(edge)
 }
 
 /// The module path a go.mod's `module` directive states, on one line or in parentheses.
@@ -209,7 +215,12 @@ impl GoPackages {
         for c in candidates {
             let of_package = [labels::TYPE, labels::FUNCTION, labels::GLOBAL_VARIABLE]
                 .contains(&c.kind.as_str());
-            if !of_package || is_ignored(&c.path) || !packages.files.contains_key(&c.path) {
+            // A type declared in a function is seen only there.
+            if !of_package
+                || c.reach.is_some()
+                || is_ignored(&c.path)
+                || !packages.files.contains_key(&c.path)
+            {
                 continue;
             }
             let folder = packages.folders.entry(posix::dirname(&c.path)).or_default();
@@ -241,7 +252,7 @@ impl GoPackages {
     /// The declaration the read, the call or the use of a type `edge`, written in `from`, names on
     /// proof. A call of a type is a conversion, which is not answered here.
     pub fn target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
-        let bound = edge.bound.as_deref()?;
+        let bound = edge.bound.as_deref().filter(|b| *b != PACKAGE_UNPROVEN)?;
         let reader = self.files.get(from).filter(|_| !is_ignored(from))?;
         let name = edge.dst_name.as_str();
         let found = match edge.hint.as_deref() {

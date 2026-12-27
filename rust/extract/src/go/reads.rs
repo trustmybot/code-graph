@@ -57,6 +57,21 @@ pub fn is_read(node: Node<'_>) -> bool {
     }
 }
 
+/// Whether an identifier is a key that names a struct's field or is read, by the literal's type, which
+/// is not written there.
+pub fn may_be_read(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent().filter(|_| node.kind() == "identifier") else {
+        return false;
+    };
+    match parent.kind() {
+        "literal_element" => field_key(parent),
+        "keyed_element" => {
+            parent.child_by_field_name("key") == Some(node) && !keyed_by_value(parent)
+        }
+        _ => false,
+    }
+}
+
 /// Whether an element is the key of one that may name a struct's field.
 fn field_key(element: Node<'_>) -> bool {
     element.parent().is_some_and(|keyed| {

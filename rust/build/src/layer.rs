@@ -1243,12 +1243,28 @@ fn apply_layer(
             }
             // What the language's tool says a use of a type names stands, and that it names none.
             let named = accessed(index, edge).filter(|_| own.is_none());
+            // What it answers of a read or a use of a type stands before the rules.
+            let checked = match answer {
+                Some(ToolAnswer::Resolved { nodes, .. }) => nodes
+                    .first()
+                    .filter(|dst| (symbol_rows[**dst].1.kind == labels::TYPE) == (kind == TYPE_USE))
+                    .map(|dst| ResolvedTarget {
+                        dst: *dst as u64,
+                        how: How::Exact,
+                    }),
+                _ => None,
+            };
+            let provenance = if named.is_some() || checked.is_some() {
+                TYPE_BASED
+            } else {
+                NAME_BASED
+            };
             let proof = match named {
                 Some(named) => named.accessors.first().map(|dst| ResolvedTarget {
                     dst: *dst as u64,
                     how: How::Exact,
                 }),
-                None => own.or_else(|| resolver.resolve(file, edge)),
+                None => checked.or(own).or_else(|| resolver.resolve(file, edge)),
             };
             if let Some(proof) = proof
                 // A file of data given to a program, such as its settings, is not run.
@@ -1269,14 +1285,7 @@ fn apply_layer(
                         } else {
                             edge.hint.clone()
                         },
-                        strategy: Some(
-                            if named.is_some() {
-                                TYPE_BASED
-                            } else {
-                                NAME_BASED
-                            }
-                            .to_string(),
-                        ),
+                        strategy: Some(provenance.to_string()),
                         ..edge_row(*symbol_index, edge)
                     },
                 )?;

@@ -105,6 +105,26 @@ const FILES: Record<string, string> = {
     "",
     "func CallsImported() { shop.Open(); s.Open() }",
   ),
+  // What the type checker alone proves: a method value and a method expression, a name the function binds
+  // later, one a dot import gives, and a map's key.
+  "use/checked.go": go(
+    "package use",
+    "",
+    'import . "example.test/m/go-shop"',
+    "",
+    "type table map[int]string",
+    "",
+    "type pair struct{ Rate int }",
+    "",
+    "func Methods(t Till) (func(), func(Till)) { return t.Open, Till.Open }",
+    "",
+    "func Dotted() int { return Rate }",
+    "",
+    'func Keys() any { return []any{table{Rate: ""}, pair{Rate: 1}} }',
+    "",
+    "func Later() int { n := limit; limit := 2; return n + limit }",
+  ),
+  "use/limit.go": go("package use", "", "const limit = 1"),
   "use/dot_calls.go": go("package use", "", 'import . "example.test/m/go-shop"', "", "func CallsDot() { Open() }"),
   "cmd/main.go": go(
     "package main",
@@ -163,10 +183,21 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
         )
         .all(MAIN_LAYER),
     ) as { src: string; dst: string; state: string | null }[];
+    const system = process.platform === "linux" ? "linux" : "other";
+    const checked = [
+      ["Dotted", "go-shop/rates.go#Rate", null],
+      ["Keys", "go-shop/rates.go#Rate", null],
+      ["Later", "use/limit.go#limit", null],
+      ["Methods", "go-shop/generic.go#Till.Open", null],
+      ["Sized", `go-shop/size_${system}.go#Size`, null],
+    ];
     expect(edges.map((e) => [e.src, e.dst, e.state])).toEqual([
+      ...(strategy === "type-based" ? checked.slice(0, 1) : []),
       ["Fire", "go-shop/rates.go#Hooks", null],
+      ...(strategy === "type-based" ? checked.slice(1, 4) : []),
       ["Pass", "go-shop/rates.go#helper", null],
       ["Price", "go-shop/rates.go#Rate", null],
+      ...(strategy === "type-based" ? checked.slice(4) : []),
       ["TestPass", "go-shop/rates.go#helper", null],
       ["pass", "go-shop/rates.go#Open", null],
       ["total", "go-shop/rates.go#Rate", null],
@@ -209,7 +240,9 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
 
   test("the card lists the readers of both files", () => {
     const { cards } = read((db) => lookupSymbol(db, MAIN_LAYER, "Rate"));
-    expect(cards.map((c) => c.callers.map((caller) => caller.qualifiedName).sort())).toEqual([["Price", "total"]]);
+    expect(cards.map((c) => c.callers.map((caller) => caller.qualifiedName).sort())).toEqual([
+      strategy === "type-based" ? ["Dotted", "Keys", "Price", "total"] : ["Price", "total"],
+    ]);
   });
 
   test("impact goes on from a reader to its caller", () => {
@@ -217,6 +250,7 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
     if (answer.symbol === null) throw new Error("Rate was not found");
     const { callers } = answer as Extract<typeof answer, { callers: unknown }>;
     expect(callers.map((c) => [c.qualifiedName, c.depth]).sort()).toEqual([
+      ...(strategy === "type-based" ? [["Dotted", 1], ["Keys", 1]] : []),
       ["Price", 1],
       ["main", 2],
       ["total", 1],

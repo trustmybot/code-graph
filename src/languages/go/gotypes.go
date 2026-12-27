@@ -1,5 +1,5 @@
 // The Go helper code-graph carries for type-based resolution (trustmybot/tmb#352): Go's own type checker, go/types, answers
-// for every call of a repo's Go files. It uses only Go's standard library and the user's own `go`:
+// for every call of a repo's Go files, and for every other use of a name one of them declares. It uses only Go's standard library and the user's own `go`:
 // `go list` names each package's files and imports under the default build configuration, and
 // go/types checks them from source, the dependencies too. It runs no code of the repo and
 // downloads nothing: the caller sets GOPROXY=off, so a module not already on disk is not found,
@@ -25,8 +25,8 @@
 // that built the helper. It writes one JSON value a line on stdout, each line starting with <mark>,
 // so that nothing else printed there is taken for an answer:
 //
-//	{"file": file, "calls": [{"file", "pos", "off", "line", "name", "callee", "kind", "answer", "may"}]}
-//	                                             every call of one file, once the file is answered
+//	{"file": file, "calls": [{"file", "pos", "off", "line", "name", "callee", "kind", "answer", "may"}],
+//	 "reads": [{"pos", "to"}]}                   every call and read of one file, once the file is answered
 //	{"file": file, "lost": error}                a file it failed at: no call of it has an answer
 //	{"unread": package, "error": error}          a package it failed at, its declarations too
 //	{"may": what, "error": error}                a question for may edges it failed at
@@ -58,6 +58,13 @@
 // package's, also lists in may each repo method it may run by dispatch, as {"file", "line", "name",
 // "what"}: the method m of each repo type that implements the interface (implementers). It is
 // absent when there is none, and for any other call.
+//
+// A read is any other use of a name whose declaration in the repo go/types gives as a node may be one:
+// a package-level var, const, func or type, a type declared in a function, or a method, which is then
+// a method value or a method expression. Its pos is where the name is written, as a call's is, and
+// "to" is the declaration, as a "repo" answer's. The variable an element of which is called, the
+// `hooks` of `hooks[0]()`, is read. One in a package with a file missing, or where the type checker
+// reports an error, is left out.
 //
 // cannotCheck names a package the type checker could not check at all, or a module or a workspace
 // `go list` could not lay out at all, with why. The files of such a module are lost, as are those
@@ -144,6 +151,13 @@ type call struct {
 	Error string `json:"error,omitempty"`
 }
 
+// A use of a name that is no call, and its declaration in the repo.
+type read struct {
+	Pos int      `json:"pos"`
+	To  declared `json:"to"`
+	off int
+}
+
 // The last line: what the run read.
 type output struct {
 	Go          string   `json:"go"`
@@ -157,6 +171,7 @@ type output struct {
 type line struct {
 	File        string  `json:"file,omitempty"`
 	Calls       *[]call `json:"calls,omitempty"`
+	Reads       []read  `json:"reads,omitempty"`
 	Lost        string  `json:"lost,omitempty"`
 	Unread      string  `json:"unread,omitempty"`
 	May         string  `json:"may,omitempty"`
@@ -960,7 +975,100 @@ func (r *run) answerFile(rel, abs string, f *ast.File, c *checked) {
 		r.write(line{File: rel, Lost: failure})
 		return
 	}
-	r.write(line{File: rel, Calls: &found})
+	// The reads only add to the calls' answers, so those stand without them.
+	var reads []read
+	if lost := guarded(func() { reads = r.reads(abs, f, c) }); lost != "" {
+		reads = nil
+		r.write(line{May: rel + ", its reads", Error: lost})
+	}
+	r.write(line{File: rel, Calls: &found, Reads: reads})
+}
+
+// Every use of a name of one file that is no call and whose declaration is in the repo, in the order
+// of the text.
+func (r *run) reads(abs string, f *ast.File, c *checked) []read {
+	if c.incomplete {
+		return nil
+	}
+	src, err := os.ReadFile(abs)
+	if err != nil {
+		return nil
+	}
+	called := map[*ast.Ident]bool{}
+	members := map[*ast.Ident]*ast.SelectorExpr{}
+	var found []read
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch t := n.(type) {
+		case *ast.CallExpr:
+			ident := calleeName(t.Fun)
+			_, isVar := c.info.Uses[ident].(*types.Var)
+			if ident != nil && !(isVar && unindex(t.Fun) != ast.Unparen(t.Fun)) {
+				called[ident] = true
+			}
+		case *ast.SelectorExpr:
+			members[t.Sel] = t
+		case *ast.Ident:
+			if to := r.readOf(t, members[t], c); to != nil && !called[t] {
+				found = append(found, read{To: *to, off: r.place(t.Pos()).Offset})
+			}
+		}
+		return true
+	})
+	sort.SliceStable(found, func(i, j int) bool { return found[i].off < found[j].off })
+	at := unitsOf(src)
+	for i := range found {
+		found[i].Pos = at(found[i].off)
+	}
+	return found
+}
+
+// The declaration in the repo a name names, when a node may be one; member is the selector it is the last name of.
+func (r *run) readOf(ident *ast.Ident, member *ast.SelectorExpr, c *checked) *declared {
+	obj := c.info.Uses[ident]
+	switch o := obj.(type) {
+	case nil:
+		return nil
+	case *types.Func:
+		obj = o.Origin()
+	}
+	kind := what(obj)
+	if obj.Pkg() == nil || kind == "local" || kind == "field" || r.incomplete[obj.Pkg()] {
+		return nil
+	}
+	for _, e := range c.errs {
+		if e.Pos >= ident.Pos() && e.Pos <= ident.End() {
+			return nil
+		}
+	}
+	// As for a call: a type with an error may hold the name nearer.
+	if member != nil && c.broken {
+		if s := c.info.Selections[member]; s != nil && len(s.Index()) > 1 {
+			return nil
+		}
+	}
+	at := r.place(obj.Pos())
+	rel, in := r.rel(at.Filename)
+	if !in {
+		return nil
+	}
+	return &declared{File: rel, Line: at.Line, Name: obj.Name(), What: kind}
+}
+
+// Turns places in bytes, asked in order, into places in UTF-16 units, as the graph counts them.
+func unitsOf(src []byte) func(off int) int {
+	units, done := 0, 0
+	return func(off int) int {
+		for done < off && done < len(src) {
+			ru, size := utf8.DecodeRune(src[done:])
+			done += size
+			if ru >= 0x10000 {
+				units += 2
+			} else {
+				units++
+			}
+		}
+		return units
+	}
 }
 
 // Every call of one file, with its answer.
@@ -1014,19 +1122,9 @@ func (r *run) calls(rel, abs string, f *ast.File, c *checked) ([]call, error) {
 		return true
 	})
 	sort.Slice(found, func(i, j int) bool { return found[i].Off < found[j].Off })
-	// The position in UTF-16 units, as the graph counts it.
-	units, done := 0, 0
+	at := unitsOf(src)
 	for i := range found {
-		for done < found[i].Off && done < len(src) {
-			ru, size := utf8.DecodeRune(src[done:])
-			done += size
-			if ru >= 0x10000 {
-				units += 2
-			} else {
-				units++
-			}
-		}
-		found[i].Pos = units
+		found[i].Pos = at(found[i].Off)
 	}
 	return found, nil
 }
@@ -1139,8 +1237,8 @@ func undeclared(ce *ast.CallExpr, c *checked) string {
 	return untypedReceiver
 }
 
-// What a declaration is: func, method, interface method, type, package-level var or const, or a
-// name no package-level declaration binds (a local, a parameter, a field).
+// What a declaration is: func, method, interface method, type, one declared in a function too,
+// package-level var or const, or any other name (a local, a parameter, a type parameter, a field).
 func what(obj types.Object) string {
 	atPackage := obj.Parent() != nil && obj.Pkg() != nil && obj.Parent() == obj.Pkg().Scope()
 	switch o := obj.(type) {
@@ -1154,7 +1252,7 @@ func what(obj types.Object) string {
 		}
 		return "func"
 	case *types.TypeName:
-		if atPackage {
+		if _, isParam := o.Type().(*types.TypeParam); !isParam {
 			return "type"
 		}
 	case *types.Var:

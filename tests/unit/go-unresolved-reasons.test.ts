@@ -9,8 +9,8 @@
 // - an error go/types reports inside the call, or a package with a file that cannot be parsed or
 //   one `go list` reports an error for: tool-error;
 // - several nodes that hold the declaration alike: ambiguous.
-// A conversion to a type declared in a function, or written as no name, as `(*T)(x)`, has no reason
-// that is true of it, so it states none. The state of every call is as before: only the reason is
+// A conversion written as no name, as `(*T)(x)`, has no reason that is true of it, so it states none; one
+// to a type declared in a function goes to that type. The state of every call is as before: only the reason is
 // new. The fixture is a made-up repo of its own; the tests skip without `go`.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -158,8 +158,8 @@ describe.skipIf(!HAS_GO)("type-based resolution for Go: why a call is unresolved
     expect(call("loose/a.go:Z", "Y", 3)).toMatchObject(unresolved("tool-error"));
   });
 
-  test("a conversion to a type declared in a function, or to `(*T)`, states no reason", () => {
-    expect(call(`${FILE}:Run`, "local", 22)).toMatchObject(unresolved(null));
+  test("a conversion to a type declared in a function resolves, and one to `(*T)` states no reason", () => {
+    expect(call(`${FILE}:Run`, "local", 22)).toMatchObject({ call_state: "resolved", reason: null });
     expect(call(`${FILE}:Run`, "(*Hook)", 23)).toMatchObject(unresolved(null));
   });
 
@@ -168,6 +168,6 @@ describe.skipIf(!HAS_GO)("type-based resolution for Go: why a call is unresolved
     expect(call(`${FILE}:Run`, "len", 20)).toMatchObject({ call_state: "external", reason: null });
     expect(rows.filter((r) => r.call_state !== "unresolved" && r.reason !== null)).toEqual([]);
     const none = rows.filter((r) => r.call_state === "unresolved" && r.reason === null).map((r) => `${r.dst_name}:${r.line}`);
-    expect(none.sort()).toEqual(["(*Hook):23", "local:22"]);
+    expect(none.sort()).toEqual(["(*Hook):23"]);
   });
 });

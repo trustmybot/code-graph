@@ -17,6 +17,7 @@ use code_graph_extract::contract::TYPE_USE;
 use code_graph_extract::holds_no_code;
 use code_graph_linguist::{Attributes, linguist};
 use code_graph_read::js_text::locale_compare;
+use code_graph_resolve::go_packages::is_go_checked;
 use code_graph_resolve::{FIELD_EDGES, reads_member};
 use code_graph_tools::clangd::CLANGD_TOOL;
 use code_graph_tools::go::GO_TYPE_CHECKER;
@@ -762,7 +763,7 @@ pub(crate) fn tool_edges(
                     });
                     access_rows.push((edge_offset + i, &edge.kind));
                 }
-                let read = reads_member(file, edge);
+                let read = reads_member(file, edge) || is_go_checked(edge);
                 if edge.call != Some(1) && !read {
                     continue;
                 }

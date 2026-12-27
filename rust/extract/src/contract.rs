@@ -83,6 +83,10 @@ pub const PACKAGE_OPERAND: &str = "package-operand";
 /// The same, of `f` in `f[x]()`: a variable an element of which is called, and so read and not
 /// called, or a generic function, which is called and not read.
 pub const PACKAGE_ELEMENT: &str = "package-element";
+/// The `bound` of a Go name, or of a member with the value it is of as its `hint`, that no rule of the
+/// file or the package proves, but which may name something at package level or a method: Go's type
+/// checker alone answers it.
+pub const PACKAGE_UNPROVEN: &str = "package-unproven";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]

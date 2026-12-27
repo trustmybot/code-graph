@@ -108,9 +108,42 @@ func Nearer(r Row) int { return r.Near }
 func Outside(b strings.Builder, e error, s string) int { return b.Len() }
 func Called() int { return rows.Own(rows.Row{}) }
 `,
+  "near/near.go": `package near
+
+type Row struct{ Top int }
+
+func Two(n int) any {
+	var before Row
+	type Row struct{ In int; next *Row }
+	if n > 1 {
+		type Row []string
+		return Row{}
+	}
+	_ = before
+	return Row{In: n}
+}
+func Other(r Row) any {
+	type Row struct{ of *[]Color }
+	return func() any { return new(Row) }
+}
+func After() any {
+	{
+		type Row int
+		_ = Row(1)
+	}
+	return Row{}
+}
+
+type Color int
+
+var Held = func() any {
+	type Shade struct{ Color }
+	return Shade{}
+}
+`,
   // Two files that no build holds together declare the name.
   "many/a_linux.go": "package many\n\ntype Many struct{}\n",
-  "many/a_windows.go": "package many\n\ntype Many struct{}\n",
+  "many/a_other.go": "//go:build !linux\n\npackage many\n\ntype Many struct{}\n",
   "many/use.go": "package many\n\nfunc Which(m *Many) {}\nfunc Lost(g *Gone) {}\n",
   "tests/rows_test.go": 'package tests\n\nimport "ex.com/m/rows"\n\nfunc fake() rows.Row { return rows.Row{} }\n',
 };
@@ -131,9 +164,30 @@ describeTypeUses("Go", FILES, GO, ({ from, edges, db, layer, commit }) => {
   });
 
   test("has none for a type parameter, a nearer type and a name nothing proves", () => {
-    expect(from("none/none.go")).toEqual([`Called -> ${ROWS}#Row`, "Hides -> none/none.go#box", "Nearer -> none/none.go#Row"]);
-    expect(from("many/use.go")).toEqual([]);
+    expect(from("none/none.go")).toEqual([`Called -> ${ROWS}#Row`, "Hides -> none/none.go#box", "Nearer -> none/none.go#Row", "Shadowed -> none/none.go#Row"]);
+    // The type checker reads the one the build keeps.
+    const kept = process.platform === "linux" ? "linux" : "other";
+    expect(from("many/use.go")).toEqual(layer === "type-based" ? [`Which -> many/a_${kept}.go#Many`] : []);
     expect(db().query("SELECT count(*) AS n FROM edges WHERE kind = 'uses_type' AND dst_id IS NULL").get()).toEqual({ n: 0 });
+  });
+
+  test("goes to the type a function declares where that is in scope, by its line", () => {
+    const uses = db()
+      .query(
+        `SELECT s.qualified_name || '@' || s.start_line || ' -> ' || d.qualified_name || '@' || d.start_line AS edge FROM edges e JOIN symbols s ON s.id = e.src_id
+           JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND s.path = 'near/near.go'`,
+      )
+      .all(layer) as { edge: string }[];
+    // A name the function binds elsewhere may be the package's, which the type checker alone says.
+    const checked = layer === "type-based" ? ["After@19 -> Row@3", "Two@5 -> Row@3"] : [];
+    expect(uses.map((use) => use.edge).sort()).toEqual(
+      ["Held@29 -> Shade@30", "Other@15 -> Row@3", "Row@16 -> Color@27", "Row@7 -> Row@7", "Shade@30 -> Color@27", "Two@5 -> Row@7", "Two@5 -> Row@9", "function at line 17@17 -> Row@16", ...checked].sort(),
+    );
+    const held = db()
+      .query("SELECT t.start_line AS line, p.qualified_name AS holder FROM symbols t JOIN symbols p ON p.id = t.parent_id WHERE t.layer = ? AND t.path = 'near/near.go' AND t.kind = 'type' AND p.kind <> 'file' ORDER BY 1")
+      .all(layer);
+    expect(held).toEqual([[7, "Two"], [9, "Two"], [16, "Other"], [21, "After"], [30, "Held"]].map(([line, holder]) => ({ line, holder })));
+    expect(db().query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND path = 'near/near.go' AND kind = 'field' AND qualified_name <> 'Row.Top'").get(layer)).toEqual({ n: 0 });
   });
 
   test("is read by a card and impact, and by no test and no edge between areas", () => {
