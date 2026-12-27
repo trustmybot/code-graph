@@ -321,6 +321,44 @@ struct Ctx {
     type_owner: Option<usize>,
 }
 
+/// The hint of a C++ call that copies its argument when it constructs that argument's class: it has one
+/// argument, of a type its text does not tell. The build keeps it on a construction alone.
+pub const MAY_COPY: &str = "<may-copy>";
+
+/// Whether `call` has one argument, which may be an object of a class: no literal, pointer or lambda.
+fn may_copy(call: Node<'_>) -> bool {
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = arguments.walk();
+    let given: Vec<Node> = arguments
+        .named_children(&mut cursor)
+        .filter(|n| !COMMENT_TYPES.contains(&n.kind()))
+        .collect();
+    let [one] = given[..] else {
+        return false;
+    };
+    let address = one.kind() == "pointer_expression"
+        && one
+            .child_by_field_name("operator")
+            .is_some_and(|operator| operator.kind() == "&");
+    let no_object = [
+        "number_literal",
+        "string_literal",
+        "raw_string_literal",
+        "concatenated_string",
+        "char_literal",
+        "true",
+        "false",
+        "null",
+        "this",
+        "new_expression",
+        "sizeof_expression",
+        "lambda_expression",
+    ];
+    !address && !no_object.contains(&one.kind())
+}
+
 /// A call waiting for the rules once every declaration is known.
 struct Pending<'t> {
     call: Node<'t>,
@@ -1162,10 +1200,11 @@ impl<'t> Family<'t, '_> {
             }
             "call_expression" => {
                 if let Some((name, hint)) = callee_of(node, self.cpp, self.src) {
+                    let copies = self.cpp && hint.is_none() && may_copy(node);
                     self.pending.push(Pending {
                         call: node,
                         name,
-                        hint,
+                        hint: hint.or_else(|| copies.then(|| MAY_COPY.to_string())),
                         scope: ctx.scope,
                         fn_: ctx.fn_,
                     });
@@ -1185,7 +1224,7 @@ impl<'t> Family<'t, '_> {
                     self.pending.push(Pending {
                         call: node,
                         name,
-                        hint: None,
+                        hint: may_copy(node).then(|| MAY_COPY.to_string()),
                         scope: ctx.scope,
                         fn_: ctx.fn_,
                     });

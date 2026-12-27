@@ -16,15 +16,27 @@ pub(crate) const CONSTRUCTION: &str =
     "e.kind IN ('calls', 'instantiates') AND e.call_state = 'resolved'";
 /// Whether the may edge `e` into a class may construct it.
 pub(crate) const MAY_CONSTRUCTION: &str = "e.kind IN ('calls', 'instantiates')";
+/// Whether the edge `e` constructs by one argument that may be an object of the class, which C++
+/// then copies: `MAY_COPY` in rust/extract/src/c/family.rs.
+pub(crate) const MAY_COPY: &str = "e.hint IS '<may-copy>'";
 /// Whether the symbol `s` is of a language whose graph links constructions to constructors itself.
 const LINKED_BY_THE_GRAPH: &str = "EXISTS (SELECT 1 FROM files f WHERE f.layer = s.layer AND f.path = s.path AND f.lang = 'python')";
 
-/// A constructor that a construction of `class` runs, one of `of` it may run.
+/// A constructor that a construction of `class` runs, one of `of` it may run; `copied` when the class
+/// has a copy constructor besides, which C++ gives a class that declares none.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Run {
     pub(crate) constructor: i64,
     pub(crate) class: i64,
     pub(crate) of: i64,
+    pub(crate) copied: bool,
+}
+
+impl Run {
+    /// How many constructors this is one of for a construction that is a copy or not (`MAY_COPY`).
+    pub(crate) fn one_of(&self, may_copy: bool) -> i64 {
+        self.of + i64::from(may_copy && self.copied)
+    }
 }
 
 /// The constructors of a class: those tied to it, and how many it has, with those it only may have.
@@ -32,6 +44,15 @@ pub(crate) struct Run {
 struct Own {
     ids: Vec<i64>,
     count: i64,
+}
+
+/// The constructors of each class that has one, and the classes that declare a copy or a move
+/// constructor, a deleted one included: C++ gives such a class no copy constructor of its own that a
+/// construction may run besides ([class.copy.ctor]).
+#[derive(Default)]
+struct Constructors {
+    of: HashMap<i64, Own>,
+    copy_declared: HashSet<i64>,
 }
 
 fn pairs(db: &Connection, sql: &str, ids: &[i64]) -> rusqlite::Result<Vec<(i64, i64)>> {
@@ -86,6 +107,22 @@ pub(crate) fn classes_of_constructors(
     Ok(found)
 }
 
+/// Whether a constructor of the class `name` takes one of its objects first, by the text of its signature.
+fn copies(signature: &str, name: &str) -> bool {
+    let Some((_, parameters)) = signature.split_once('(') else {
+        return false;
+    };
+    let Some((written, _)) = parameters.split_once('&') else {
+        return false;
+    };
+    let mut words = written
+        .split_whitespace()
+        .filter(|word| !["const", "volatile"].contains(word));
+    let class = words.next().unwrap_or("");
+    let class = class.split('<').next().unwrap_or(class);
+    class.rsplit("::").next() == Some(name) && !written.contains(',')
+}
+
 /// Whether a Java record's constructor is the one its header declares (JLS 8.10.4), by the text of
 /// both signatures; the record has that one too when it writes none.
 fn is_canonical(constructor: &str, record: &str) -> bool {
@@ -108,9 +145,9 @@ fn is_canonical(constructor: &str, record: &str) -> bool {
 
 /// The constructors of each class of `classes` that has one, leaving out one C++ deletes, which
 /// nothing runs.
-fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, Own>> {
+fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<Constructors> {
     if classes.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Constructors::default());
     }
     let asked: Vec<(i64, String, String, Option<String>)> = db
         .prepare_cached(
@@ -131,16 +168,16 @@ fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMa
         .collect();
     let named = serde_json::to_string(&named)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-    let mut of_classes: Vec<(i64, i64, String)> = db
+    let mut of_classes: Vec<(i64, i64, String, String)> = db
         .prepare_cached(&format!(
-            "SELECT s.parent_id, s.id, s.signature FROM symbols s WHERE s.parent_id IN (SELECT value FROM json_each(?1)) AND s.constructs = 1
-            UNION ALL SELECT k.value ->> 0, s.id, s.signature FROM json_each(?2) k
+            "SELECT s.parent_id, s.id, s.signature, s.name FROM symbols s WHERE s.parent_id IN (SELECT value FROM json_each(?1)) AND s.constructs = 1
+            UNION ALL SELECT k.value ->> 0, s.id, s.signature, s.name FROM json_each(?2) k
               CROSS JOIN symbols s ON s.layer = k.value ->> 1 AND s.qualified_name = k.value ->> 2 COLLATE NOCASE
               LEFT JOIN symbols p ON p.id = s.parent_id
               WHERE s.constructs = 1 AND s.qualified_name = k.value ->> 2 AND (p.id IS NULL OR p.kind <> '{TYPE_KIND}' OR p.makes_objects = 0)"
         ))?
         .query_map([json_ids(classes), named], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
     of_classes.sort_unstable();
@@ -148,11 +185,15 @@ fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMa
         .into_iter()
         .filter_map(|(id, _, _, record)| Some((id, record?)))
         .collect();
-    let ids: Vec<i64> = of_classes.iter().map(|(_, id, _)| *id).collect();
+    let ids: Vec<i64> = of_classes.iter().map(|(_, id, ..)| *id).collect();
     let tied = classes_of_constructors(db, &ids)?;
     let mut own: HashMap<i64, Own> = HashMap::new();
     let mut implicit: HashMap<i64, bool> = HashMap::new();
-    for (class, id, signature) in of_classes {
+    let mut copy_declared = HashSet::new();
+    for (class, id, signature, name) in of_classes {
+        if copies(&signature, &name) {
+            copy_declared.insert(class);
+        }
         let end = signature.trim_end().trim_end_matches(';').trim_end();
         if end
             .strip_suffix("delete")
@@ -172,7 +213,10 @@ fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMa
     for (class, _) in implicit.into_iter().filter(|(_, implicit)| *implicit) {
         own.entry(class).or_default().count += 1;
     }
-    Ok(own)
+    Ok(Constructors {
+        of: own,
+        copy_declared,
+    })
 }
 
 /// The `extends` clauses of one end's classes, each as the class below and the class above.
@@ -209,7 +253,10 @@ pub(crate) fn run_by(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let own = own_constructors(db, &roots)?;
+    let Constructors {
+        of: own,
+        mut copy_declared,
+    } = own_constructors(db, &roots)?;
     // The classes a construction of which runs a constructor of each root, the root first.
     let mut constructed: HashMap<i64, Vec<i64>> = roots.iter().map(|id| (*id, vec![*id])).collect();
     let mut seen: HashSet<(i64, i64)> = roots.iter().map(|id| (*id, *id)).collect();
@@ -219,9 +266,10 @@ pub(crate) fn run_by(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
         let clauses = extends(db, "dst_id", &above)?;
         let below: Vec<i64> = clauses.iter().map(|(below, _)| *below).collect();
         let with_own = own_constructors(db, &below)?;
+        copy_declared.extend(&with_own.copy_declared);
         let mut next: HashMap<i64, Vec<i64>> = HashMap::new();
         for (below, above) in clauses {
-            if with_own.contains_key(&below) {
+            if with_own.of.contains_key(&below) {
                 continue;
             }
             for &root in &level[&above] {
@@ -245,6 +293,7 @@ pub(crate) fn run_by(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
             constructor,
             class,
             of: own.count,
+            copied: !copy_declared.contains(&class),
         }));
     }
     Ok(runs)
@@ -263,18 +312,23 @@ pub(crate) fn run_in(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
         .query_map([json_ids(ids)], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut runs = Vec::new();
+    let mut copy_declared = HashSet::<i64>::new();
     let mut seen: HashSet<(i64, i64)> = classes.iter().map(|id| (*id, *id)).collect();
     // Each class looked at, with the classes constructed that reach it.
     let mut level: HashMap<i64, Vec<i64>> = classes.iter().map(|id| (*id, vec![*id])).collect();
     while !level.is_empty() {
         let at: Vec<i64> = level.keys().copied().collect();
-        let own = own_constructors(db, &at)?;
+        let found = own_constructors(db, &at)?;
+        copy_declared.extend(&found.copy_declared);
+        let own = found.of;
         for (holder, own) in &own {
             for &class in &level[holder] {
                 runs.extend(own.ids.iter().map(|&constructor| Run {
                     constructor,
                     class,
                     of: own.count,
+                    // Each class is looked at itself first, before any above it.
+                    copied: !copy_declared.contains(&class),
                 }));
             }
         }
@@ -304,7 +358,7 @@ pub(crate) fn by_class(runs: &[Run]) -> HashMap<i64, Vec<Run>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Run, is_canonical, run_by, run_in};
+    use super::{Run, copies, is_canonical, run_by, run_in};
     use rusqlite::Connection;
 
     /// A graph of the symbols, each `(id, file, qualified name, parent, signature)`, a class when it
@@ -363,6 +417,7 @@ mod tests {
             constructor,
             class,
             of,
+            copied: true,
         }
     }
 
@@ -374,6 +429,40 @@ mod tests {
         runs.iter()
             .map(|run| (run.constructor, run.class, run.of))
             .collect()
+    }
+
+    #[test]
+    fn a_cpp_class_that_declares_a_copy_or_a_move_constructor_has_no_other_copy() {
+        for (signature, copy) in [
+            ("Own(const Own&) = delete;", true),
+            ("Own(const n::Own<T> &other)", true),
+            ("Own(Own&& other) noexcept", true),
+            ("Own(const Other& other)", false),
+            ("Own(int n, const Own& other)", false),
+            ("Own(int n)", false),
+        ] {
+            assert_eq!(copies(signature, "Own"), copy, "{signature}");
+        }
+        let db = graph(
+            "cpp",
+            &[
+                (1, "A", None, "class A"),
+                (2, "A.A", Some(1), "A(int n)"),
+                (3, "B", None, "class B : public A"),
+                (4, "B.B", Some(3), "B(const B&) = delete;"),
+            ],
+            &[(3, 1, HERITAGE.0, HERITAGE.1, HERITAGE.2)],
+        );
+        let mut runs = run_by(&db, &[2]).unwrap();
+        runs.sort_by_key(|run| run.class);
+        assert_eq!(runs[0], run(2, 1, 1));
+        let below = Run {
+            copied: false,
+            ..run(2, 3, 1)
+        };
+        assert_eq!(runs[1], below);
+        assert_eq!(run_in(&db, &[3]).unwrap(), [below]);
+        assert_eq!((runs[0].one_of(true), runs[1].one_of(true)), (2, 1));
     }
 
     #[test]
@@ -470,8 +559,12 @@ mod tests {
             ],
             &[],
         );
-        assert_eq!(run_by(&db, &[2, 3, 5]).unwrap(), [run(2, 1, 1)]);
-        assert_eq!(run_in(&db, &[1, 4]).unwrap(), [run(2, 1, 1)]);
+        let sole = Run {
+            copied: false,
+            ..run(2, 1, 1)
+        };
+        assert_eq!(run_by(&db, &[2, 3, 5]).unwrap(), [sole]);
+        assert_eq!(run_in(&db, &[1, 4]).unwrap(), [sole]);
     }
 
     #[test]

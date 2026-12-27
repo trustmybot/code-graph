@@ -66,7 +66,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/extract": ["functions", "common-kinds", "link-position", "call-states", "doc-comments"],
   "rust/extract/src/bash": ["bash", "native/code-languages"],
-  "rust/extract/src/c": ["c", "c-type-uses", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/c": ["constructors", "c", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
   "rust/extract/src/cpp": ["cpp", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/css": ["stylesheets", "stylesheet-selectors"],
@@ -118,7 +118,8 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/read/src/card": ["card-rows", "native/lookup-symbol", "setting-order", "setting-readers", "table-readers", "type-uses"],
   "rust/read/src/concept_list": ["concept-queries"],
   "rust/read/src/concepts": ["concept-queries", "native/knowledge"],
-  "rust/read/src/dead_code": ["dead-code", "concept-queries", "typescript/namespace-reexports", "native/audits", "type-uses", "value-references", "typescript/field-instantiation", "typescript/function-values", "dead-interfaces", "typescript/missed-uses", "dead-languages"],
+  "rust/read/src/constructors": ["constructors", "impact", "card-rows", "dead-code", "cli/diff"],
+  "rust/read/src/dead_code": ["dead-code", "constructors", "concept-queries", "typescript/namespace-reexports", "native/audits", "type-uses", "value-references", "typescript/field-instantiation", "typescript/function-values", "dead-interfaces", "typescript/missed-uses", "dead-languages"],
   "rust/read/src/diff": ["cli/diff", "type-uses"],
   "rust/read/src/duplicates": ["duplicates", "native/duplicates"],
   "rust/read/src/find": ["find-ranking", "native/find", "setting-order", "signature-search", "impact", "stylesheets"],

@@ -1,0 +1,205 @@
+// What runs a class's constructor is what constructs the class (docs/CODE_GRAPH.md, "A constructor's
+// callers are its class's constructions"): symbol, impact, path and tests-for go through a
+// constructor to the code that constructs its class, or a class below it with no constructor of its
+// own. A use as a type and an extends clause are no caller, and one of several constructors is only
+// possible. Java's super(…) needs javac and C++ constructions across files need clangd: without them
+// those tests are skipped.
+import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { buildLayer, callPaths, deadCode, type ImpactAnswer, impact, lookupSymbol, openGraphDb, testsFor } from "../../src/index.ts";
+import { git } from "../lib/git.ts";
+import { jdkDescribe } from "../lib/jdk.ts";
+import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
+
+setDefaultTimeout(30_000);
+
+const HAS_CLANGD = spawnSync("clangd", ["--version"]).status === 0;
+if (!HAS_CLANGD) console.warn("skipped: the tests of constructors.test.ts that need clangd: none on PATH");
+const LAYER = "layer";
+const lines = (...l: string[]) => [...l, ""].join("\n");
+
+/** Runs `tests` over a graph of the project `files` make. */
+function over(name: string, files: (project: string) => Record<string, string>, strategy: "name-based" | "type-based", tests: (db: () => Database) => void, block: (name: string, tests: () => void) => void = describe): void {
+  block(name, () => {
+    let project: string;
+    let db: Database;
+    beforeAll(async () => {
+      project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-constructors-")));
+      git(project, "init", "-q");
+      const sha = commitFiles(project, { ".gitignore": RECORD_IGNORE, ...files(project) }, "constructors");
+      db = openGraphDb(project, null);
+      await buildLayer(db, project, sha, LAYER, { force: true, strategy });
+    }, 120_000);
+    afterAll(() => {
+      db.close();
+      rmSync(project, { recursive: true, force: true });
+    });
+    tests(() => db);
+  });
+}
+
+type Found = Extract<ImpactAnswer, { symbol: object }>;
+const impactOf = (db: Database, name: string): Found => {
+  const answer = impact(db, LAYER, name, { includePossible: true });
+  if (answer.symbol === null) throw new Error(`expected a symbol, got ${JSON.stringify(answer)}`);
+  return answer as Found;
+};
+const callers = (db: Database, name: string) => Object.fromEntries(impactOf(db, name).callers.map((c) => [c.qualifiedName, [c.depth, c.calls]]));
+const possible = (db: Database, name: string) => Object.fromEntries((impactOf(db, name).possibleCallers ?? []).map((c) => [c.qualifiedName, c.label]));
+const card = (db: Database, name: string) => lookupSymbol(db, LAYER, name).cards[0]!;
+const steps = (db: Database, from: string, to: string) => {
+  const answer = callPaths(db, LAYER, from, to);
+  return "paths" in answer ? answer.paths.map((p) => p.steps.map((s) => s.qualifiedName)) : answer;
+};
+
+const SCRIPT = {
+  "src/own.ts": lines(
+    "export function helper() { return 0; }",
+    "export class Own {",
+    "  constructor(n: number) { helper(); }",
+    "}",
+    "export class Kid extends Own {}",
+    "export class Grown extends Own {",
+    "  constructor() { super(2); }",
+    "}",
+    "export class Like implements Own {}",
+    "export function makeOwn() { return new Own(1); }",
+    "export function makeKid() { return new Kid(1); }",
+    "export function makeGrown() { return new Grown(); }",
+    "export function makeLike() { return new Like(); }",
+    "export function typed(own: Own): Own { return own; }",
+    "export function passed() { return [Own]; }",
+  ),
+  "tests/own.test.ts": lines('import { Kid } from "../src/own.ts";', "new Kid(3);"),
+};
+
+over("TypeScript", () => SCRIPT, "name-based", (db) => {
+  test("impact goes through a constructor, an inherited one included, and takes no type use, value or extends clause for a caller", () => {
+    expect(callers(db(), "helper")).toEqual({ "Own.constructor": [1, "helper"], makeOwn: [2, "Own.constructor"], makeKid: [2, "Own.constructor"] });
+    expect(possible(db(), "helper")).toEqual({});
+  });
+
+  test("the card of a constructor lists what constructs its class, and the constructing code the constructor", () => {
+    expect(card(db(), "Own.constructor").callers.map((c) => [c.qualifiedName, c.lines])).toEqual([["makeOwn", [10]], ["makeKid", [11]], ["tests/own.test.ts", [2]]]);
+    expect(card(db(), "makeKid").callees.map((c) => c.target?.qualifiedName)).toEqual(["Kid", "Own.constructor"]);
+    expect(card(db(), "makeKid").calls).toEqual({ resolved: 1, external: 0, unresolved: 0 });
+    expect(card(db(), "makeLike").callees.map((c) => c.target?.qualifiedName)).toEqual(["Like"]);
+  });
+
+  test("path and tests-for go through it", () => {
+    expect(steps(db(), "makeOwn", "helper")).toEqual([["makeOwn", "Own.constructor", "helper"]]);
+    expect(steps(db(), "typed", "helper")).toEqual([]);
+    expect(testsFor(db(), LAYER, ["helper"]).tests.map((t) => [t.test, t.reaches.qualifiedName, t.depth])).toEqual([["tests/own.test.ts", "Own.constructor", 2]]);
+  });
+});
+
+over("JavaScript", () => ({ "own.js": lines("function helper() {}", "class Own { constructor() { helper(); } }", "class Kid extends Own {}", "function makeKid() { return new Kid(); }") }), "name-based", (db) => {
+  test("impact goes through a constructor", () => {
+    expect(callers(db(), "helper")).toEqual({ "Own.constructor": [1, "helper"], makeKid: [2, "Own.constructor"] });
+  });
+});
+
+const JAVA = {
+  "a/Own.java": lines("package a;", "class Own {", "  Own(int n) { helper(); }", "  static void helper() {}", "}"),
+  "a/Many.java": lines("package a;", "class Many {", "  Many() { Own.helper(); }", "  Many(int n) { }", "}"),
+  "a/Rest.java": lines(
+    "package a;",
+    "class Grown extends Own {",
+    "  Grown() { super(2); }",
+    "}",
+    "class Kid extends Grown {",
+    "}",
+    "class ManyKid extends Many {",
+    "}",
+    "class Use {",
+    "  Own makeOwn() { return new Own(1); }",
+    "  Kid makeKid() { return new Kid(); }",
+    "  ManyKid makeMany() { return new ManyKid(); }",
+    "  Own typed(Own own) { return own; }",
+    "}",
+  ),
+};
+
+over("Java", () => JAVA, "type-based", (db) => {
+  test("impact goes through a constructor, a super(…) and an inherited one", () => {
+    expect(callers(db(), "Own.Own")).toEqual({ "Grown.Grown": [1, "Own.Own"], "Use.makeOwn": [1, "Own.Own"], "Use.makeKid": [2, "Grown.Grown"] });
+  });
+
+  test("a construction of a class with several constructors is a possible caller of each, never a proven one", () => {
+    expect(callers(db(), "Own.helper")).not.toHaveProperty(["Use.makeMany"]);
+    expect(possible(db(), "Own.helper")).toEqual({ "Use.makeMany": "possible, 1 of 2" });
+    expect(steps(db(), "Use.makeMany", "Own.helper")).toEqual([]);
+    for (const one of lookupSymbol(db(), LAYER, "Many.Many").cards) {
+      expect(one.callers).toEqual([]);
+      expect(one.possibleCallers.map((c) => [c.qualifiedName, c.label, c.rule])).toEqual([["Use.makeMany", "possible, 1 of 2", "several-constructors"]]);
+    }
+    expect(card(db(), "Use.makeMany").possibleCallees.map((c) => c.qualifiedName)).toEqual(["Many.Many", "Many.Many"]);
+  });
+}, jdkDescribe);
+
+const CPP = (project: string) => ({
+  "own.h": lines(
+    "namespace n {",
+    "void helper();",
+    "class Own {",
+    " public:",
+    "  Own(int n);",
+    "  Own(const Own&) = delete;",
+    "};",
+    "class Kid : public Own {",
+    " public:",
+    "  using Own::Own;",
+    "};",
+    "class Many {",
+    " public:",
+    "  Many();",
+    "  Many(int n);",
+    "};",
+    "struct Copied {",
+    "  explicit Copied(int n) { helper(); }",
+    "};",
+    "class Unused {",
+    " public:",
+    "  Unused();",
+    "};",
+    "}",
+  ),
+  "own.cc": lines('#include "own.h"', "namespace n {", "void helper() {}", "Own::Own(int n) { helper(); }", "Many::Many() { helper(); }", "Many::Many(int n) {}", "Unused::Unused() {}", "}"),
+  "use.cc": lines('#include "own.h"', "namespace n {", "Own* makeOwn() { return new Own(1); }", "Kid* makeKid() { return new Kid(1); }", "Many* makeMany() { return new Many(3); }",
+    "Own* takeOwn(int n) { return new Own(n); }", "Copied* makeCopied() { return new Copied(1); }", "Copied* copy(const Copied& c) { return new Copied(c); }", "}"),
+  "compile_commands.json": JSON.stringify(["own.cc", "use.cc"].map((file) => ({ directory: project, file, command: `clang++ -std=c++17 -c ${file}` }))),
+});
+
+over("C++ by name", CPP, "name-based", (db) => {
+  test("a constructor defined apart from its class's header is unused only with its class", () => {
+    const unused = deadCode(db(), LAYER, { category: "unused" }).rows.map((r) => r.qualifiedName);
+    expect(unused.filter((name) => /^n\.(Own|Many|Copied|Unused)/.test(name)).sort()).toEqual(["n.Unused", "n.Unused.Unused"]);
+  });
+});
+
+if (HAS_CLANGD) {
+  over("C++ by type", CPP, "type-based", (db) => {
+    test("impact goes through a constructor defined apart from its class, a deleted one counting for none", () => {
+      expect(callers(db(), "n.helper")).toEqual({ "n.Own.Own": [1, "n.helper"], "n.Many.Many": [1, "n.helper"], "n.makeOwn": [2, "n.Own.Own"], "n.makeKid": [2, "n.Own.Own"], "n.takeOwn": [2, "n.Own.Own"], "n.Copied.Copied": [1, "n.helper"], "n.makeCopied": [2, "n.Copied.Copied"] });
+    });
+
+    test("a construction by one argument that may be of the class is a possible caller, unless the class declares its copy constructor", () => {
+      expect(possible(db(), "n.helper")).toEqual({ "n.makeMany": "possible, 1 of 2", "n.copy": "possible, 1 of 2" });
+      expect(steps(db(), "n.copy", "n.helper")).toEqual([]);
+      const copied = card(db(), "n.Copied.Copied");
+      expect([copied.callers, copied.possibleCallers].map((rows) => rows.map((r) => r.qualifiedName))).toEqual([["n.makeCopied"], ["n.copy"]]);
+      const copy = card(db(), "n.copy");
+      expect([copy.callees.map((c) => c.target?.qualifiedName), copy.possibleCallees.map((c) => c.qualifiedName)]).toEqual([["n.Copied"], ["n.Copied.Copied"]]);
+    });
+  });
+}
+
+over("Python", () => ({ "own.py": lines("def helper(): pass", "class Own:", "    def __init__(self): helper()", "def make_own(): return Own()") }), "name-based", (db) => {
+  test("a construction is a caller of __init__ only where the graph links it", () => {
+    expect(callers(db(), "helper")).toEqual({ "Own.__init__": [1, "helper"] });
+  });
+});

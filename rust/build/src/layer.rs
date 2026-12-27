@@ -17,6 +17,7 @@ use crate::selector_links::{SELECTOR_NAME_RULE, feeds_selector_links, selector_l
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
+use code_graph_extract::c::family::MAY_COPY;
 use code_graph_extract::contract::{
     ArgumentPlace, CNameIs, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts,
     ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem, UnfinishedPath,
@@ -1425,6 +1426,11 @@ fn apply_layer(
                 call_state: state.map(|s| state_text(s).to_string()),
                 strategy: Some(provenance.to_string()),
                 reason,
+                hint: edge.hint.clone().filter(|hint| {
+                    hint != MAY_COPY
+                        || target
+                            .is_some_and(|t| symbol_rows[t.dst as usize].1.kind == labels::TYPE)
+                }),
                 ..edge_row(*symbol_index, edge)
             },
         )?;

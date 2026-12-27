@@ -7,7 +7,7 @@ use crate::card::{
     CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TYPE_USE_EDGE, TestCode, TestJudge, contained_in,
     json_ids, module_of, placeholders, text,
 };
-use crate::constructors::{self, CONSTRUCTION, MAY_CONSTRUCTION, Run};
+use crate::constructors::{self, CONSTRUCTION, MAY_CONSTRUCTION, MAY_COPY, Run};
 use crate::dead_code::DeadCodeError;
 use crate::find::{self, FILE_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
@@ -388,6 +388,8 @@ struct Edge {
     candidates: Option<i64>,
     may: bool,
     kind: String,
+    /// Whether it constructs a class and may copy an object (`MAY_COPY`).
+    may_copy: bool,
 }
 
 /// A caller a walk reached: `Reached`. `hop` labels its own edge when it reads a variable that
@@ -562,6 +564,7 @@ fn edge_of(row: &rusqlite::Row, may: bool) -> rusqlite::Result<Edge> {
         candidates: if may { Some(row.get(8)?) } else { None },
         may,
         kind: row.get(7)?,
+        may_copy: !may && row.get(8)?,
     })
 }
 
@@ -659,9 +662,8 @@ fn run_importers(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
 fn must_edges_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<Vec<Edge>> {
     let mut edges = stored_edges_into(db, ids, kinds, "TRUE")?;
     if kinds.contains(&IMPACT_EDGES[0]) {
-        let mut runs = constructors::run_by(db, ids)?;
-        runs.retain(|run| run.of == 1);
-        let into = constructions(db, &runs)?;
+        let mut into = constructions(db, &constructors::run_by(db, ids)?)?;
+        into.retain(|(_, of)| *of == 1);
         edges.extend(into.into_iter().map(|(edge, _)| edge));
     }
     Ok(edges)
@@ -677,7 +679,7 @@ fn stored_edges_into(
         return Ok(Vec::new());
     }
     let sql = format!(
-        "SELECT DISTINCT {EDGE_COLUMNS} FROM edges e {NAMED_SOURCE}
+        "SELECT DISTINCT {EDGE_COLUMNS}, {MAY_COPY} FROM edges e {NAMED_SOURCE}
         WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind IN ({}) AND {only} ORDER BY s.path, e.line, s.qualified_name, e.kind",
         placeholders(kinds.len())
     );
@@ -705,7 +707,8 @@ fn into_constructors(edges: &[Edge], runs: &HashMap<i64, Vec<Run>>) -> Vec<(Edge
             target,
             ..edge.clone()
         };
-        (edge, run.of)
+        let of = run.one_of(edge.may_copy);
+        (edge, of)
     };
     edges
         .iter()
@@ -721,13 +724,14 @@ fn may_edges_into(db: &Connection, layer: &str, ids: &[i64]) -> rusqlite::Result
     if runs.is_empty() {
         return Ok(edges);
     }
-    let several: Vec<Run> = runs.iter().copied().filter(|run| run.of > 1).collect();
     let possible = |(edge, of): (Edge, i64)| Edge {
         may: true,
         candidates: Some(edge.candidates.unwrap_or(1) * of),
         ..edge
     };
-    edges.extend(constructions(db, &several)?.into_iter().map(possible));
+    let mut several = constructions(db, &runs)?;
+    several.retain(|(_, of)| *of > 1);
+    edges.extend(several.into_iter().map(possible));
     let runs = constructors::by_class(&runs);
     let classes: Vec<i64> = runs.keys().copied().collect();
     let into_classes = stored_may_edges_into(db, layer, &classes, MAY_CONSTRUCTION)?;

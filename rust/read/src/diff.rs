@@ -13,7 +13,7 @@ use crate::card::{
     CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, Judged, NAMED_SOURCE, SETTING_READ_EDGE,
     TYPE_USE_EDGE, TestJudge, json_ids, unresolved_references,
 };
-use crate::constructors::{self, CONSTRUCTION, MAY_CONSTRUCTION, SEVERAL_CONSTRUCTORS};
+use crate::constructors::{self, CONSTRUCTION, MAY_CONSTRUCTION, MAY_COPY, SEVERAL_CONSTRUCTORS};
 use crate::find::{FILE_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact;
 use rusqlite::{Connection, params};
@@ -371,17 +371,23 @@ fn references_of(
         ])
         .map(|k| format!("'{k}'"))
         .collect();
-    let mut runs = constructors::run_by(db, &[id])?;
-    runs.retain(|run| run.of == 1);
-    let classes: Vec<i64> = runs.iter().map(|run| run.class).collect();
+    let runs = constructors::by_class(&constructors::run_by(db, &[id])?);
+    let classes: Vec<i64> = runs.keys().copied().collect();
     let sql = format!(
-        "SELECT DISTINCT s.path, e.line, s.qualified_name, s.kind, e.kind, s.id FROM edges e {NAMED_SOURCE}
+        "SELECT DISTINCT s.path, e.line, s.qualified_name, s.kind, e.kind, s.id, iif(e.dst_id = ?1, NULL, e.dst_id), {MAY_COPY} FROM edges e {NAMED_SOURCE}
           WHERE e.dst_id IN (SELECT ?1 UNION SELECT value FROM json_each(?2)) AND s.id <> ?1 AND iif(e.dst_id = ?1, e.kind IN ({}), {CONSTRUCTION})",
         kinds.join(", ")
     );
     let mut rows: Vec<(Caller, i64)> = db
         .prepare_cached(&sql)?
         .query_map(params![id, json_ids(&classes)], |r| {
+            let may_copy = r.get(7)?;
+            // A construction with several constructors to run is a possible caller.
+            if let Some(class) = r.get::<_, Option<i64>>(6)?
+                && runs[&class][0].one_of(may_copy) > 1
+            {
+                return Ok(None);
+            }
             let caller = Caller {
                 path: r.get(0)?,
                 line: r.get(1)?,
@@ -389,8 +395,9 @@ fn references_of(
                 kind: r.get(3)?,
                 edge: r.get(4)?,
             };
-            Ok((caller, r.get(5)?))
+            Ok(Some((caller, r.get(5)?)))
         })?
+        .filter_map(rusqlite::Result::transpose)
         .collect::<rusqlite::Result<_>>()?;
     rows.sort();
     rows.sort_by_key(|(row, _)| row.edge == TYPE_USE_EDGE);
@@ -436,20 +443,21 @@ fn may_callers_of(
     let runs = constructors::by_class(&constructors::run_by(db, &[id])?);
     let classes: Vec<i64> = runs.keys().copied().collect();
     let sql = format!(
-        "SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id, e.dst_id FROM may_edges e {NAMED_SOURCE}
+        "SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id, e.dst_id, 0 FROM may_edges e {NAMED_SOURCE}
           WHERE e.layer = ?1 AND e.dst_id = ?2 AND s.id <> ?2
-        UNION SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id, e.dst_id FROM may_edges e {NAMED_SOURCE}
+        UNION SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, e.rule, e.candidates, s.id, e.dst_id, 0 FROM may_edges e {NAMED_SOURCE}
           WHERE e.layer = ?1 AND e.dst_id IN (SELECT value FROM json_each(?3)) AND s.id <> ?2 AND {MAY_CONSTRUCTION}
-        UNION SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, '{SEVERAL_CONSTRUCTORS}', NULL, s.id, e.dst_id FROM edges e {NAMED_SOURCE}
+        UNION SELECT s.qualified_name, s.kind, s.path, e.line, e.kind, '{SEVERAL_CONSTRUCTORS}', NULL, s.id, e.dst_id, {MAY_COPY} FROM edges e {NAMED_SOURCE}
           WHERE e.dst_id IN (SELECT value FROM json_each(?3)) AND s.id <> ?2 AND {CONSTRUCTION}
         ORDER BY 3, 4, 1"
     );
     // A proven construction is possible only as one of the constructors of its class.
-    let of_class = |class: i64| runs.get(&class).map_or(1, |runs| runs[0].of);
     let all: Vec<(MayCaller, i64)> = db
         .prepare_cached(&sql)?
         .query_map(params![layer, id, json_ids(&classes)], |r| {
-            let of = of_class(r.get(8)?);
+            let may_copy = r.get(9)?;
+            let class: i64 = r.get(8)?;
+            let of = runs.get(&class).map_or(1, |runs| runs[0].one_of(may_copy));
             let candidates = match r.get::<_, Option<i64>>(6)? {
                 None if of == 1 => return Ok(None),
                 stored => stored.unwrap_or(1) * of,
