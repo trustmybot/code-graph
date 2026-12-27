@@ -12,10 +12,9 @@
 //! - resolved, to each target in the repo, `call_targets` of kind `Function` or `Overrides` and the
 //!   `__init__` and `__new__` of a construction (`init_targets`, `new_targets`), as the one node of
 //!   the graph of its name, in its file, the innermost whose lines hold its definition's name; a
-//!   construction that runs an `__init__` or `__new__` written in the repo also reaches the class,
-//!   first, as the parser's `instantiates` names it;
-//! - external, when every target is outside the repo: the standard library, an installed package, or
-//!   a method Pyrefly makes, as a dataclass's `__init__`, which runs no code written in the repo;
+//!   construction of a class of the repo reaches the class first, as the parser's `instantiates`
+//!   names it, whoever writes the `__init__` it runs: the class, one above it, Python or a dataclass;
+//! - external, when every target is outside the repo: the standard library or an installed package;
 //! - unresolved, otherwise, with the reason Pyrefly's facts at the call give ([`reason_of`]).
 //!
 //! A call of a method Pyrefly marks `Overrides`, a method a subclass may override, also gets a may
@@ -38,6 +37,7 @@ use crate::python_env::{
     Environment, NO_ENVIRONMENT, Packages, PyreflySettings, ask_packages, environment_of,
     lends_settings, pyproject_has_tool, pyproject_stub_path, pyright_stub_path,
 };
+use crate::python_ignored::lay_out;
 use crate::python_init::Constructions;
 use crate::python_scripts::answer_with_scripts;
 use crate::python_types::{PythonModules, PythonTool, PythonTypes, RunAgain};
@@ -1060,13 +1060,35 @@ pub fn answer_calls(
                     .get(&(t.module, t.function.clone()))
                     .is_some_and(|d| d.line.is_some())
         };
-        // A construction that runs an `__init__` or `__new__` written in the repo reaches its class
-        // first; one that runs only methods Pyrefly makes or from outside the repo is external.
         let defined = |t: &Target| report.defs.get(&(t.module, t.function.clone()));
-        let constructed_class = |t: &Target| t.receiver.or_else(|| defined(t)?.class);
+        let constructed: Vec<&Target> = site.targets.iter().filter(|t| t.constructs).collect();
+        // The classes constructed, several for a callee of a union type: Pyrefly's receivers, else
+        // the class the callee's type names, as for one below a class outside the repo, else the one
+        // whose written method runs.
+        let mut classes: Vec<(u64, u64)> = Vec::new();
+        for class in constructed.iter().filter_map(|t| t.receiver) {
+            if !classes.contains(&class) {
+                classes.push(class);
+            }
+        }
+        if classes.is_empty() && !constructed.is_empty() {
+            let named = || {
+                let callee = report.types.get(file)?.get(&(site.start, name_end))?;
+                report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
+            };
+            let mut runs = constructed.iter().filter(|t| written(t));
+            classes.extend(named().or_else(|| runs.find_map(|t| defined(t)?.class)));
+        }
+        let only = match classes[..] {
+            [class] => Some(class),
+            _ => None,
+        };
         // Whether the construction is proven to run the method: python_init.rs.
         let runs = |t: &Target| {
-            let (Some(class), Some(def)) = (constructed_class(t), defined(t)) else {
+            let Some(def) = defined(t) else {
+                return true;
+            };
+            let Some(class) = t.receiver.or(only).or(def.class) else {
                 return true;
             };
             let by = def.class.unwrap_or(class);
@@ -1076,32 +1098,30 @@ pub fn answer_calls(
                 !constructions.replaced(report, class, by)
             }
         };
-        for t in site.targets.iter().filter(|t| t.constructs && written(t)) {
-            let class = constructed_class(t);
-            if let Some(class) = class.filter(|c| report.modules.contains_key(&c.0)) {
-                in_repo = true;
-                add(class_nodes(class), &mut must, &mut ambiguous);
+        // A construction reaches its class first, whoever writes the `__init__` it runs.
+        for class in classes {
+            if !report.modules.contains_key(&class.0) {
+                continue;
             }
-        }
-        // Pyrefly names `object.__init__` for a class whose own `__init__` takes a `ParamSpec` or
-        // types its `self`; Python runs the first one in the class's method resolution order.
-        let constructed: Vec<&Target> = site.targets.iter().filter(|t| t.constructs).collect();
-        if constructed
-            .iter()
-            .all(|t| !report.modules.contains_key(&t.module))
-            && !constructed.is_empty()
-            && constructions.on()
-            && let Some(class) = constructed.iter().find_map(|t| t.receiver).or_else(|| {
-                let callee = report.types.get(file)?.get(&(site.start, name_end))?;
-                report.class_of_type(callee.strip_prefix("type[")?.strip_suffix(']')?)
-            })
-            && let Some((by, line)) = report.written_init(class)
-        {
-            in_repo = true;
-            add(class_nodes(class), &mut must, &mut ambiguous);
-            if constructions.runs_init(report, class, by) {
-                let file = &report.modules[&by.0];
-                add(innermost(file, INIT, line), &mut must, &mut ambiguous);
+            let of_class = |t: &&&Target| t.receiver.or(only).is_none_or(|c| c == class);
+            let found = class_nodes(class);
+            // A class that is no node and runs no method written in the repo leaves the call external.
+            in_repo |= !found.is_empty() || constructed.iter().filter(of_class).any(|t| written(t));
+            add(found, &mut must, &mut ambiguous);
+            // Pyrefly names `object.__init__` for a class whose own `__init__` takes a `ParamSpec` or
+            // types its `self`; Python runs the first one in the class's method resolution order.
+            if constructed
+                .iter()
+                .filter(of_class)
+                .all(|t| !report.modules.contains_key(&t.module))
+                && constructions.on()
+                && let Some((by, line)) = report.written_init(class)
+            {
+                in_repo = true;
+                if constructions.runs_init(report, class, by) {
+                    let file = &report.modules[&by.0];
+                    add(innermost(file, INIT, line), &mut must, &mut ambiguous);
+                }
             }
         }
         for t in &site.targets {
@@ -1712,6 +1732,7 @@ fn run_in(
     program: &str,
     environment: &Environment,
     place: &ScratchPlace,
+    repo_dir: &Path,
 ) -> Result<Checked, String> {
     let repo = scratch.join("repo");
     let out = scratch.join("pysa");
@@ -1721,6 +1742,18 @@ fn run_in(
         .collect::<Result<_, _>>()?;
     let given = |rel: &str| Some(configs.iter().find(|f| f.rel == rel)?.text.clone());
     let python = write_repo(&repo, files, &CONFIG_FILES, &given)?;
+    let packages = packages_of(environment, place).map(|packages| packages.folders);
+    let installed = packages.iter().flatten();
+    let texts: Vec<(String, String)> = configs
+        .iter()
+        .map(|f| (f.rel.clone(), f.text.clone()))
+        .collect();
+    let ignored = lay_out(
+        repo_dir,
+        &repo,
+        &texts,
+        packages.as_deref().unwrap_or_default(),
+    )?;
     // The copy's own folders by the path Pyrefly has of it, its links resolved: by another path a
     // file in one is a second module, outside the repo.
     let own = repo.canonicalize().map_or_else(|_| repo.clone(), plain);
@@ -1730,8 +1763,6 @@ fn run_in(
         .map(|settings| (settings, own_packages(&own, settings)))
         .collect();
     let named = projects.iter().any(|(_, folders)| !folders.is_empty());
-    let packages = packages_of(environment, place).map(|packages| packages.folders);
-    let installed = packages.iter().flatten();
     // A file under no settings file reads the arguments alone, and an argument replaces the folders
     // of every settings file. Were it left without the environment's packages, its import of one
     // could find a folder of the repo instead, also for the code that imports it. A settings file
@@ -1792,7 +1823,16 @@ fn run_in(
         return Err(format!("Pyrefly could not read its settings in {said}"));
     }
     let stub_places = stub_places(&own, &python, &configs);
-    let report = Report::read(HERE, &out, &repo, files, named || !stubs.is_empty())?;
+    let mut report = Report::read(HERE, &out, &repo, files, named || !stubs.is_empty())?;
+    // A file read from disk is named by its place there, as the copy goes.
+    for source in report.sources.values_mut().flatten() {
+        let in_copy = Path::new(source.as_str());
+        let below = in_copy.strip_prefix(&own).or(in_copy.strip_prefix(&repo));
+        let file = below.ok().and_then(|rel| ignored.files.get(rel.to_str()?));
+        if let Some(file) = file {
+            *source = file.to_string_lossy().into_owned();
+        }
+    }
     let folders = projects.iter().flat_map(|(_, folders)| folders);
     let read = folders.filter(|_| folders_not_read_for.is_none());
     Ok(Checked {
@@ -1800,6 +1840,7 @@ fn run_in(
         site_packages: each_once(read.chain(&stub_places).chain(installed).cloned())
             .into_iter()
             .filter(|place| !Path::new(place).starts_with(&own))
+            .chain(ignored.places)
             .collect(),
         settings_name_packages: named,
         folders_not_read_for,
@@ -1809,16 +1850,25 @@ fn run_in(
 }
 
 /// Runs Pyrefly on the repo's Python files, written to a scratch folder with the settings files
-/// above them, with the environment chosen for the repo, and reads its report.
+/// above them, with the environment chosen for the repo at `repo_dir`, and reads its report.
 pub fn run_pyrefly(
     files: &[(String, String)],
     read: &dyn Fn(&str) -> Option<String>,
     program: &str,
     environment: &Environment,
     place: &ScratchPlace,
+    repo_dir: &Path,
 ) -> Result<Checked, String> {
     let scratch = place.make()?;
-    run_in(scratch.path(), files, read, program, environment, place)
+    run_in(
+        scratch.path(),
+        files,
+        read,
+        program,
+        environment,
+        place,
+        repo_dir,
+    )
 }
 
 /// The settings file Pyrefly reads at the repo's root, as it chooses: the first of [`CONFIG_FILES`]
@@ -1917,6 +1967,7 @@ struct OpenedPyrefly {
     program: String,
     environment: Environment,
     scratch: ScratchPlace,
+    repo_dir: PathBuf,
 }
 
 impl OpenedPyrefly {
@@ -1925,7 +1976,14 @@ impl OpenedPyrefly {
         files: &[(String, String)],
         read: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Checked, String> {
-        run_pyrefly(files, read, &self.program, &self.environment, &self.scratch)
+        run_pyrefly(
+            files,
+            read,
+            &self.program,
+            &self.environment,
+            &self.scratch,
+            &self.repo_dir,
+        )
     }
 }
 
@@ -2045,6 +2103,7 @@ impl LanguageTool for PyreflyTool {
             program: found.path.clone(),
             environment: environment_of(repo_dir, &places.search_path),
             scratch,
+            repo_dir: repo_dir.to_path_buf(),
         }))
     }
 

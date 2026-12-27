@@ -27,6 +27,14 @@ impl JsValue {
         }
     }
 
+    /// The items of the array this is, when it is one.
+    pub fn as_array(&self) -> Option<&[JsValue]> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
     /// The string this is, when it is one.
     pub fn as_str(&self) -> Option<&str> {
         match self {

@@ -6,13 +6,14 @@ mod reads;
 mod type_uses;
 
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 
 use tree_sitter::Node;
 
 use crate::collector::{CallAt, Collector};
 use crate::contract::{
     ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction, GO_IMPORT, GO_PACKAGE,
-    PACKAGE_ELEMENT, PACKAGE_NAME, PACKAGE_OPERAND, labels,
+    PACKAGE_ELEMENT, PACKAGE_NAME, PACKAGE_OPERAND, PACKAGE_UNPROVEN, labels,
 };
 use crate::js::{clip, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -102,6 +103,11 @@ fn embedded_name<'t>(t: Option<Node<'t>>, src: &Source16) -> Option<String> {
         .map(|t| src.text(t))
 }
 
+/// Whether a node is a function's body or in one.
+fn in_function(node: Node<'_>) -> bool {
+    node.kind() == "block" || ancestors(node).any(|a| a.kind() == "block")
+}
+
 /// The base type a method's receiver names: `T` in `(r *T)`, `(T)` and `(r T[K])`.
 fn receiver_base(method: Node<'_>) -> Option<Node<'_>> {
     let receiver = method.child_by_field_name("receiver")?;
@@ -127,14 +133,56 @@ fn top_around(node: Node<'_>) -> Node<'_> {
         .unwrap_or(node)
 }
 
-/// The names a package-level declaration binds anywhere inside it ("Declarations and scope").
-fn bound_names(top: Node<'_>, src: &Source16) -> HashSet<String> {
-    let mut names = HashSet::new();
-    let mut add = |n: Option<Node<'_>>| {
+/// The nodes that are a block, written or implicit ("Blocks").
+const BLOCKS: [&str; 10] = [
+    "block",
+    "if_statement",
+    "for_statement",
+    "expression_switch_statement",
+    "type_switch_statement",
+    "select_statement",
+    "expression_case",
+    "type_case",
+    "default_case",
+    "communication_case",
+];
+
+/// A binding of a name inside a package-level declaration: the bytes it is in scope over, and the
+/// node id of the type declaration it is, if it is one.
+struct Binding {
+    scope: Range<usize>,
+    of_type: Option<usize>,
+}
+
+/// The names a package-level declaration binds anywhere inside it, each with its bindings
+/// ("Declarations and scope").
+type Bindings = HashMap<String, Vec<Binding>>;
+
+/// From `from` to the end of the innermost block around `node`.
+fn to_block_end(node: Node<'_>, from: usize) -> Range<usize> {
+    let block = ancestors(node).find(|a| BLOCKS.contains(&a.kind()));
+    from..block.map_or(from, |b| b.end_byte())
+}
+
+/// The body of the function a parameter or a result is of, where its name is in scope; nothing for
+/// one of a function type.
+fn body_around(parameter: Node<'_>) -> Range<usize> {
+    let function = ancestors(parameter).find(|a| a.kind() != "parameter_list");
+    function
+        .and_then(|f| f.child_by_field_name("body"))
+        .map_or(0..0, |body| body.byte_range())
+}
+
+fn bindings_of(top: Node<'_>, src: &Source16) -> Bindings {
+    let mut names = Bindings::new();
+    let mut bind = |n: Option<Node<'_>>, scope: Range<usize>, of_type: Option<usize>| {
         if let Some(n) = n.filter(|n| matches!(n.kind(), "identifier" | "type_identifier")) {
             let text = src.text(n);
             if text != BLANK {
-                names.insert(text);
+                names
+                    .entry(text)
+                    .or_default()
+                    .push(Binding { scope, of_type });
             }
         }
     };
@@ -143,18 +191,22 @@ fn bound_names(top: Node<'_>, src: &Source16) -> HashSet<String> {
     {
         for t in descendants_of_type(receiver, &["type_arguments"]) {
             for id in descendants_of_type(t, &["type_identifier"]) {
-                add(Some(id));
+                bind(Some(id), top.byte_range(), None);
             }
         }
     }
     let mut stack = vec![top];
     while let Some(node) = stack.pop() {
         match node.kind() {
-            "parameter_declaration"
-            | "variadic_parameter_declaration"
-            | "type_parameter_declaration" => {
+            "parameter_declaration" | "variadic_parameter_declaration" => {
                 for n in field_children(node, "name") {
-                    add(Some(n));
+                    bind(Some(n), body_around(node), None);
+                }
+            }
+            "type_parameter_declaration" => {
+                let of = ancestors(node).find(|a| a.kind() != "type_parameter_list");
+                for n in field_children(node, "name") {
+                    bind(Some(n), of.map_or(0..0, |of| of.byte_range()), None);
                 }
             }
             // The parameters of one list are all named or none is ("Function types"), but the
@@ -164,38 +216,43 @@ fn bound_names(top: Node<'_>, src: &Source16) -> HashSet<String> {
                 let is_named = |p: &Node<'_>| p.child_by_field_name("name").is_some();
                 if parameters.iter().any(is_named) {
                     for p in parameters.iter().filter(|p| !is_named(p)) {
-                        add(p.child_by_field_name("type"));
+                        bind(p.child_by_field_name("type"), body_around(*p), None);
                     }
                 }
             }
             "var_spec" | "const_spec" => {
                 if top_declaration(node).is_none() {
                     for n in field_children(node, "name") {
-                        add(Some(n));
+                        bind(Some(n), to_block_end(node, node.end_byte()), None);
                     }
                 }
             }
             "type_spec" | "type_alias" => {
                 if node.parent().and_then(|p| p.parent()).map(|p| p.kind()) != Some("source_file") {
-                    add(node.child_by_field_name("name"));
+                    let name = node.child_by_field_name("name");
+                    let from = name.map_or(node.start_byte(), |n| n.start_byte());
+                    bind(name, to_block_end(node, from), Some(node.id()));
                 }
             }
             "short_var_declaration"
             | "range_clause"
             | "receive_statement"
             | "type_switch_statement" => {
-                let field = if node.kind() == "type_switch_statement" {
-                    "alias"
+                // A type switch's name is in scope in its clauses, after the value it is given.
+                let (field, scope) = if node.kind() == "type_switch_statement" {
+                    let value = node.child_by_field_name("value");
+                    let from = value.map_or(node.start_byte(), |v| v.end_byte());
+                    ("alias", from..node.end_byte())
                 } else {
-                    "left"
+                    ("left", to_block_end(node, node.end_byte()))
                 };
                 match node.child_by_field_name(field) {
                     Some(list) if list.kind() == "expression_list" => {
                         for n in named(list) {
-                            add(Some(n));
+                            bind(Some(n), scope.clone(), None);
                         }
                     }
-                    list => add(list),
+                    list => bind(list, scope, None),
                 }
             }
             _ => {}
@@ -291,6 +348,15 @@ fn unnamed_label(lit: Node<'_>, src: &Source16) -> String {
     }
 }
 
+/// The owner, the name, the qualifier, the target and the `bound` of a use of a type.
+type TypeUse = (
+    usize,
+    String,
+    Option<String>,
+    Option<usize>,
+    Option<&'static str>,
+);
+
 /// The rules of one file, as `extractGo` closes over them.
 struct Go<'a> {
     src: &'a Source16,
@@ -300,7 +366,7 @@ struct Go<'a> {
     /// The names package-level `var` and `const` declarations bind.
     top_data: HashSet<String>,
     /// The names each package-level declaration binds inside it, by the declaration's node id.
-    bindings: HashMap<usize, HashSet<String>>,
+    bindings: HashMap<usize, Bindings>,
     /// A function literal that is the one value of a package-level name: that name's own node.
     made: HashMap<usize, usize>,
     /// The names package-level function declarations bind.
@@ -316,14 +382,14 @@ struct Go<'a> {
     /// The symbols and the names they read, each once, with the qualifier and the `bound` of one
     /// another file declares.
     read: HashSet<(usize, String, Option<String>, Option<&'static str>)>,
-    /// The symbol each package-level type and each method of an interface is, by its declaration's
-    /// node id.
+    /// The symbol each type and each method of a package-level interface is, by its declaration's node
+    /// id: a type declared in a function once the walk is past its name.
     declared: HashMap<usize, usize>,
     /// The one of them the walk is in.
     declaring: Option<usize>,
-    /// The uses of a type met so far, and the owner, the name and the qualifier of each.
+    /// The uses of a type met so far, and of each the owner, the name, the qualifier and what proves it.
     type_uses: Vec<ExtractedEdge>,
-    typed: HashSet<(usize, String, Option<String>)>,
+    typed: HashSet<TypeUse>,
 }
 
 impl<'a> Go<'a> {
@@ -562,14 +628,50 @@ impl<'a> Go<'a> {
         }
     }
 
-    /// Whether the package-level declaration around `node` binds `name` inside it.
-    fn bound_around(&mut self, node: Node<'_>, name: &str) -> bool {
+    /// The bindings of `name` inside the package-level declaration around `node`.
+    fn bindings_around(&mut self, node: Node<'_>, name: &str) -> &[Binding] {
         let top = top_around(node);
         let src = self.src;
         self.bindings
             .entry(top.id())
-            .or_insert_with(|| bound_names(top, src))
-            .contains(name)
+            .or_insert_with(|| bindings_of(top, src))
+            .get(name)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// The symbol of a type declared in a function: its own name, held by the function around it. What
+    /// it declares inside, a field or an interface's method, is no symbol.
+    fn type_in_function(&mut self, spec: Node<'_>, container: usize) {
+        if self.declared.contains_key(&spec.id()) {
+            return;
+        }
+        let (Some(decl), Some(name)) = (spec.parent(), spec.child_by_field_name("name")) else {
+            return;
+        };
+        let name = self.text(name);
+        if name.is_empty() || name == BLANK || decl.parent().is_none_or(|p| !in_function(p)) {
+            return;
+        }
+        let anchor = spec_anchor(spec, decl);
+        let signature = self.text_signature(anchor, end(spec));
+        let id = self.symbol_of(labels::TYPE, &name, spec, anchor, container, signature);
+        self.out.symbol_mut(id).reach = Some("nested".to_string());
+        self.declared.insert(spec.id(), id);
+    }
+
+    /// Whether the package-level declaration around `node` binds `name` inside it.
+    fn bound_around(&mut self, node: Node<'_>, name: &str) -> bool {
+        !self.bindings_around(node, name).is_empty()
+    }
+
+    /// The binding of `name` in scope at `node` inside the package-level declaration around it: of
+    /// several, the one of the innermost block, which starts last.
+    fn bound_at(&mut self, node: Node<'_>, name: &str) -> Option<&Binding> {
+        let at = node.start_byte();
+        self.bindings_around(node, name)
+            .iter()
+            .filter(|b| b.scope.contains(&at))
+            .max_by_key(|b| b.scope.start)
     }
 
     fn call_edge(&mut self, call: Node<'_>, scope: usize) {
@@ -673,15 +775,20 @@ impl<'a> Go<'a> {
 
     /// A name read as a value and not called ("Declarations and scope"): a `references` edge to the
     /// package-level `var`, `const` or function of that name, once per symbol and name. One the file
-    /// does not declare is left to the resolver, which knows the package's other files. None when the
-    /// package-level declaration around the read binds the name itself.
+    /// does not declare is left to the resolver, which knows the package's other files. One that the
+    /// package-level declaration around the read binds elsewhere, that a dot import may give or that
+    /// may be a struct's field instead is left to the type checker.
     fn value_read(&mut self, node: Node<'_>, scope: usize) {
         let name = self.text(node);
-        if name == BLANK
-            || self.callees.contains(&node.id())
-            || !reads::is_read(node)
-            || self.bound_around(node, &name)
-        {
+        if name == BLANK || self.callees.contains(&node.id()) {
+            return;
+        }
+        let unproven = !reads::is_read(node);
+        if unproven && !reads::may_be_read(node) || self.bound_at(node, &name).is_some() {
+            return;
+        }
+        if unproven || self.bound_around(node, &name) {
+            self.read_edge(node, scope, name, None, Some(PACKAGE_UNPROVEN));
             return;
         }
         let element = self.elements.contains(&node.id());
@@ -695,10 +802,12 @@ impl<'a> Go<'a> {
         let operand = node.parent().is_some_and(|p| {
             p.kind() == "selector_expression" && p.child_by_field_name("operand") == Some(node)
         });
-        if operand && self.aliases.contains(&name) || !self.is_of_package(node, &name) {
+        if operand && self.aliases.contains(&name) {
             return;
         }
-        let bound = if operand && !element {
+        let bound = if !self.is_of_package(node, &name) {
+            PACKAGE_UNPROVEN
+        } else if operand && !element {
             PACKAGE_OPERAND
         } else {
             bound_of_package(element)
@@ -706,25 +815,27 @@ impl<'a> Go<'a> {
         self.read_edge(node, scope, name, None, Some(bound));
     }
 
-    /// `pkg.Name` read as a value, where `pkg` may be an import: an exported name of that package
-    /// ("Qualified identifiers"), which the resolver looks up.
-    fn qualified_read(&mut self, node: Node<'_>, scope: usize) {
+    /// `x.Name` read as a value: where `x` may be an import, an exported name of that package
+    /// ("Qualified identifiers"), which the resolver looks up; else what may be a method
+    /// ("Method values", "Method expressions"), which the type checker alone tells from a field.
+    fn member_read(&mut self, node: Node<'_>, scope: usize) {
         let (Some(on), Some(field)) = (
-            node.child_by_field_name("operand")
-                .filter(|on| on.kind() == "identifier"),
+            node.child_by_field_name("operand"),
             node.child_by_field_name("field"),
         ) else {
             return;
         };
-        let (qualifier, name) = (self.text(on), self.text(field));
-        if self.callees.contains(&node.id())
-            || !reads::is_read(node)
-            || !self.is_qualified(node, &qualifier, &name)
-        {
+        if self.callees.contains(&node.id()) || !reads::is_read(node) {
             return;
         }
-        let bound = bound_of_package(self.elements.contains(&node.id()));
-        self.read_edge(field, scope, name, Some(qualifier), Some(bound));
+        let (qualifier, name) = (self.text(on), self.text(field));
+        if on.kind() == "identifier" && self.is_qualified(node, &qualifier, &name) {
+            let bound = bound_of_package(self.elements.contains(&node.id()));
+            self.read_edge(field, scope, name, Some(qualifier), Some(bound));
+        } else {
+            let on = member_hint(&qualifier);
+            self.read_edge(field, scope, name, Some(on), Some(PACKAGE_UNPROVEN));
+        }
     }
 
     fn read_edge(
@@ -809,6 +920,7 @@ impl<'a> Go<'a> {
                 };
                 (inner, inner_container) = (id, id);
             }
+            "type_spec" | "type_alias" => self.type_in_function(node, container),
             "var_spec" | "const_spec" => {
                 if let Some(id) = self.package_value(node) {
                     (inner, inner_owner) = (id, id);
@@ -816,7 +928,7 @@ impl<'a> Go<'a> {
             }
             "call_expression" | "type_conversion_expression" => self.call_edge(node, scope),
             "identifier" => self.value_read(node, scope),
-            "selector_expression" => self.qualified_read(node, scope),
+            "selector_expression" => self.member_read(node, scope),
             _ => {}
         }
         self.type_use(node, scope);
@@ -882,14 +994,20 @@ impl<'a> Go<'a> {
 #[cfg(test)]
 mod tests {
     use super::extract_go;
+    use crate::contract::{ExtractedEdge, PACKAGE_UNPROVEN};
 
-    /// Each `references` edge of a file, as its reader and the name it reads.
+    fn is_unproven(edge: &ExtractedEdge) -> bool {
+        edge.bound.as_deref() == Some(PACKAGE_UNPROVEN)
+    }
+
+    /// Each `references` edge of a file, as its reader and the name it reads, but for those the type
+    /// checker alone may answer.
     fn reads(text: &str) -> Vec<(String, String)> {
         let extraction = extract_go("shop.go", text).expect("the file parses");
         extraction
             .edges
             .iter()
-            .filter(|e| e.kind == "references")
+            .filter(|e| e.kind == "references" && !is_unproven(e))
             .map(|e| {
                 let reader = extraction.symbols[e.src].qualified_name.clone();
                 (reader, e.dst_name.clone())
@@ -941,15 +1059,42 @@ mod tests {
         );
     }
 
-    /// Each read another file may answer, as its qualifier, its name and how it is bound.
-    fn asked(text: &str) -> Vec<String> {
+    /// Each read with a bound that is `unproven` or not, as its qualifier, its name and how it is bound.
+    fn bound_reads(text: &str, unproven: bool) -> Vec<String> {
         let extraction = extract_go("shop.go", text).expect("the file parses");
-        let of = |e: &crate::contract::ExtractedEdge| {
+        let of = |e: &ExtractedEdge| {
             let bound = e.bound.as_ref().filter(|_| e.kind == "references")?;
             let hint = e.hint.as_ref().map(|h| format!("{h}.")).unwrap_or_default();
-            Some(format!("{hint}{} {bound}", e.dst_name))
+            (is_unproven(e) == unproven).then(|| format!("{hint}{} {bound}", e.dst_name))
         };
         extraction.edges.iter().filter_map(of).collect()
+    }
+
+    /// Each read another file may answer.
+    fn asked(text: &str) -> Vec<String> {
+        bound_reads(text, false)
+    }
+
+    #[test]
+    fn go_leaves_what_no_name_proves_to_the_type_checker() {
+        for (body, left) in [
+            ("func f(m T) { g(m.Rate) }", "m.Rate"),
+            ("func f() { _ = T{Rate: 1} }", "Rate"),
+            ("func f() { n := Rate; Rate := n; _ = Rate }", "Rate"),
+            ("func f(Rate int) { g(Rate) }", ""),
+            ("func f(m T) { m.Rate = 1; m.Rate() }", ""),
+        ] {
+            let left: Vec<String> = [left]
+                .into_iter()
+                .filter(|l| !l.is_empty())
+                .map(|l| format!("{l} package-unproven"))
+                .collect();
+            assert_eq!(
+                bound_reads(&format!("package shop\n{body}\n"), true),
+                left,
+                "{body}"
+            );
+        }
     }
 
     #[test]

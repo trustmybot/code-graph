@@ -353,7 +353,7 @@ describe("ty's settings files", () => {
     expect(found.note).not.toContain(scratch);
   });
 
-  test("a folder that only the repo's own folder holds is named with the settings file, and the other settings stand", () => {
+  test("a folder git neither holds nor ignores is named with the settings file, and the other settings stand", () => {
     const found = indexed("untracked", { ".gitignore": ".venv/\n", "ty.toml": '[environment]\nextra-paths = ["libs", "made"]\n' }, { "made/other.py": "", ...environment(".venv") });
     expect(found).toMatchObject({ resolves: true, inRepo: true });
     expect(found.note).toContain(`${NOT_TAKEN}ty.toml: made does not point to a directory`);

@@ -17,8 +17,9 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use crate::contract::{
-    Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool, ProgramCopy,
-    ToolAnswer, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
+    AccessAnswer, Answered, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
+    ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolField, ToolInput, ToolNode, ToolSink,
+    UnresolvedReason,
 };
 use crate::kit::{CopyPlaces, at_least, join, version_numbers};
 use crate::marked::{Lost, failed_answer, run_marked};
@@ -78,12 +79,31 @@ pub struct AdapterCall {
     pub error: Option<String>,
 }
 
+/// A constant of the repo: its file, its type as the graph names it, and its own name.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Constant {
+    pub file: String,
+    pub holder: String,
+    pub name: String,
+}
+
+/// What javac proves a name to mean, by where it is written: a type or a constant of the repo.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NameAnswer {
+    pub pos: u32,
+    #[serde(rename = "type")]
+    pub type_named: Option<Declaration>,
+    pub constant: Option<Constant>,
+}
+
 /// One line of the adapter's output; see javac_links.java.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct AdapterLine {
     file: Option<String>,
     calls: Vec<AdapterCall>,
+    names: Vec<NameAnswer>,
     lost: Option<String>,
     may: Option<String>,
     error: String,
@@ -91,10 +111,12 @@ struct AdapterLine {
     end: Option<serde::de::IgnoredAny>,
 }
 
-/// The adapter's answers: its answer for each call, and what javac or the adapter failed at.
+/// The adapter's answers: its answer for each call, what it proves the names of each file to mean, and
+/// what javac or the adapter failed at.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdapterOutput {
     pub calls: Vec<AdapterCall>,
+    pub names: HashMap<String, Vec<NameAnswer>>,
     pub lost: Lost,
 }
 
@@ -114,6 +136,7 @@ fn output_of(lines: Vec<AdapterLine>, ended: Option<String>) -> Result<AdapterOu
                     out.lost.files.insert(file, error);
                 }
                 None => {
+                    out.names.insert(file.clone(), line.names);
                     out.lost.answered.insert(file);
                     out.calls.extend(line.calls);
                 }
@@ -244,12 +267,8 @@ fn node_of(nodes: &[Place], decl: &Declaration) -> Option<usize> {
     (same_start.len() == 1).then(|| same_start[0].index)
 }
 
-/// The answers for the graph's calls, one per call, in order.
-pub fn answer_calls(
-    nodes: &[ToolNode],
-    calls: &[crate::contract::ToolCall],
-    out: &AdapterOutput,
-) -> Vec<ToolAnswer> {
+/// The nodes of each file.
+fn places_by_file(nodes: &[ToolNode]) -> HashMap<&str, Vec<Place<'_>>> {
     let mut by_file: HashMap<&str, Vec<Place>> = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
         by_file.entry(node.path.as_str()).or_default().push(Place {
@@ -259,6 +278,57 @@ pub fn answer_calls(
             end: node.end,
         });
     }
+    by_file
+}
+
+/// The answers for the graph's reads of a constant and uses of a type, one for each, in order: the one
+/// constant, or the one type in `accessors`, that javac proves it to mean. Both are empty when javac
+/// proves none or the node is not told apart.
+fn answer_names(
+    nodes: &[ToolNode],
+    fields: &[ToolField],
+    asked: &[ToolCall],
+    out: &AdapterOutput,
+) -> Vec<AccessAnswer> {
+    let by_file = places_by_file(nodes);
+    let mut constants: HashMap<(&str, &str, &str), Vec<usize>> = HashMap::new();
+    for (index, f) in fields.iter().enumerate() {
+        let key = (f.path.as_str(), f.holder.as_str(), f.name.as_str());
+        constants.entry(key).or_default().push(index);
+    }
+    let mut named: HashMap<(&str, u32), &NameAnswer> = HashMap::new();
+    for (file, names) in &out.names {
+        named.extend(names.iter().map(|name| ((file.as_str(), name.pos), name)));
+    }
+    asked
+        .iter()
+        .map(|name| {
+            let answer = named.get(&(name.path.as_str(), name.pos));
+            let node = answer
+                .and_then(|a| a.type_named.as_ref())
+                .and_then(|decl| node_of(by_file.get(decl.file.as_str())?, decl));
+            let field = answer.and_then(|a| a.constant.as_ref()).and_then(|c| {
+                let key = (c.file.as_str(), c.holder.as_str(), c.name.as_str());
+                match constants.get(&key).map(Vec::as_slice) {
+                    Some([one]) => Some(*one),
+                    _ => None,
+                }
+            });
+            AccessAnswer {
+                fields: field.into_iter().collect(),
+                accessors: node.into_iter().collect(),
+            }
+        })
+        .collect()
+}
+
+/// The answers for the graph's calls, one per call, in order.
+pub fn answer_calls(
+    nodes: &[ToolNode],
+    calls: &[ToolCall],
+    out: &AdapterOutput,
+) -> Vec<ToolAnswer> {
+    let by_file = places_by_file(nodes);
     // A later answer at one place, of one name, stands, as a later `Map.set` does.
     let mut by_place: HashMap<(&str, u32, &str), &AdapterCall> = HashMap::new();
     for c in &out.calls {
@@ -355,6 +425,9 @@ impl OpenedTool for OpenedJavac {
         if let Some(note) = out.lost.note(input, &failed.collect()) {
             sink.note(&note);
         }
+        if let (Some(fields), Some(accesses)) = (&input.fields, &input.accesses) {
+            sink.accessed(answer_names(&input.nodes, fields, accesses, &out));
+        }
         Ok(Answered::Answers(answer_calls(
             &input.nodes,
             &input.calls,
@@ -414,7 +487,6 @@ pub static JAVAC_TOOL: LazyLock<JavacTool> = LazyLock::new(|| JavacTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::ToolCall;
 
     #[test]
     fn supported_jdks_start_at_11() {
@@ -504,7 +576,6 @@ mod tests {
             },
         ];
         let out = AdapterOutput {
-            lost: Lost::default(),
             calls: vec![
                 call(
                     "M.java",
@@ -541,6 +612,7 @@ mod tests {
                     None,
                 ),
             ],
+            ..AdapterOutput::default()
         };
         let answers = answer_calls(&nodes, &calls, &out);
         let json: Vec<String> = answers

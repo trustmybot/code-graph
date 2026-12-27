@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS, JavaFacts,
-    JavaUse, LOADED, LOADED_VARIABLE, Meaning, RE_EXPORT, READS_FILE, RUNS, TYPE_USE,
+    BY_GLOB, ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS,
+    JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, RE_EXPORT, READS_FILE, RUNS, TYPE_USE,
     TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
@@ -76,7 +76,7 @@ fn is_module_base(edge: &ExtractedEdge) -> bool {
 
 /// How the name of a Java file ends.
 const JAVA_FILE: &str = ".java";
-/// How the name of a Python file whose imports are followed ends.
+/// How the name of a file Python imports ends.
 const PYTHON_FILE: &str = ".py";
 
 /// Whether a symbol of `file` has one edge to a field it reads, at its first read, and not one for
@@ -457,6 +457,7 @@ pub struct Resolver {
     /// The first name not proven that a lookup came to, for `possible`.
     open: RefCell<Option<NameAt>>,
     java_packages: java::JavaPackages,
+    java_lookups: java::JavaLookups,
     c_types: c_types::CTypes,
     rust_modules: ModuleTree,
     /// Imports that name the repo's own code and name no file of the commit (`unresolvedImports`).
@@ -475,6 +476,7 @@ impl Resolver {
     ) -> Self {
         let go = GoPackages::new(&candidates, pending, config.go_modules(), tree_files);
         let mut resolver = Self {
+            java_lookups: java::JavaLookups::default(),
             java_packages: java::JavaPackages::new(&candidates, tree_files),
             c_types: c_types::CTypes::new(&exports, tree_files),
             candidates,
@@ -539,7 +541,8 @@ impl Resolver {
             }
         }
         let files = resolver.file_set.union(tree_files).cloned();
-        resolver.rust_modules = ModuleTree::new(&resolver.exports, files);
+        let manifests = resolver.config.cargo_manifests();
+        resolver.rust_modules = ModuleTree::new(&resolver.exports, files, manifests);
         for Pending { from, edge } in pending {
             if edge.kind == "imports" {
                 let ImportTarget {
@@ -574,7 +577,7 @@ impl Resolver {
                             .or_default()
                             .insert(bound_name.clone());
                     }
-                    if from.ends_with(".py")
+                    if resolver.is_python(from)
                         && edge.key.is_none()
                         && let Some(source) = &edge.hint
                     {
@@ -631,6 +634,11 @@ impl Resolver {
         resolver
     }
 
+    /// Whether a file is Python: by its ending, or by its first line or its name.
+    fn is_python(&self, file: &str) -> bool {
+        file.ends_with(PYTHON_FILE) || self.config.python_files.contains(file)
+    }
+
     fn named(&self, name: &str) -> impl Iterator<Item = &Candidate> {
         self.by_name
             .get(name)
@@ -665,7 +673,7 @@ impl Resolver {
     ) -> ImportTarget {
         let files = files.unwrap_or(&self.file_set);
         let hint = edge.hint.as_deref();
-        if !from.ends_with(".py") {
+        if !self.is_python(from) {
             let Some(hint) = hint.filter(|h| !h.is_empty()) else {
                 return ImportTarget {
                     file: None,
@@ -705,7 +713,7 @@ impl Resolver {
 
     /// The repo file a module specifier written in `from` names, or None when it names none.
     pub(crate) fn module_file(&self, from: &str, spec: &str) -> Option<String> {
-        if from.ends_with(".py") {
+        if self.is_python(from) {
             return resolve_python_import(from, Some(spec), &self.file_set);
         }
         if from.ends_with(RUST_FILE) {
@@ -812,6 +820,7 @@ impl Resolver {
                 | ExtractedExport::Placed { .. }
                 | ExtractedExport::Loads { .. }
                 | ExtractedExport::Macro { .. }
+                | ExtractedExport::FromRoot { .. }
                 | ExtractedExport::Included { .. }
                 | ExtractedExport::Header(_) => {
                     unreachable!("none exports a name by name")
@@ -828,7 +837,7 @@ impl Resolver {
         name: &str,
         entries: &[ExtractedExport],
     ) -> Step<Asked, Origin> {
-        let python = path.ends_with(".py");
+        let python = self.is_python(path);
         // A star never gives a default export, nor a CommonJS module as a whole.
         if !python && matches!(name, "default" | WHOLE_EXPORT) {
             return Step::end(None);
@@ -968,6 +977,7 @@ impl Resolver {
                     | ExtractedExport::Placed { .. }
                     | ExtractedExport::Loads { .. }
                     | ExtractedExport::Macro { .. }
+                    | ExtractedExport::FromRoot { .. }
                     | ExtractedExport::Included { .. }
                     | ExtractedExport::Header(_) => {}
                 }
@@ -981,6 +991,19 @@ impl Resolver {
     fn type_target(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
         let of_value = edge.bound.as_deref() == Some(TYPE_USE_OF_VALUE);
         let spec = edge.hint.as_deref();
+        if from.ends_with(RUST_FILE)
+            && let (Some(module), Some([name])) = (spec, edge.key.as_deref())
+        {
+            let by_glob = edge.bound.as_deref() == Some(BY_GLOB);
+            let found = if by_glob {
+                self.rust_modules.type_within(from, module, name)
+            } else {
+                self.rust_modules.type_of(from, module, name)
+            };
+            if by_glob || found.is_some() {
+                return Ok(found.filter(|id| self.candidate(*id).is_some()));
+            }
+        }
         let (Some(mut module), Some(path)) = (
             spec.and_then(|spec| self.module_file(from, spec)),
             edge.key.as_deref(),
@@ -1040,7 +1063,7 @@ impl Resolver {
     pub fn possible(&self, from: &str, edge: &ExtractedEdge) -> Vec<u64> {
         let kind = edge.kind.as_str();
         let used = ["calls", "instantiates", "imports", VALUE_REFERENCE].contains(&kind);
-        if !used || !from.ends_with(".py") || self.settled.is_empty() {
+        if !used || !self.is_python(from) || self.settled.is_empty() {
             return Vec::new();
         }
         let mut found = Vec::new();
@@ -1325,7 +1348,7 @@ impl Resolver {
                 // A class's bases are looked up where the class is written.
                 if base.is_empty() {
                     None
-                } else if cls.path.ends_with(".py") && base.contains('.') {
+                } else if self.is_python(&cls.path) && base.contains('.') {
                     self.class_through_module(&cls.path, base).ok()?
                 } else {
                     self.class_of(&cls.path, base, cls.line).ok()?
@@ -1826,7 +1849,7 @@ impl Resolver {
     /// declares. None when the edge names no import for it, or its lookup is not proven.
     fn receiver(&self, from: &str, edge: &ExtractedEdge) -> Answer<Held> {
         match &edge.key {
-            Some(path) if from.ends_with(".py") => self.reached(from, path),
+            Some(path) if self.is_python(from) => self.reached(from, path),
             _ => Ok(None),
         }
     }
@@ -1995,7 +2018,7 @@ impl Resolver {
         if let Some(written) = edge.c.as_deref() {
             return Ok(exact(self.c_type(from, written)));
         }
-        if kind == TYPE_USE && from.ends_with(PYTHON_FILE) {
+        if kind == TYPE_USE && self.is_python(from) {
             return Ok(exact(self.python_type(from, edge)?));
         }
         if [TYPE_USE, IMPLEMENTS].contains(&kind) {
@@ -2042,7 +2065,7 @@ impl Resolver {
         if kind == RUNS || kind == "sources" {
             return Ok(exact(self.script_target(&edge.dst_name).map(|(id, _)| id)));
         }
-        if kind == VALUE_REFERENCE && from.ends_with(".py") {
+        if kind == VALUE_REFERENCE && self.is_python(from) {
             return Ok(exact(self.python_value(from, edge)?));
         }
         if let Some(module) = edge.hint.as_deref()

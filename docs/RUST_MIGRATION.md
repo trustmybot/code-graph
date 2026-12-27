@@ -234,7 +234,7 @@ Scored again on 2026-12-17. The old rule is the scorer's rule before the second 
 
 Construction removed 465 contradicted must edges, all in datasette, whose must precision rose from 94.3% to 99.9%. It cost 67 runtime edges: 66 in marshmallow, whose recall fell from 84.5% to 82.8%, and 1 in sanic. All 67 come from one clause of edge case 2, a class that names a metaclass other than `type`. With the clause limited to metaclasses that have a `__call__` of their own, recall is 82.85% and must precision 98.08%.
 
-The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 82.6% recall and 98.0% must precision, the measured values rounded down. Recall is above the 82.5% this step ends at.
+The gates in `tests/unit/native/python-tools.test.ts` and `tests/unit/native/build-types.test.ts` now require 82.6% recall and 98.0% must precision, the measured values rounded down. Recall is above the 82.5% this step ends at. The precision leaves out a must edge to a class the runtime cannot name: when a construction runs no `__init__` or `__new__` of the repo, the run records nothing that names the class, so it can neither confirm nor contradict the edge.
 
 ### Step 6: Python's modules on any type checker
 

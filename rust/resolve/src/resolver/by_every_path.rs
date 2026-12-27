@@ -117,7 +117,7 @@ impl ByEveryPath<'_> {
             }
             _ => {}
         }
-        let python = path.ends_with(".py");
+        let python = self.0.is_python(path);
         // A star never gives a default export, nor a CommonJS module as a whole.
         if !python && matches!(name, "default" | WHOLE_EXPORT) {
             return none(false);

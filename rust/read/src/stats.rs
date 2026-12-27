@@ -181,9 +181,24 @@ pub fn resolved_strategy(
     if asked != TYPE_BASED || fell_back.is_empty() {
         return Ok(asked.to_string());
     }
+    // Every read asks this, so it reads only the code of the languages a tool may have resolved: with
+    // none, a look at every edge of the layer would find nothing. An older build's note is prose that
+    // may join several languages' parts, so it rules no language out.
+    let by_name: Vec<&str> = if strategy_note.is_some_and(|note| note.starts_with('[')) {
+        fell_back
+            .iter()
+            .flat_map(|part| notes::languages_by_name(part))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let any_type_based: bool = db.query_row(
-        "SELECT EXISTS (SELECT 1 FROM edges WHERE layer = ? AND call_state IS NOT NULL AND strategy = 'type-based')",
-        [layer],
+        "SELECT EXISTS (SELECT 1 FROM files f
+            CROSS JOIN symbols s ON s.layer = f.layer AND s.path = f.path
+            CROSS JOIN edges e ON e.src_id = s.id
+          WHERE f.layer = ? AND f.lang NOT IN (SELECT value FROM json_each(?))
+            AND e.call_state IS NOT NULL AND e.strategy = 'type-based')",
+        rusqlite::params![layer, serde_json::json!(by_name).to_string()],
         |row| row.get(0),
     )?;
     let tool_fell_back = fell_back
@@ -208,21 +223,27 @@ mod tests {
     use super::{resolved_strategy, sort_counts};
     use rusqlite::Connection;
 
-    /// A layer with one call resolved by each strategy in `strategies`.
-    fn layer_with(strategies: &[&str]) -> Connection {
+    /// A layer with one file for each language of `calls`, holding a call resolved by its strategy.
+    fn layer_with(calls: &[(&str, &str)]) -> Connection {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch("CREATE TABLE edges (layer TEXT, call_state TEXT, strategy TEXT);")
-            .unwrap();
-        for strategy in strategies {
+        db.execute_batch(
+            "CREATE TABLE files (layer TEXT, path TEXT, lang TEXT);
+             CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT);
+             CREATE TABLE edges (layer TEXT, src_id INTEGER, call_state TEXT, strategy TEXT);",
+        )
+        .unwrap();
+        for (id, (lang, strategy)) in (1_i64..).zip(calls) {
+            db.execute("INSERT INTO files VALUES ('base', ?1, ?1)", [lang])
+                .unwrap();
+            db.execute("INSERT INTO symbols VALUES (?1, 'base', ?2)", (id, lang))
+                .unwrap();
+            // A reference that is no call says nothing of how calls were resolved.
             db.execute(
-                "INSERT INTO edges VALUES ('base', 'unresolved', ?)",
-                [strategy],
+                "INSERT INTO edges VALUES ('base', ?1, 'unresolved', ?2), ('base', ?1, NULL, 'type-based')",
+                (id, strategy),
             )
             .unwrap();
         }
-        // A reference that is no call says nothing of how calls were resolved.
-        db.execute("INSERT INTO edges VALUES ('base', NULL, 'type-based')", [])
-            .unwrap();
         db
     }
 
@@ -237,7 +258,7 @@ mod tests {
 
     #[test]
     fn a_type_based_layer_whose_every_language_fell_back_says_name_based() {
-        let db = layer_with(&["name-based", "name-based"]);
+        let db = layer_with(&[("typescript", "name-based"), ("python", "name-based")]);
         let note = note(&[BASH, TS_FELL_BACK, PY_FELL_BACK]);
         assert_eq!(
             resolved_strategy(&db, "base", "type-based", Some(&note)).unwrap(),
@@ -247,7 +268,7 @@ mod tests {
 
     #[test]
     fn a_type_based_layer_where_only_some_languages_reached_their_tool_says_mixed() {
-        let db = layer_with(&["type-based", "name-based"]);
+        let db = layer_with(&[("python", "type-based"), ("typescript", "name-based")]);
         let note = note(&[
             TS_FELL_BACK,
             "python: the user's own Pyrefly, so type-based resolution",
@@ -259,8 +280,23 @@ mod tests {
     }
 
     #[test]
+    fn a_note_on_some_files_or_in_an_older_builds_prose_rules_no_language_out() {
+        let db = layer_with(&[("python", "type-based"), ("typescript", "name-based")]);
+        let scripts = "python: 1 script with no .py ending, such as serve, is beside a module of the same name, so name-based resolution";
+        for stored in [
+            note(&[scripts, TS_FELL_BACK]),
+            format!("python: Pyrefly said (x); {TS_FELL_BACK}"),
+        ] {
+            assert_eq!(
+                resolved_strategy(&db, "base", "type-based", Some(&stored)).unwrap(),
+                "mixed"
+            );
+        }
+    }
+
+    #[test]
     fn a_layer_whose_tools_all_ran_says_type_based_and_a_name_based_one_says_name_based() {
-        let db = layer_with(&["type-based", "name-based"]);
+        let db = layer_with(&[("python", "type-based"), ("typescript", "name-based")]);
         assert_eq!(
             resolved_strategy(&db, "base", "type-based", None).unwrap(),
             "type-based"
@@ -272,7 +308,13 @@ mod tests {
             "type-based"
         );
         assert_eq!(
-            resolved_strategy(&layer_with(&["name-based"]), "base", "name-based", None).unwrap(),
+            resolved_strategy(
+                &layer_with(&[("bash", "name-based")]),
+                "base",
+                "name-based",
+                None
+            )
+            .unwrap(),
             "name-based"
         );
     }

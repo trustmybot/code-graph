@@ -1021,9 +1021,8 @@ impl<'t> Py<'t> {
                     Some(b) => return Some((b.clone(), scope)),
                     None => {}
                 }
-                if !class_scope {
-                    crossed = true;
-                }
+                // A class's names are seen in its own body alone, not in a class or a def inside it.
+                crossed = true;
             }
             // A class's type parameters are seen in its bases and in its methods, unlike its names.
             if own_scope && (class_scope || !outside) && has_type_parameter(scope, name, self.src) {

@@ -3,6 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::LazyLock;
 
+use crate::contract::JavaName;
+
 /// The text of src/languages/java/builtins.ts.
 const SOURCE: &str = include_str!("../../../../src/languages/java/builtins.ts");
 
@@ -12,6 +14,19 @@ pub struct Inherited {
     pub methods: Vec<String>,
     pub types: Vec<String>,
     pub fields: Vec<String>,
+}
+
+impl Inherited {
+    /// Whether it holds a member of the name that `is`, what the name is by where it stands, may mean.
+    pub fn has(&self, name: &str, is: JavaName) -> bool {
+        let kinds: &[&Vec<String>] = match is {
+            JavaName::Value => &[&self.types, &self.fields],
+            JavaName::Constant => &[&self.fields],
+            JavaName::Type => &[&self.types],
+            JavaName::Method => &[&self.methods],
+        };
+        kinds.iter().any(|names| names.iter().any(|n| n == name))
+    }
 }
 
 /// The lists of builtins.ts: `JAVA_LANG_TYPES`, and `INHERITED` by kind of declaration.

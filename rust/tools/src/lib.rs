@@ -18,6 +18,7 @@ pub mod marked;
 pub mod pyrefly;
 pub mod pytest_fixtures;
 pub mod python_env;
+pub(crate) mod python_ignored;
 pub mod python_init;
 pub mod python_own;
 pub mod python_scripts;

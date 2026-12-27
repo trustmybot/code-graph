@@ -78,7 +78,7 @@ const GO = [
   "func (c *Cart) Fire() bool { return c.OnChange(1) }", // 54
   "", // 55
   "func local(p struct{ S int }) {", // 56: a struct in a signature, no field
-  "\ttype Local struct{ In int }", // 57: a type inside a function, no type node, no field
+  "\ttype Local struct{ In int }", // 57: a type inside a function, a type node with no field
   "\t_ = Local{}", // 58
   "}", // 59
   "",

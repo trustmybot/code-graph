@@ -73,13 +73,22 @@ function writeLayer(db: Database, layer: string, set: { strategy_note?: string |
   db.run("DROP TABLE copied");
 }
 
-/** A copy of the base layer's call edges under `layer`, each resolved by `strategy`, the first by `first`. */
-function writeCalls(db: Database, layer: string, strategy: string, first: string): void {
-  db.run("CREATE TEMP TABLE copied AS SELECT * FROM edges WHERE layer = ? AND call_state IS NOT NULL ORDER BY rowid", [BASE_LAYER]);
-  db.run("UPDATE copied SET layer = ?, strategy = ?", [layer, strategy]);
-  db.run("UPDATE copied SET strategy = ? WHERE rowid = (SELECT min(rowid) FROM copied)", [first]);
-  db.run("INSERT INTO edges SELECT * FROM copied");
+/** The base layer's rows of `table` that `where` picks, copied with the columns in `set` written in. */
+function copyRows(db: Database, table: string, where: string, set: Record<string, string | number | null>): void {
+  db.run(`CREATE TEMP TABLE copied AS SELECT * FROM ${table} WHERE layer = ? AND ${where}`, [BASE_LAYER]);
+  for (const [column, value] of Object.entries(set)) db.run(`UPDATE copied SET ${column} = ?`, [value]);
+  db.run(`INSERT INTO ${table} SELECT * FROM copied`);
   db.run("DROP TABLE copied");
+}
+
+/** The calls of the base layer under `layer`, resolved by name; with `typed`, one more, resolved by the tool of that language in a file of it. */
+function writeCalls(db: Database, layer: string, typed?: string): void {
+  copyRows(db, "edges", "call_state IS NOT NULL", { layer, strategy: "name-based" });
+  if (typed === undefined) return;
+  copyRows(db, "files", "path = 'src/lib.rs'", { layer, path: `typed/${typed}`, lang: typed });
+  copyRows(db, "symbols", "id = (SELECT min(src_id) FROM edges WHERE call_state IS NOT NULL)", { layer, path: `typed/${typed}`, id: null });
+  const { id } = db.query("SELECT id FROM symbols WHERE layer = ?").get(layer) as { id: number };
+  copyRows(db, "edges", "rowid = (SELECT min(rowid) FROM edges WHERE call_state IS NOT NULL)", { layer, src_id: id, strategy: "type-based" });
 }
 
 const RUST_FELL_BACK = "rust: rust-analyzer cannot run (it exited 1), so name-based resolution";
@@ -113,11 +122,11 @@ beforeAll(async () => {
     writeLayer(db, "bad-not-read", { not_read: "not json" });
     // Asked to be type-based: every language fell back, or only some did.
     writeLayer(db, "fell-back", { strategy_note: JSON.stringify(["bash: no language tool, so name-based resolution", RUST_FELL_BACK]), actionable_note: JSON.stringify([RUST_FELL_BACK]) });
-    writeCalls(db, "fell-back", "name-based", "name-based");
+    writeCalls(db, "fell-back");
     writeLayer(db, "some-fell-back", { strategy_note: JSON.stringify([RUST_FELL_BACK, "python: the user's own Pyrefly 1.5.3 at /bin/pyrefly (ty not found), so type-based resolution"]), actionable_note: JSON.stringify([RUST_FELL_BACK]) });
-    writeCalls(db, "some-fell-back", "name-based", "type-based");
+    writeCalls(db, "some-fell-back", "python");
     writeLayer(db, "no-tool", { strategy_note: JSON.stringify(["bash: no language tool, so name-based resolution"]) });
-    writeCalls(db, "no-tool", "name-based", "type-based");
+    writeCalls(db, "no-tool", "rust");
   } finally {
     db.close();
   }

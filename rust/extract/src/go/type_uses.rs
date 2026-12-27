@@ -4,9 +4,9 @@
 //! lives: neither is a use.
 use tree_sitter::Node;
 
-use super::{Go, exported_name, field_children, named, top_around};
-use crate::contract::{ExtractedEdge, PACKAGE_NAME, TYPE_USE};
-use crate::tree16::{ancestors, descendants_of_type, start_line};
+use super::{Go, exported_name, field_children, in_function, named, top_around};
+use crate::contract::{ExtractedEdge, PACKAGE_NAME, PACKAGE_UNPROVEN, TYPE_USE};
+use crate::tree16::{ancestors, descendants_of_type, start, start_line};
 
 /// Whether a type's name is one a declaration writes, a part of a longer name, or what a
 /// conversion calls, `Pair` in `Pair[Row](x)`.
@@ -91,53 +91,59 @@ impl Go<'_> {
             return;
         }
         let (name, qualifier) = (self.text(at), package.map(|p| self.text(p)));
-        let owner = if scope == 0 {
-            self.declaring.unwrap_or(0)
-        } else {
-            scope
-        };
-        let target = self
-            .types
-            .get(&name)
-            .copied()
-            .filter(|_| qualifier.is_none());
-        let asked = match &qualifier {
-            Some(package) => exported_name(&name) == 1 && !self.declares(package),
-            None => !self.declares(&name) && !(self.dot_import && exported_name(&name) == 1),
-        };
-        let key = (owner, name.clone(), qualifier.clone());
-        if !(target.is_some() || asked) || self.typed.contains(&key) {
-            return;
-        }
+        let owner = self.declaring.unwrap_or(scope);
         let first = qualifier.as_ref().unwrap_or(&name);
         let top = top_around(node);
         let in_receiver = top.kind() == "method_declaration"
             && top
                 .child_by_field_name("receiver")
                 .is_some_and(|r| r.byte_range().contains(&node.start_byte()));
-        if in_receiver || top.has_error() || self.is_hidden(node, first) {
+        if in_receiver || top.has_error() || self.is_parameter(node, first) {
             return;
         }
-        self.typed.insert(key);
+        let of_package = match &qualifier {
+            Some(package) => exported_name(&name) == 1 && !self.declares(package),
+            None => !(self.dot_import && exported_name(&name) == 1),
+        };
+        let (target, bound) = if let Some(near) = self.bound_at(node, first) {
+            // The type the function around it declares; any other binding is no type of the repo.
+            let near = near.of_type.filter(|_| qualifier.is_none());
+            match near.and_then(|spec| self.declared.get(&spec)) {
+                Some(&near) => (Some(near), None),
+                None => return,
+            }
+        } else if in_function(node) && self.bound_around(node, first) {
+            (None, Some(PACKAGE_UNPROVEN))
+        } else if let Some(&own) = self.types.get(&name).filter(|_| qualifier.is_none()) {
+            (Some(own), None)
+        } else if of_package && (qualifier.is_some() || !self.declares(&name)) {
+            (None, Some(PACKAGE_NAME))
+        } else {
+            (None, Some(PACKAGE_UNPROVEN))
+        };
+        if !self
+            .typed
+            .insert((owner, name.clone(), qualifier.clone(), target, bound))
+        {
+            return;
+        }
         self.type_uses.push(ExtractedEdge {
             src: owner,
             kind: TYPE_USE.to_string(),
             dst_name: name,
             line: start_line(at),
             hint: qualifier,
-            bound: target.is_none().then(|| PACKAGE_NAME.to_string()),
+            bound: bound.map(str::to_string),
+            pos: Some(start(at)),
             target,
             ..Default::default()
         });
     }
 
-    /// Whether `name`, the first of a type's written at `node`, is a type parameter's, or in a
-    /// function's body one the package-level declaration around it binds: a parameter's scope is
-    /// the body, so it hides no type of the signature ("Declarations and scope").
-    fn is_hidden(&mut self, node: Node<'_>, name: &str) -> bool {
-        let mut in_body = false;
-        for at in ancestors(node) {
-            in_body |= at.kind() == "block";
+    /// Whether `name`, the first of a type's written at `node`, is a type parameter's of a declaration
+    /// around it ("Type parameter declarations").
+    fn is_parameter(&self, node: Node<'_>, name: &str) -> bool {
+        ancestors(node).any(|at| {
             let parameters = at.child_by_field_name("type_parameters");
             let is_parameter = parameters.is_some_and(|list| {
                 let mut declared = named(list).into_iter();
@@ -157,10 +163,7 @@ impl Go<'_> {
                     names.any(|n| self.text(n) == name)
                 })
             });
-            if is_parameter || of_receiver {
-                return true;
-            }
-        }
-        in_body && self.bound_around(node, name)
+            is_parameter || of_receiver
+        })
     }
 }

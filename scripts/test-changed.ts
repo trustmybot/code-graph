@@ -19,9 +19,9 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
-const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts"];
+const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts", "python-constructions"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
-const JAVA_TOOL = ["java-tool", "java-may-edges"];
+const JAVA_TOOL = ["java-tool", "java-may-edges", "java-type-uses", "java-cross-file-reads"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
 /** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
@@ -79,7 +79,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/python/passed_sql": ["sql-call-site", "native/python"],
   "rust/extract/src/python/reads": ["value-references", "native/python"],
   "rust/extract/src/python/scopes": ["local-class-scope", "python-bindings", "python-possible-bindings", "python-annotations", "python-holder-defaults", "python-nested", "native/python", "dead-languages"],
-  "rust/extract/src/rust": ["rust-type-uses", "rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks"],
+  "rust/extract/src/rust": ["rust-type-uses", "rust-type-sources", "rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks"],
   "rust/extract/src/rust/macro_calls": ["rust-macro-calls", "rust-value-reads", "rust-tool", "native/rust-language"],
   "rust/extract/src/rust/paths": ["rust-type-uses", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust", "native/rust-language", "rust-test-marks"],
   "rust/extract/src/rust/reads": ["rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language"],
@@ -143,11 +143,11 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/resolve/src/import_config": [...RESOLVE, "typescript/missed-uses"],
   "rust/resolve/src/json": [...RESOLVE, "deep-files"],
   "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
-  "rust/resolve/src/resolver": [...RESOLVE, "typescript/namespace-reexports", "type-uses", "rust-type-uses", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages"],
+  "rust/resolve/src/resolver": [...RESOLVE, "typescript/namespace-reexports", "type-uses", "rust-type-uses", "rust-type-sources", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages"],
   "rust/resolve/src/resolver/c_types": ["c-type-uses"],
   "rust/resolve/src/resolver/java": ["java-type-uses", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls"],
   "rust/resolve/src/resolver/python_types": ["python-type-uses"],
-  "rust/resolve/src/rust_modules": ["rust-type-uses", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks"],
+  "rust/resolve/src/rust_modules": ["rust-type-uses", "rust-type-sources", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
   "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run", "native/language-tools"],
@@ -159,12 +159,13 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/pyrefly": PYTHON_TOOL,
   "rust/tools/src/pytest_fixtures": ["native/python-fixtures"],
   "rust/tools/src/python": PYTHON_TOOL,
+  "rust/tools/src/python_ignored": ["python-ignored-packages", "native/ty-tool"],
   "rust/tools/src/python_types": [...PYTHON_TOOL, "native/python-tool-choice"],
   "rust/tools/src/quoted": ["tool-error-notes"],
   "rust/tools/src/room": ["cli/diff"],
   "rust/tools/src/running": ["cli/diff-interrupt", "helper-failures", "native/typescript-tools", "native/go-tools", "native/java-tools", "native/rust-tools", "pyrefly-tool"],
   "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates", "rust-vendored-crates"],
-  "rust/tools/src/ty": ["native/ty-tool", "python-scripts"],
+  "rust/tools/src/ty": ["native/ty-tool", "python-scripts", "python-constructions"],
   "rust/tools/src/typescript": ["native/typescript-tools", ...COMPILER_FAILURES],
 
   "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],
@@ -306,6 +307,7 @@ export const SECONDS: Readonly<Record<string, number>> = {
   "unit/dynamic-imports": 5,
   "unit/rust-may-edges": 5,
   "unit/rust-tool-proofs": 5,
+  "unit/rust-type-sources": 5,
   "unit/rust-type-uses": 5,
   "lint/test-changed": 4,
   "unit/dead-interfaces": 4,

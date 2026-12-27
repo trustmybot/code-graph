@@ -14,8 +14,8 @@ use tree_sitter::Node;
 
 use crate::collector::Collector;
 use crate::contract::{
-    ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction, JavaFacts, JavaName, JavaUse,
-    TYPE_USE, labels,
+    ExternalLookup, ExtractedEdge, ExtractedSymbol, Extraction, JavaFacts, JavaName, JavaScope,
+    JavaUse, TYPE_USE, labels,
 };
 use crate::js::trim;
 use crate::kit::{member_hint, slash_file_row};
@@ -24,7 +24,7 @@ use crate::tree16::{
     named, normalized_hash_with, signature_of, start, start_line,
 };
 use builtins::{BUILTINS, JAVA_LANG_TYPES};
-use type_uses::type_use_at;
+use type_uses::{Named, kept, last_name, members_declared, type_use_at};
 
 /// The grammar's node types for a comment.
 const JAVA_COMMENTS: &[&str] = &["line_comment", "block_comment"];
@@ -102,9 +102,8 @@ const VARIABLE_LISTS: &[&str] = &[
 const FIELD_DECLARATIONS: &[&str] = &["field_declaration", "constant_declaration"];
 
 /// The nodes an identifier child of which is no expression name (6.5.6.1): a part of a qualified name,
-/// a label, a parameter with no type, a pattern's variable, a type parameter. A `case` label's name is
-/// an enum constant of the selector's type when that is an enum (14.11.1), which no rule here proves;
-/// `x++` writes what it names.
+/// a label, a parameter with no type, a pattern's variable, a type parameter; `x++` writes what it
+/// names.
 const NO_VALUE_HOLDERS: &[&str] = &[
     "scoped_identifier",
     "labeled_statement",
@@ -115,7 +114,6 @@ const NO_VALUE_HOLDERS: &[&str] = &[
     "type_pattern",
     "type_parameter",
     "receiver_parameter",
-    "switch_label",
     "update_expression",
     "ERROR",
 ];
@@ -139,6 +137,7 @@ pub fn extract_java(rel_path: &str, text: &str) -> Result<Extraction, String> {
         types: HashMap::new(),
         callables: HashMap::new(),
         fields: HashMap::new(),
+        field_nodes: HashMap::new(),
         pending: Vec::new(),
         uses: Vec::new(),
         type_uses: Vec::new(),
@@ -215,6 +214,27 @@ fn has_modifier(decl: Node<'_>, word: &str) -> bool {
     named(decl)
         .into_iter()
         .any(|c| c.kind() == "modifiers" && tree16::children(c).iter().any(|m| m.kind() == word))
+}
+
+/// Who may use a declaration, by its modifiers (6.6.1).
+fn access_of(decl: Node<'_>) -> JavaFacts {
+    let public = Java::exported_decl(decl);
+    JavaFacts {
+        public: public.then_some(1),
+        protected: (!public && has_modifier(decl, "protected")).then_some(1),
+        private: has_modifier(decl, "private").then_some(1),
+        ..Default::default()
+    }
+}
+
+/// Whether a type declaration is a static member of a type (8.5.1, 9.5): one that says so, any but a
+/// class, and any in an interface.
+fn is_static_member(decl: Node<'_>) -> bool {
+    let holder = decl.parent().map_or("", |p| p.kind());
+    MEMBER_BODIES.contains(&holder)
+        && (decl.kind() != "class_declaration"
+            || PUBLIC_BODIES.contains(&holder)
+            || has_modifier(decl, "static"))
 }
 
 /// The simple name a type is written by, `T` in `T` or `T<A>`.
@@ -352,7 +372,8 @@ struct Imports {
     /// The canonical name of the type each single static import names a member of, by the member's
     /// name; None for a name two of them import from two types (7.5.3).
     static_types: HashMap<String, Option<String>>,
-    static_on_demand: bool,
+    /// The canonical name of each type whose static members are imported on demand (7.5.4).
+    static_on_demand: Vec<String>,
 }
 
 fn imports_of(root: Node<'_>, src: &Source16) -> Imports {
@@ -363,7 +384,7 @@ fn imports_of(root: Node<'_>, src: &Source16) -> Imports {
         package: (!root.has_error()).then(String::new),
         statics: HashSet::new(),
         static_types: HashMap::new(),
-        static_on_demand: false,
+        static_on_demand: Vec::new(),
     };
     // A qualified name as written, less the blanks and comments it may hold.
     let written = |n: Node<'_>| {
@@ -397,10 +418,12 @@ fn imports_of(root: Node<'_>, src: &Source16) -> Imports {
             trim(text.rsplit('.').next().unwrap_or("")).to_string()
         });
         if on_demand {
-            out.static_on_demand |= is_static;
-            if !is_static {
-                out.on_demand.extend(path.map(written));
-            }
+            let holders = if is_static {
+                &mut out.static_on_demand
+            } else {
+                &mut out.on_demand
+            };
+            holders.extend(path.map(written));
         } else if let Some(last) = last.filter(|l| !l.is_empty()) {
             if is_static {
                 let member = path.map(written).unwrap_or_default();
@@ -509,6 +532,22 @@ fn variables_of(root: Node<'_>, src: &Source16, fields: bool) -> HashSet<String>
     names
 }
 
+/// The class instance creation whose anonymous class `body` is (15.9.5), and the type it names, when it
+/// is written with no object before its `new`, whose member type it would name.
+fn created_by(body: Node<'_>) -> Option<Node<'_>> {
+    let creation = body
+        .parent()
+        .filter(|p| p.kind() == "object_creation_expression")?;
+    creation.child(0).filter(|first| first.kind() == "new")?;
+    creation.child_by_field_name("type")
+}
+
+/// Whether a type is the body of an enum constant, a class below the enum around it (8.9.1), from which
+/// it inherits: what that enum has is found in the enum itself, the next type around.
+fn is_enum_constants_body(body: Node<'_>) -> bool {
+    body.parent().is_some_and(|p| p.kind() == "enum_constant")
+}
+
 /// What a lookup of a type's name gives: a type of the file, `java.lang`'s, or nothing proven.
 enum Found {
     Decl(usize),
@@ -577,6 +616,8 @@ struct Java<'a, 't> {
     /// The fields each type declaration declares, by its index into `decls` and their name: each
     /// one's symbol, and whether it is a constant, `static final` (8.3.1.1, 8.9.3, 9.3).
     fields: HashMap<usize, HashMap<String, Vec<(usize, bool)>>>,
+    /// The declaration of each of those fields, by its symbol.
+    field_nodes: HashMap<usize, Node<'t>>,
     /// The calls, each with the node it belongs to and the innermost type around it.
     pending: Vec<(Node<'t>, usize, Option<usize>)>,
     /// The names read as values, the member accesses and the method references, each as a call is.
@@ -594,8 +635,10 @@ struct Lookup<'j, 'a, 't> {
     locals: RefCell<HashMap<usize, Rc<HashSet<String>>>>,
     hiding: HashSet<String>,
     top_types: HashMap<String, usize>,
-    /// The member types of the file, each named through the type it is declared in.
-    member_types: HashSet<String>,
+    /// The member types each type of the file itself declares.
+    declared: type_uses::Members,
+    /// The place in `JavaFacts::anonymous` of each anonymous class that a creation writes.
+    anonymous: HashMap<usize, usize>,
     /// What `members_of` found, by type.
     members: RefCell<HashMap<usize, Option<Rc<Members>>>>,
 }
@@ -651,7 +694,7 @@ impl<'a, 't> Java<'a, 't> {
     fn field_of(
         &mut self,
         name: &str,
-        node: Node<'_>,
+        node: Node<'t>,
         owner_type: Option<Node<'_>>,
         container: usize,
         exported: bool,
@@ -670,6 +713,7 @@ impl<'a, 't> Java<'a, 't> {
                     exported,
                     None,
                 );
+                self.field_nodes.insert(field, node);
                 let named = self.fields.entry(index).or_default();
                 named
                     .entry(name.to_string())
@@ -900,7 +944,6 @@ impl<'a, 't> Java<'a, 't> {
     fn calls(&mut self, root: Node<'t>) {
         let mut hiding = HashSet::new();
         let mut top_types = HashMap::new();
-        let mut member_types = HashSet::new();
         // `types` in the order the declarations were visited, as the TypeScript Map holds them.
         for (index, t) in self
             .decls
@@ -915,9 +958,7 @@ impl<'a, 't> Java<'a, 't> {
                 Place::Top => {
                     top_types.insert(t.name.clone(), index);
                 }
-                Place::Member(_) => {
-                    member_types.insert(t.name.clone());
-                }
+                Place::Member(_) => {}
             }
         }
         for p in descendants_of_type(root, &["type_parameter"]) {
@@ -928,6 +969,7 @@ impl<'a, 't> Java<'a, 't> {
                 hiding.insert(self.text(name));
             }
         }
+        let anonymous = self.decls.iter().enumerate();
         let lookup = Lookup {
             java: self,
             imports: imports_of(root, self.src),
@@ -935,7 +977,12 @@ impl<'a, 't> Java<'a, 't> {
             locals: RefCell::default(),
             hiding,
             top_types,
-            member_types,
+            declared: members_declared(self),
+            anonymous: anonymous
+                .filter(|(_, t)| t.kind.is_none() && !is_enum_constants_body(t.node))
+                .enumerate()
+                .map(|(place, (index, _))| (index, place))
+                .collect(),
             members: RefCell::default(),
         };
         let mut edges = Vec::new();
@@ -968,7 +1015,12 @@ impl<'a, 't> Java<'a, 't> {
                 continue;
             };
             let pos = start(found.name);
-            let (key, java) = found.elsewhere.unzip();
+            let (key, java) = if found.kind == FIELD_READ {
+                kept(found.target, found.elsewhere)
+            } else {
+                let (key, java) = found.elsewhere.unzip();
+                (key, java.map(Box::new))
+            };
             // A reference no rule proves is a use of its own, by where it is written.
             let once = found.target.ok_or(pos);
             if read.insert((scope, found.kind, once)) {
@@ -982,7 +1034,7 @@ impl<'a, 't> Java<'a, 't> {
                     pos: Some(pos),
                     target: found.target,
                     key,
-                    java: java.map(Box::new),
+                    java,
                     ..Default::default()
                 });
             }
@@ -1106,7 +1158,7 @@ impl<'t> Lookup<'_, '_, 't> {
     }
 
     /// The type each type of the file extends or implements (8.1.4, 8.1.5, 9.1.3), once for each: one
-    /// of the file by its row, any other by how the file names it (`type_name_elsewhere`).
+    /// of the file by its row, any other by how the file names it.
     fn types_above(&self) -> Vec<ExtractedEdge> {
         let mut out = Vec::new();
         for decl in self.java.decls.iter().filter(|d| d.kind.is_some()) {
@@ -1119,23 +1171,20 @@ impl<'t> Lookup<'_, '_, 't> {
                 if !seen.insert(written.clone()) {
                     continue;
                 }
-                let target = self.type_of_file(&name, decl.outer);
-                let elsewhere = match target {
-                    Some(_) => None,
-                    None => self.type_name_elsewhere(&name, decl.outer),
+                let (target, elsewhere) = match self.type_above(&name, decl.outer) {
+                    Some(Named::Decl(t)) => (Some(t), None),
+                    Some(Named::Elsewhere(elsewhere)) => (None, Some(elsewhere)),
+                    None => (None, None),
                 };
-                if target.is_none() && elsewhere.is_none() {
-                    continue;
-                }
-                let (key, java) = elsewhere.unzip();
+                let (key, java) = kept(target, elsewhere);
                 out.push(ExtractedEdge {
                     src: decl.symbol,
                     kind: TYPE_USE.to_string(),
                     dst_name: name.last().cloned().unwrap_or_default(),
                     line: start_line(sup),
                     key,
-                    java: java.map(Box::new),
-                    pos: Some(start(sup)),
+                    java,
+                    pos: Some(start(target.map_or_else(|| last_name(sup), |_| sup))),
                     target: target.map(|t| self.decl(t).symbol),
                     heritage: Some(1),
                     ..Default::default()
@@ -1160,23 +1209,23 @@ impl<'t> Lookup<'_, '_, 't> {
         Some(at)
     }
 
-    /// How the file names the type of another file that a supertype written by its parts means where
-    /// `from` is the innermost type around it (6.4.1, 6.5.5). None when a type around it may have a
-    /// member type of the first name, or the file declares the name itself.
-    fn type_name_elsewhere(&self, name: &[String], from: Option<usize>) -> Option<Elsewhere> {
-        let first = name.first()?;
-        for t in iter::successors(from, |&t| self.decl(t).outer) {
-            if self.is_broken(t) || self.members_of(t, &[])?.types.contains_key(first) {
-                return None;
-            }
+    /// The type a supertype written by its parts means where `from` is the innermost type around it.
+    fn type_above(&self, name: &[String], from: Option<usize>) -> Option<Named> {
+        match self.type_of_file(name, from) {
+            Some(t) => Some(Named::Decl(t)),
+            None => self.type_used(name, JavaName::Type, from),
         }
-        self.elsewhere(name, JavaName::Type, Vec::new())
     }
 
     /// How the file names the type of another file that `name`, by its parts, means, once no type
-    /// around it but those of the rows `within` may have a member of the first: a type in scope, or,
+    /// around it but those `within` may have a member of the first: a type in scope, or,
     /// when none has the first name, a type of the package the names before it name (6.5.2, 6.5.4).
-    fn elsewhere(&self, name: &[String], is: JavaName, within: Vec<usize>) -> Option<Elsewhere> {
+    fn elsewhere(
+        &self,
+        name: &[String],
+        is: JavaName,
+        within: Vec<JavaScope>,
+    ) -> Option<Elsewhere> {
         let (first, members) = name.split_first()?;
         let (mut roots, imported) = self.roots_of(first)?;
         // Every file imports java.lang on demand (7.3): a type of it leaves one of another on-demand
@@ -1190,6 +1239,7 @@ impl<'t> Lookup<'_, '_, 't> {
             is,
             members: members.to_vec(),
             package: (!imported && !in_java_lang && !members.is_empty()).then_some(1),
+            java_lang: in_java_lang.then_some(1),
             within,
         };
         Some((roots, used))
@@ -1201,9 +1251,9 @@ impl<'t> Lookup<'_, '_, 't> {
     }
 
     /// The canonical names a type that no type around it holds may have under the simple name `name`,
-    /// in the order they are looked up (6.4.1), and whether an import of that one type gives it. None
-    /// when the file declares the name itself, a static import may give it, or the file's package is
-    /// not known.
+    /// in the order they are looked up (6.4.1), and whether an import of that one type gives it,
+    /// a static one among them (7.5.3). None when the file declares the name itself, two static imports
+    /// may give it, or the file's package is not known.
     fn roots_of(&self, name: &str) -> Option<(Vec<String>, bool)> {
         if self.hiding.contains(name) || self.top_types.contains_key(name) {
             return None;
@@ -1211,73 +1261,90 @@ impl<'t> Lookup<'_, '_, 't> {
         if let Some(imported) = self.imports.canonical.get(name) {
             return Some((vec![imported.clone()], true));
         }
-        if self.imports.statics.contains(name) {
-            return None;
+        // One of this name that its type does not declare is a field or a method: the resolver finds no
+        // type there, and goes no further.
+        if let Some(holder) = self.imports.static_types.get(name) {
+            return Some((vec![canonical_name(holder.as_ref()?, name)], true));
         }
         let roots = iter::once(self.imports.package.as_ref()?)
             .chain(&self.imports.on_demand)
+            .chain(&self.imports.static_on_demand)
             .map(|holder| canonical_name(holder, name))
             .collect();
         Some((roots, false))
     }
 
-    /// The rows of the types around `from`, itself included, that name a supertype, which may give
-    /// them a member named `name`. None when one of them has a member of the name, of the kinds `is`
-    /// says are nearer, by what this file and its kind show, or may have one a syntax error hides, and
-    /// in an anonymous class, whose supertype no row tells.
-    fn may_inherit(&self, name: &str, is: JavaName, from: Option<usize>) -> Option<Vec<usize>> {
-        let mut rows = Vec::new();
-        let mut at = from;
-        while let Some(t) = at {
+    /// The types around `from`, itself included, that have a supertype, which may give them a member
+    /// named `name`, out to the first that `holds` says declares it, or to the outermost. None when
+    /// `holds` does not know, when a syntax error may hide a member, and when the kind of one of them
+    /// gives it a member of the name that `is` says would be nearer.
+    fn scopes(
+        &self,
+        name: &str,
+        is: JavaName,
+        from: Option<usize>,
+        mut holds: impl FnMut(usize) -> Option<bool>,
+    ) -> Option<Vec<JavaScope>> {
+        let mut out = Vec::new();
+        for t in iter::successors(from, |&t| self.decl(t).outer) {
+            if holds(t)? {
+                break;
+            }
             let decl = self.decl(t);
-            let given = BUILTINS.inherited.get(decl.kind?);
-            let has_type = || {
-                given.is_some_and(|g| g.types.iter().any(|n| n == name))
-                    || self.member_types.contains(&format!("{}.{name}", decl.name))
-            };
-            let has = match is {
-                JavaName::Type => has_type(),
-                JavaName::Value => {
-                    let fields = self.java.fields.get(&t);
-                    has_type()
-                        || given.is_some_and(|g| g.fields.iter().any(|n| n == name))
-                        || fields.is_some_and(|f| f.contains_key(name))
-                }
-                JavaName::Method => {
-                    let declared = self.methods_by_name(t, name);
-                    self.method_in(t, name, &declared).is_some()
-                }
-            };
-            if has || self.is_broken(t) {
+            if self.is_broken(t) {
                 return None;
             }
-            if !supertypes_of(decl.node).is_empty() {
-                rows.push(decl.symbol);
+            if is_enum_constants_body(decl.node) {
+                continue;
             }
-            at = decl.outer;
+            // An anonymous class has what every class has (15.9.5).
+            let given = BUILTINS.inherited.get(decl.kind.unwrap_or("class"));
+            if given.is_some_and(|given| given.has(name, is)) {
+                return None;
+            }
+            if decl.kind.is_none() {
+                let anonymous = *self.anonymous.get(&t)?;
+                out.push(JavaScope::Anonymous { anonymous });
+            } else if !supertypes_of(decl.node).is_empty() {
+                out.push(JavaScope::Type(decl.symbol));
+            }
         }
-        Some(rows)
+        Some(out)
     }
 
-    /// How the file names the type of another file that `written`, what is before a `.` or a `::`,
-    /// means where `from` is the innermost type around it: its first name is no variable's, on the
-    /// proof `type_written` needs, and no type's of the file (6.4.2, 6.5.2).
+    /// How the file names the type that `written`, what is before a `.` or a `::`, means where `from`
+    /// is the innermost type around it, one of the file among them: its first name is no variable's of
+    /// the file (6.4.2, 6.5.2).
     fn type_elsewhere(&self, written: Node<'_>, from: Option<usize>) -> Option<Elsewhere> {
         let names = names_written(written, self.java.src)?;
-        let first = names.first()?;
-        if self.may_be_variable(first) {
+        if self.may_be_variable(names.first()?) {
             return None;
         }
-        let within = self.may_inherit(first, JavaName::Value, from)?;
-        self.elsewhere(&names, JavaName::Value, within)
+        match self.type_used(&names, JavaName::Value, from)? {
+            Named::Elsewhere(elsewhere) => Some(elsewhere),
+            Named::Decl(_) => None,
+        }
+    }
+
+    /// `type_elsewhere` for a call or a method reference, which the rules prove on a type of another
+    /// file alone.
+    fn holder_elsewhere(&self, written: Node<'_>, from: Option<usize>) -> Option<Elsewhere> {
+        let names = names_written(written, self.java.src)?;
+        let first = names.first()?;
+        let is_of_file = self.top_types.contains_key(first)
+            || iter::successors(from, |&t| self.decl(t).outer)
+                .any(|t| self.declared.get(&t).is_some_and(|d| d.contains_key(first)));
+        (!is_of_file).then(|| self.type_elsewhere(written, from))?
     }
 
     /// How the file names the type of another file that a class instance creation writes, `written`,
     /// where `from` is the innermost type around it (15.9.1, 6.5.5).
     fn created_elsewhere(&self, written: Node<'_>, from: Option<usize>) -> Option<Elsewhere> {
         let names = qualified_type_name(written, self.java.src)?;
-        let within = self.may_inherit(names.first()?, JavaName::Type, from)?;
-        self.elsewhere(&names, JavaName::Type, within)
+        match self.type_used(&names, JavaName::Type, from)? {
+            Named::Elsewhere(elsewhere) => Some(elsewhere),
+            Named::Decl(_) => None,
+        }
     }
 
     /// How the file names the type a single static import takes the method called by its simple name
@@ -1285,31 +1352,117 @@ impl<'t> Lookup<'_, '_, 't> {
     /// what an on-demand static import gives (6.4.1).
     fn method_elsewhere(&self, name: &str, from: Option<usize>) -> Option<Elsewhere> {
         let holder = self.imports.static_types.get(name)?.clone()?;
+        let within = self.scopes(name, JavaName::Method, from, |t| {
+            let declared = self.methods_by_name(t, name);
+            let has = match self.decl(t).kind {
+                Some(_) => self.method_in(t, name, &declared).is_some(),
+                None => !declared.is_empty(),
+            };
+            (!has).then_some(false)
+        })?;
         let used = JavaUse {
             name: name.to_string(),
             is: JavaName::Method,
-            within: self.may_inherit(name, JavaName::Method, from)?,
+            within,
             ..Default::default()
         };
         Some((vec![holder], used))
     }
 
-    /// How the file names the type a single static import takes `node`, a simple expression name,
-    /// from (7.5.3): no variable around it and no field of a type around it has the name (6.4.1).
-    fn static_elsewhere(&self, node: Node<'_>, from: Option<usize>) -> Option<Elsewhere> {
+    /// How the file names the constant that `node`, a simple expression name, may mean where `from` is
+    /// the innermost type around it (6.4.1, 6.5.6.1): one a type around it inherits, else that of the
+    /// nearest type around that declares one, else one a static import gives (7.5.3, 7.5.4). None when
+    /// no variable that is no field is proven not to have the name, and when nothing could give one.
+    fn constant_elsewhere(&self, node: Node<'_>, from: Option<usize>) -> Option<Elsewhere> {
         let name = self.text(node);
-        let holder = self.imports.static_types.get(&name)?.clone()?;
-        let within = self.may_inherit(&name, JavaName::Value, from)?;
+        let mut holder = None;
+        let within = self.scopes(&name, JavaName::Constant, from, |t| {
+            if self.decl(t).kind.is_none() {
+                return (!self.declares_a_field(t, &name)).then_some(false);
+            }
+            let fields = self.java.fields.get(&t);
+            if fields.is_none_or(|f| !f.contains_key(&name)) {
+                return Some(false);
+            }
+            self.constant_of(t, &name)?;
+            holder = Some(t);
+            Some(true)
+        })?;
         let outermost = iter::successors(from, |&t| self.decl(t).outer).last();
-        if outermost.is_some_and(|t| self.shadowed_in(t, node, &name)) {
+        if (holder.or(outermost)).is_some_and(|t| self.shadowed_in(t, node, &name)) {
+            return None;
+        }
+        let names = match holder {
+            Some(t) => vec![self.canonical_name_of(t)?],
+            None => match self.imports.static_types.get(&name) {
+                Some(single) => vec![single.clone()?],
+                None => Vec::new(),
+            },
+        };
+        let nothing_gives = names.is_empty() && within.is_empty();
+        if nothing_gives && self.imports.static_on_demand.is_empty() {
             return None;
         }
         let used = JavaUse {
             name,
+            is: JavaName::Constant,
             within,
             ..Default::default()
         };
-        Some((vec![holder], used))
+        Some((names, used))
+    }
+
+    /// Whether the body of an anonymous class declares a field by the name.
+    fn declares_a_field(&self, t: usize, name: &str) -> bool {
+        let fields = named(self.decl(t).node)
+            .into_iter()
+            .filter(|m| FIELD_DECLARATIONS.contains(&m.kind()));
+        fields
+            .flat_map(named)
+            .filter_map(|d| d.child_by_field_name("name"))
+            .any(|n| self.text(n) == name)
+    }
+
+    /// Whether a name before a `.` or a `::` is that of a type the file declares or imports. A field a
+    /// type around it inherits could have the name too, and is not looked for.
+    fn is_types_name(&self, node: Node<'_>) -> bool {
+        let name = self.text(node);
+        let qualifies = node.parent().is_some_and(|p| {
+            p.kind() == "method_reference" || p.child_by_field_name("object") == Some(node)
+        });
+        qualifies
+            && !self.variables.contains(&name)
+            && (self.top_types.contains_key(&name)
+                || self.imports.types.contains(&name)
+                || JAVA_LANG_TYPES.contains(name.as_str()))
+    }
+
+    /// Whether a simple expression name may be a constant that the language's tool finds though
+    /// `constant_elsewhere` does not: no variable that is no field has it in the same member of the
+    /// outermost type around, no type around declares a field of it that is no constant, and it is a
+    /// `case` label, whose name the selector's type may give (14.11.1), or something may give it: a type
+    /// around that has a supertype, or a static import.
+    fn may_be_a_constant(&self, node: Node<'_>, from: Option<usize>) -> bool {
+        let name = self.text(node);
+        if node.parent().is_some_and(|p| p.kind() == "switch_label") {
+            return true;
+        }
+        let around = || iter::successors(from, |&t| self.decl(t).outer);
+        let has_supertype = |t| {
+            let decl = self.decl(t);
+            decl.kind.is_none() || !supertypes_of(decl.node).is_empty()
+        };
+        let declared = around().find(|t| {
+            let fields = self.java.fields.get(t);
+            fields.is_some_and(|f| f.contains_key(&name))
+        });
+        (!self.imports.static_on_demand.is_empty()
+            || self.imports.statics.contains(&name)
+            || around().any(has_supertype))
+            && declared.is_none_or(|t| self.constant_of(t, &name).is_some())
+            && !around()
+                .last()
+                .is_some_and(|t| self.shadowed_in(t, node, &name))
     }
 
     /// What the file says of its symbols to names in other files: its package, whether each type is
@@ -1326,6 +1479,18 @@ impl<'t> Lookup<'_, '_, 't> {
             file.unsure = unsure.map(str::to_string).collect();
             file.unsure.sort();
         }
+        file.static_imports = self.imports.static_on_demand.clone();
+        let mut anonymous: Vec<(&usize, &usize)> = self.anonymous.iter().collect();
+        anonymous.sort_by_key(|(_, place)| **place);
+        file.anonymous = anonymous
+            .into_iter()
+            .map(|(&t, _)| {
+                let decl = self.decl(t);
+                created_by(decl.node).map_or_else(Elsewhere::default, |above| {
+                    self.canonical_supertype(above, decl.outer)
+                })
+            })
+            .collect();
         let mut out = vec![(0, file)];
         for (t, decl) in self.java.decls.iter().enumerate() {
             if decl.kind.is_none() {
@@ -1335,18 +1500,24 @@ impl<'t> Lookup<'_, '_, 't> {
             let broken = self.is_broken(t);
             let facts = JavaFacts {
                 broken: broken.then_some(1),
-                public: Java::exported_decl(decl.node).then_some(1),
+                is_static: is_static_member(decl.node).then_some(1),
                 supertypes: supertypes
                     .iter()
                     .map(|&sup| self.canonical_supertype(sup, decl.outer))
                     .collect(),
-                ..Default::default()
+                ..access_of(decl.node)
             };
             if facts != JavaFacts::default() {
                 out.push((decl.symbol, facts));
             }
             let fields = self.java.fields.get(&t).into_iter().flatten();
-            let constants = fields.filter_map(|(name, _)| self.constant_of(t, name));
+            let constants = fields.filter_map(|(name, _)| {
+                let facts = JavaFacts {
+                    through_type: Some(1),
+                    ..access_of(self.java.field_nodes[&self.constant_of(t, name)?])
+                };
+                Some((self.constant_of(t, name)?, facts))
+            });
             let mut methods: HashMap<String, Vec<usize>> = HashMap::new();
             let mut statics = HashSet::new();
             if supertypes.is_empty() && !broken {
@@ -1360,7 +1531,8 @@ impl<'t> Lookup<'_, '_, 't> {
             let methods = methods
                 .iter()
                 .filter_map(|(name, declared)| self.method_in(t, name, declared)?.target);
-            out.extend(constants.chain(methods).map(|member| {
+            out.extend(constants);
+            out.extend(methods.map(|member| {
                 let facts = JavaFacts {
                     through_type: Some(1),
                     is_static: statics.contains(&member).then_some(1),
@@ -1379,16 +1551,14 @@ impl<'t> Lookup<'_, '_, 't> {
         let Some(name) = qualified_type_name(sup, self.java.src) else {
             return Elsewhere::default();
         };
-        if let Some(t) = self.type_of_file(&name, from) {
-            let has_canonical_name = iter::successors(Some(t), |&t| self.decl(t).outer).all(|t| {
-                let place = place_of(self.decl(t).node);
-                matches!(place, Place::Top | Place::Member(_))
-            });
-            let package = self.imports.package.as_ref().filter(|_| has_canonical_name);
-            let names = package.map(|package| canonical_name(package, &self.decl(t).name));
-            return (names.into_iter().collect(), JavaUse::default());
+        match self.type_above(&name, from) {
+            Some(Named::Decl(t)) => {
+                let names = self.canonical_name_of(t);
+                (names.into_iter().collect(), JavaUse::default())
+            }
+            Some(Named::Elsewhere(elsewhere)) => elsewhere,
+            None => Elsewhere::default(),
         }
-        self.type_name_elsewhere(&name, from).unwrap_or_default()
     }
 
     /// The methods a type declares, each by its name, its symbol and its declaration.
@@ -1494,6 +1664,7 @@ impl<'t> Lookup<'_, '_, 't> {
                 // `T.m()`: a simple name that is no variable is a type (6.5.2); java.lang's type is external.
                 let mark = if object.kind() == "identifier"
                     && !self.may_be_variable(&object_text)
+                    && self.imports.static_on_demand.is_empty()
                     && matches!(self.type_named(&object_text, from, &[]), Found::Builtin)
                 {
                     Mark::builtin(&object_text)
@@ -1503,7 +1674,7 @@ impl<'t> Lookup<'_, '_, 't> {
                 // `T.super.m()` runs a method of the object, not one of the type `T` (15.12.1).
                 let through_super = tree16::children(call).iter().any(|c| c.kind() == "super");
                 let mark = mark.or_elsewhere(|| {
-                    (!through_super).then(|| self.type_elsewhere(object, from))?
+                    (!through_super).then(|| self.holder_elsewhere(object, from))?
                 });
                 Some((name, hint, mark))
             }
@@ -1568,7 +1739,7 @@ impl<'t> Lookup<'_, '_, 't> {
             return None;
         }
         let text = self.text(object);
-        if self.may_be_variable(&text) {
+        if self.may_be_variable(&text) || !self.imports.static_on_demand.is_empty() {
             return None;
         }
         match self.type_named(&text, from, &[]) {
@@ -1577,12 +1748,11 @@ impl<'t> Lookup<'_, '_, 't> {
         }
     }
 
-    /// Whether a variable of the file or a static import may have the name, whose meaning comes
-    /// before a type's (6.4.2).
+    /// Whether a variable of the file or a single static import may have the name, whose meaning comes
+    /// before a type's (6.4.2). An on-demand static import may give a variable of it too, which only
+    /// the resolver can tell.
     fn may_be_variable(&self, name: &str) -> bool {
-        self.variables.contains(name)
-            || self.imports.statics.contains(name)
-            || self.imports.static_on_demand
+        self.variables.contains(name) || self.imports.statics.contains(name)
     }
 
     /// The one constant a type itself declares by `name`; a field that is not `static final`, and one
@@ -1663,11 +1833,20 @@ impl<'t> Lookup<'_, '_, 't> {
     fn value_of(&self, node: Node<'t>, from: Option<usize>) -> Option<ValueUse<'t>> {
         match node.kind() {
             "identifier" => {
-                let target = self.constant_named(node, from);
+                if self.is_types_name(node) {
+                    return None;
+                }
+                // What a `case` label means depends on its selector's type (14.11.1), which no rule
+                // here proves.
+                let is_label = node.parent().is_some_and(|p| p.kind() == "switch_label");
+                let target = self.constant_named(node, from).filter(|_| !is_label);
                 let elsewhere = match target {
-                    Some(_) => None,
-                    None => Some(self.static_elsewhere(node, from)?),
+                    None if !is_label => self.constant_elsewhere(node, from),
+                    _ => None,
                 };
+                if target.is_none() && elsewhere.is_none() && !self.may_be_a_constant(node, from) {
+                    return None;
+                }
                 Some(ValueUse {
                     kind: FIELD_READ,
                     name: node,
@@ -1682,9 +1861,16 @@ impl<'t> Lookup<'_, '_, 't> {
                 if assigned(node) || name.kind() != "identifier" {
                     return None;
                 }
-                let (target, elsewhere) = match self.type_written(object, from) {
-                    Some(t) => (Some(self.constant_of(t, &self.text(name))?), None),
-                    None => (None, Some(self.type_elsewhere(object, from)?)),
+                let holder = self.type_written(object, from);
+                let field = self.text(name);
+                let target = holder.and_then(|t| self.constant_of(t, &field));
+                let fields = holder.and_then(|t| self.java.fields.get(&t));
+                if target.is_none() && fields.is_some_and(|f| f.contains_key(&field)) {
+                    return None;
+                }
+                let elsewhere = match target {
+                    Some(_) => None,
+                    None => self.type_elsewhere(object, from),
                 };
                 Some(ValueUse {
                     kind: FIELD_READ,
@@ -1706,7 +1892,7 @@ impl<'t> Lookup<'_, '_, 't> {
                 } else {
                     match self.type_written(object, from) {
                         Some(t) => (self.method_named(&method, Some(t), true), None),
-                        None => (Mark::default(), self.type_elsewhere(object, from)),
+                        None => (Mark::default(), self.holder_elsewhere(object, from)),
                     }
                 };
                 Some(ValueUse {
@@ -1764,8 +1950,13 @@ mod tests {
         assert!(makes_a_q_of_the_file(&holds, "T0"));
     }
 
+    /// Whether an edge is a name no rule of the language proves, kept for its tool alone.
+    fn is_for_the_tool(e: &ExtractedEdge) -> bool {
+        e.kind == FIELD_READ && e.target.is_none() && e.key.is_none()
+    }
+
     /// The value edges of a file, each as `source kind target`, in the order made; one with no proof
-    /// names what it reads after a `?`.
+    /// names what it reads after a `?`. One that only the language's tool may answer is left out.
     fn value_edges(text: &str) -> Vec<String> {
         let found = extract_java("A.java", text).expect("an extraction");
         let name = |row: usize| found.symbols[row].qualified_name.clone();
@@ -1773,6 +1964,7 @@ mod tests {
             .edges
             .iter()
             .filter(|e| e.kind == FIELD_READ || e.kind == VALUE_REFERENCE)
+            .filter(|e| !is_for_the_tool(e))
             .map(|e| {
                 let target = e.target.map_or(format!("?{}", e.dst_name), name);
                 format!("{} {} {target}", name(e.src), e.kind)
@@ -1822,12 +2014,16 @@ mod tests {
             "static { LIMIT = 3; }",
             "int f(int n) { switch (n) { case LIMIT: return 1; default: return 0; } }",
             "int f(A A) { return A.LIMIT; }",
-            "int f() { return new Object() { int g() { return LIMIT; } }.g(); }",
-            "class In extends Base { int g() { return LIMIT; } }",
         ] {
             let text = format!("class A {{\n  static final int LIMIT;\n  {body}\n}}\n");
             assert_eq!(value_edges(&text), [] as [&str; 0], "{body}");
         }
+        // The resolver knows what a class above, in another file or the language's own, has.
+        let text = "class A {\n  static final int LIMIT = 1;\n  int f() { return new Object() { int g() { return LIMIT; } }.g(); }\n  class In extends Base { int h() { return LIMIT; } }\n}\n";
+        assert_eq!(
+            value_edges(text),
+            ["g reads_field ?LIMIT", "A.In.h reads_field ?LIMIT"]
+        );
     }
 
     #[test]
@@ -1886,8 +2082,7 @@ mod tests {
                 format!("{} {}", name(e.src), e.target.map_or(written, name))
             })
             .collect();
-        // A type a static import may give, and one inside a class whose superclass may have a member
-        // of the name, are left out.
+        // A type inside a class whose superclass may have a member of the name keeps that class.
         assert_eq!(
             above,
             [
@@ -1895,7 +2090,9 @@ mod tests {
                 "A x.One",
                 "A a.b.Two y.Two package Two, In",
                 "A B.Part",
+                "A z.Of.Named",
                 "C a.b.Far y.Far",
+                "C.D a.b.Near y.Near",
             ]
         );
     }
@@ -1908,32 +2105,35 @@ mod tests {
             .edges
             .iter()
             .filter(|e| e.kind == FIELD_READ || e.kind == VALUE_REFERENCE)
+            .filter(|e| !is_for_the_tool(e))
             .filter_map(|e| {
                 let used = e.java.as_deref()?;
                 let names = e.key.clone().unwrap_or_default().join(" ");
-                let within = used
-                    .within
-                    .iter()
-                    .map(|&t| &found.symbols[t].qualified_name);
+                let within = used.within.iter().map(|&scope| match scope {
+                    JavaScope::Type(t) => found.symbols[t].qualified_name.clone(),
+                    JavaScope::Anonymous { anonymous } => format!("anonymous {anonymous}"),
+                });
                 Some(format!(
                     "{} {}{} of {names}, inside {}",
                     used.name,
                     used.members.join("."),
                     e.dst_name,
-                    within.cloned().collect::<Vec<_>>().join(" ")
+                    within.collect::<Vec<_>>().join(" ")
                 ))
             })
             .collect();
-        // The value `v` names no type, and the anonymous class may inherit what `One` means.
+        // The value `v` names no type, and `Two` may be a constant `A` inherits.
         assert_eq!(
             uses,
             [
                 "One K of x.One, inside A",
                 "Two InK of a.b.Two y.Two, inside A",
                 "Two In of a.b.Two y.Two, inside A",
+                "Two Two of , inside A",
                 "Integer MAX_VALUE of a.b.Integer, inside A",
                 "NAME NAME of z.Of, inside A",
                 "One m of x.One, inside A",
+                "One K of x.One, inside anonymous 0 A",
             ]
         );
     }

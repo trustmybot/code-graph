@@ -19,8 +19,8 @@ use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::contract::{
     ArgumentPlace, CNameIs, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts,
-    ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, UnfinishedPath, WHOLE_READ,
-    labels,
+    ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem, UnfinishedPath,
+    WHOLE_READ, labels,
 };
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
@@ -290,7 +290,12 @@ fn exports_from(extraction: &Extraction, offset: usize) -> Vec<ExtractedExport> 
             target: Some(row), ..
         }
         | ExtractedExport::Item {
-            is: ModuleItem::Value(row),
+            is:
+                ModuleItem::Value(row)
+                | ModuleItem::Type {
+                    is: TypeItem::Declared(row),
+                    ..
+                },
             ..
         } = export
         {
@@ -375,8 +380,13 @@ fn settle_paths(planned: &mut Planned) {
         }
         offset += extraction.symbols.len();
     }
-    let config = ImportConfig::new(&planned.configs);
-    let resolver = Resolver::new(candidates, &[], config, exports, &HashSet::new());
+    let resolver = Resolver::new(
+        candidates,
+        &[],
+        import_config(planned),
+        exports,
+        &HashSet::new(),
+    );
     let constants: Vec<(String, Vec<PathConstant>)> = extractions()
         .filter(|(_, e)| !e.constants.is_empty())
         .map(|(file, e)| (file.to_string(), e.constants.clone()))
@@ -694,6 +704,18 @@ struct Applied {
     not_read: NotRead,
 }
 
+/// The repo's import settings, with its Python files whose names do not say so.
+fn import_config(planned: &Planned) -> ImportConfig {
+    let mut config = ImportConfig::new(&planned.configs);
+    config.python_files = planned
+        .plans
+        .iter()
+        .filter(|plan| plan.lang == Some("python") && !plan.entry.path.ends_with(".py"))
+        .map(|plan| plan.entry.path.clone())
+        .collect();
+    config
+}
+
 /// `applyLayer`: writes one whole layer, replacing what it held, built by `strategy`; a call or an
 /// access a tool answered (`by_tool`) takes the tool's answer.
 fn apply_layer(
@@ -819,7 +841,7 @@ fn apply_layer(
     let resolver = Resolver::new(
         candidates,
         &resolvable,
-        ImportConfig::new(&planned.configs),
+        import_config(planned),
         exports,
         &tree_files,
     );
@@ -1018,6 +1040,12 @@ fn apply_layer(
         reason: None,
         type_only: edge.type_only == Some(1),
     };
+    // The tool's answer for an access or a use of a type, but for one that may mean what a file it was
+    // not given declares.
+    let accessed = |index: usize, edge: &ExtractedEdge| {
+        let answer = by_tool.accesses.get(&index);
+        answer.filter(|_| !resolver.may_mean_unread(edge))
+    };
     // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are
     // one edge, and in a language that has one for each field read, so are those on every line.
     let mut field_edges: HashSet<(usize, &str, usize, u32)> = HashSet::new();
@@ -1075,7 +1103,7 @@ fn apply_layer(
             continue;
         }
         if let Some(field_kind) = FIELD_EDGES.iter().copied().find(|k| *k == kind) {
-            if let Some(access) = by_tool.accesses.get(&index) {
+            if let Some(access) = accessed(index, edge) {
                 // The tool's answer decides an access it answered: each field it reaches, and each
                 // accessor it runs instead, as a call.
                 for dst in &access.fields {
@@ -1218,7 +1246,32 @@ fn apply_layer(
                 }
                 continue;
             }
-            if let Some(proof) = own.or_else(|| resolver.resolve(file, edge))
+            // What the language's tool says a use of a type names stands, and that it names none.
+            let named = accessed(index, edge).filter(|_| own.is_none());
+            // What it answers of a read or a use of a type stands before the rules.
+            let checked = match answer {
+                Some(ToolAnswer::Resolved { nodes, .. }) => nodes
+                    .first()
+                    .filter(|dst| (symbol_rows[**dst].1.kind == labels::TYPE) == (kind == TYPE_USE))
+                    .map(|dst| ResolvedTarget {
+                        dst: *dst as u64,
+                        how: How::Exact,
+                    }),
+                _ => None,
+            };
+            let provenance = if named.is_some() || checked.is_some() {
+                TYPE_BASED
+            } else {
+                NAME_BASED
+            };
+            let proof = match named {
+                Some(named) => named.accessors.first().map(|dst| ResolvedTarget {
+                    dst: *dst as u64,
+                    how: How::Exact,
+                }),
+                None => checked.or(own).or_else(|| resolver.resolve(file, edge)),
+            };
+            if let Some(proof) = proof
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
@@ -1237,6 +1290,7 @@ fn apply_layer(
                         } else {
                             edge.hint.clone()
                         },
+                        strategy: Some(provenance.to_string()),
                         ..edge_row(*symbol_index, edge)
                     },
                 )?;

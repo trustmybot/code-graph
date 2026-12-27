@@ -8,11 +8,10 @@ use std::iter;
 use tree_sitter::Node;
 
 use super::{
-    Elsewhere, Lookup, Place, body_members, builtins::BUILTINS, canonical_name, place_of,
-    qualified_type_name, supertypes_of,
+    Elsewhere, Java, Lookup, Place, body_members, canonical_name, place_of, qualified_type_name,
 };
 use crate::contract::{ExtractedEdge, JavaName, JavaUse, TYPE_USE};
-use crate::tree16::{ancestors, named, start_line};
+use crate::tree16::{ancestors, named, start, start_line};
 
 /// What stands in a local variable's type for the type of its value (14.4.1), and names none.
 const INFERRED: &str = "var";
@@ -66,7 +65,7 @@ fn is_type_use(node: Node<'_>) -> bool {
 }
 
 /// The member types a type of the file itself declares, by the type and by name.
-type Members = HashMap<usize, HashMap<String, Vec<usize>>>;
+pub(super) type Members = HashMap<usize, HashMap<String, Vec<usize>>>;
 
 fn declared_in<'a>(members: &'a Members, t: usize, name: &str) -> &'a [usize] {
     let named = members.get(&t).and_then(|names| names.get(name));
@@ -74,7 +73,7 @@ fn declared_in<'a>(members: &'a Members, t: usize, name: &str) -> &'a [usize] {
 }
 
 /// What a use of a type names.
-enum Named {
+pub(super) enum Named {
     /// A type of the file, as an index into its declarations.
     Decl(usize),
     /// One the resolver finds, by how the file names it.
@@ -82,11 +81,11 @@ enum Named {
 }
 
 impl<'t> Lookup<'_, '_, 't> {
-    /// An edge from the owner of each use of a type to what it names, one for each target.
+    /// An edge from the owner of each use of a type to what it names, one for each target. One the
+    /// file's own text does not prove keeps where it is written, for the language's tool to answer.
     pub(super) fn type_uses(&self) -> Vec<ExtractedEdge> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let members = self.members();
         for &(node, owner, from) in &self.java.type_uses {
             let names = match node.kind() {
                 "identifier" => Some(vec![self.text(node)]),
@@ -100,19 +99,20 @@ impl<'t> Lookup<'_, '_, 't> {
             if !seen.insert((owner, from, names.clone())) {
                 continue;
             }
-            let (target, elsewhere) = match self.type_used(&names, from, &members) {
+            let (target, elsewhere) = match self.type_used(&names, JavaName::Type, from) {
                 Some(Named::Decl(t)) => (Some(self.decl(t).symbol), None),
                 Some(Named::Elsewhere(elsewhere)) => (None, Some(elsewhere)),
-                None => continue,
+                None => (None, None),
             };
-            let (key, java) = elsewhere.unzip();
+            let (key, java) = kept(target, elsewhere);
             out.push(ExtractedEdge {
                 src: owner,
                 kind: TYPE_USE.to_string(),
                 dst_name: names.last().cloned().unwrap_or_default(),
                 line: start_line(node),
+                pos: target.is_none().then(|| start(last_name(node))),
                 key,
-                java: java.map(Box::new),
+                java,
                 target,
                 ..Default::default()
             });
@@ -138,96 +138,103 @@ impl<'t> Lookup<'_, '_, 't> {
 
     /// The type a name written by its parts means where `from` is the innermost type around it
     /// (6.4.1, 6.5.5): a member type of the nearest type around that declares one of the first name,
-    /// else a top-level type of the file, else a type of another. A type in between that names a
-    /// supertype may inherit a nearer one, which the resolver looks up. None in a creation's anonymous
-    /// class, whose supertype no row tells, and when a syntax error may hide a nearer type.
-    fn type_used(
+    /// else a top-level type of the file, else a type of another. A type in between that has a
+    /// supertype may inherit a nearer one, which the resolver looks up, as it does what an expression
+    /// writes, `JavaName::Value`, whose names may be fields'. None when nothing tells what a type in
+    /// between is below, and when a syntax error may hide a nearer type.
+    pub(super) fn type_used(
         &self,
         names: &[String],
+        is: JavaName,
         from: Option<usize>,
-        declared: &Members,
     ) -> Option<Named> {
         let (first, members) = names.split_first()?;
         if self.hiding.contains(first) {
             return None;
         }
-        let mut within = Vec::new();
         let mut found = None;
-        for t in iter::successors(from, |&t| self.decl(t).outer) {
-            match declared_in(declared, t, first) {
+        let within = self.scopes(first, is, from, |t| {
+            match declared_in(&self.declared, t, first) {
+                [] => Some(false),
                 [one] => {
                     found = Some(*one);
-                    break;
+                    Some(true)
                 }
-                [] => {}
-                _ => return None,
-            }
-            let decl = self.decl(t);
-            // An enum constant's body is a class below its enum (8.9.1), the next type around: it
-            // inherits no member type but what that one has.
-            if decl
-                .node
-                .parent()
-                .is_some_and(|p| p.kind() == "enum_constant")
-            {
-                continue;
-            }
-            let given = BUILTINS.inherited.get(decl.kind?);
-            if self.is_broken(t) || given.is_some_and(|g| g.types.iter().any(|n| n == first)) {
-                return None;
-            }
-            if !supertypes_of(decl.node).is_empty() {
-                within.push(decl.symbol);
-            }
-        }
-        let Some(outermost) = found.or_else(|| self.top_types.get(first).copied()) else {
-            return self
-                .elsewhere(names, JavaName::Type, within)
-                .map(Named::Elsewhere);
-        };
-        // A member type the type itself declares hides any it inherits (8.5).
-        let t = members.iter().try_fold(outermost, |at, member| {
-            match declared_in(declared, at, member) {
-                [one] => Some(*one),
                 _ => None,
             }
         })?;
-        if within.is_empty() {
-            return Some(Named::Decl(t));
+        let Some(outermost) = found.or_else(|| self.top_types.get(first).copied()) else {
+            return self.elsewhere(names, is, within).map(Named::Elsewhere);
+        };
+        if within.is_empty() && is == JavaName::Type {
+            // A member type the type itself declares hides any it inherits (8.5).
+            let declared = members.iter().try_fold(outermost, |at, member| {
+                match declared_in(&self.declared, at, member) {
+                    [one] => Some(*one),
+                    _ => None,
+                }
+            });
+            if let Some(t) = declared {
+                return Some(Named::Decl(t));
+            }
         }
-        let has_canonical_name = iter::successors(Some(t), |&t| self.decl(t).outer)
-            .all(|t| matches!(place_of(self.decl(t).node), Place::Top | Place::Member(_)));
-        let package = self
-            .imports
-            .package
-            .as_ref()
-            .filter(|_| has_canonical_name)?;
         let used = JavaUse {
             name: first.clone(),
-            is: JavaName::Type,
+            is,
+            members: members.to_vec(),
             within,
             ..Default::default()
         };
-        let name = canonical_name(package, &self.decl(t).name);
+        let name = self.canonical_name_of(outermost)?;
         Some(Named::Elsewhere((vec![name], used)))
     }
 
-    /// The member types each type of the file itself declares.
-    fn members(&self) -> Members {
-        let mut out = Members::new();
-        for (t, decl) in self.java.decls.iter().enumerate() {
-            for member in body_members(decl.node) {
-                if let Some(&own) = self.java.types.get(&member.id())
-                    && let Some(name) = member.child_by_field_name("name")
-                {
-                    out.entry(t)
-                        .or_default()
-                        .entry(self.text(name))
-                        .or_default()
-                        .push(own);
-                }
+    /// The canonical name of a type of the file; None for a local class and what is in one, which
+    /// have none (6.7), and when the file's package is not known.
+    pub(super) fn canonical_name_of(&self, t: usize) -> Option<String> {
+        let has_one = iter::successors(Some(t), |&t| self.decl(t).outer)
+            .all(|t| matches!(place_of(self.decl(t).node), Place::Top | Place::Member(_)));
+        let package = self.imports.package.as_ref().filter(|_| has_one)?;
+        Some(canonical_name(package, &self.decl(t).name))
+    }
+}
+
+/// How a use that is not proven is kept: with how the file names it, or, when no rule does, with
+/// nothing the resolver could look up, so that the language's tool alone may answer it.
+pub(super) fn kept(
+    target: Option<usize>,
+    elsewhere: Option<Elsewhere>,
+) -> (Option<Vec<String>>, Option<Box<JavaUse>>) {
+    let (key, java) = elsewhere.unzip();
+    let java = java.or_else(|| target.is_none().then(JavaUse::default));
+    (key, java.map(Box::new))
+}
+
+/// The last name a type is written by, `Inner` in `Outer.Inner`.
+pub(super) fn last_name(node: Node<'_>) -> Node<'_> {
+    // The type arguments follow the name in `Outer.Inner<Row>`.
+    if node.kind() == "generic_type"
+        && let Some(&generic) = named(node).first()
+    {
+        return last_name(generic);
+    }
+    let parts = named(node).into_iter().rev();
+    let mut names = parts.filter(|part| part.kind() == "type_identifier");
+    names.next().unwrap_or(node)
+}
+
+/// The member types each type of the file itself declares.
+pub(super) fn members_declared(java: &Java<'_, '_>) -> Members {
+    let mut out = Members::new();
+    for (t, decl) in java.decls.iter().enumerate() {
+        for member in body_members(decl.node) {
+            if let Some(&own) = java.types.get(&member.id())
+                && let Some(name) = member.child_by_field_name("name")
+            {
+                let names = out.entry(t).or_default();
+                names.entry(java.text(name)).or_default().push(own);
             }
         }
-        out
     }
+    out
 }

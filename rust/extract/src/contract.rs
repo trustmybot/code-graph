@@ -83,6 +83,13 @@ pub const PACKAGE_OPERAND: &str = "package-operand";
 /// The same, of `f` in `f[x]()`: a variable an element of which is called, and so read and not
 /// called, or a generic function, which is called and not read.
 pub const PACKAGE_ELEMENT: &str = "package-element";
+/// The `bound` of a use of a Rust type that only a glob import of the module it is written in may give:
+/// its `hint` is that module, and its `key` the name.
+pub const BY_GLOB: &str = "glob";
+/// The `bound` of a Go name, or of a member with the value it is of as its `hint`, that no rule of the
+/// file or the package proves, but which may name something at package level or a method: Go's type
+/// checker alone answers it.
+pub const PACKAGE_UNPROVEN: &str = "package-unproven";
 
 /// One definition of a file (`ExtractedSymbol`), with the fields the languages ported so far write.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -191,12 +198,26 @@ pub struct JavaFacts {
     /// read at its top level.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsure: Vec<String>,
+    /// On the file's own row, the canonical name of each type whose static members it imports on
+    /// demand.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_imports: Vec<String>,
+    /// On the file's own row, the type each anonymous class a creation of the file writes extends or
+    /// implements, as `supertypes` holds one; `JavaScope::Anonymous` names one by its place here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anonymous: Vec<(Vec<String>, JavaUse)>,
     /// 1 on a type with a syntax error in its declaration: what it does not show it may still have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<u32>,
-    /// 1 on a type that is public.
+    /// 1 on a type or a constant that is public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<u32>,
+    /// 1 on one that is protected, and on one that is private; with none of the three, its package
+    /// alone sees it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private: Option<u32>,
     /// On a type, for each supertype it names, the canonical names its first name may have, in the
     /// order the language looks them up, none for one no lookup follows, and how it is written.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,7 +226,7 @@ pub struct JavaFacts {
     /// the one of its name its type has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_type: Option<u32>,
-    /// 1 on such a method when it is static.
+    /// 1 on such a method when it is static, and on a member type that is.
     #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
     pub is_static: Option<u32>,
 }
@@ -299,12 +320,14 @@ pub struct ExtractedEdge {
 
 /// What a name written in a Java file is by where it stands (JLS 6.5.1), which says what else of
 /// the name would be nearer than a type or a static import of another file.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JavaName {
-    /// An expression's, or what is before a `.` or a `::` in one: a field or a type.
+    /// What is before a `.` or a `::` in an expression: a variable or a type.
     #[default]
     Value,
+    /// An expression's simple name: a variable, here a constant.
+    Constant,
     /// A type's: the edge goes to that type, not to a member of it.
     Type,
     /// The simple name of a method called.
@@ -312,7 +335,7 @@ pub enum JavaName {
 }
 
 /// How a Java file names a type of another file, `Outer.Inner`, or a member of one,
-/// `Outer.Inner.NAME`, or `NAME` alone when a static import gives it.
+/// `Outer.Inner.NAME`, or `NAME` alone when a static import or a type above gives it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JavaUse {
     /// The first name written, `Outer`, or `NAME`, which a type around it may inherit a member by.
@@ -326,9 +349,22 @@ pub struct JavaUse {
     /// 1 when the first name may be a package's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package: Option<u32>,
-    /// The rows of the types around it that name a supertype.
+    /// 1 when `java.lang` has a type of the first name and no import of one type gives it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub java_lang: Option<u32>,
+    /// The types around it that have a supertype, from the innermost out.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub within: Vec<usize>,
+    pub within: Vec<JavaScope>,
+}
+
+/// A type around a name that has a supertype, which may pass on a member of that name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JavaScope {
+    /// A type the file declares, by its row.
+    Type(usize),
+    /// An anonymous class, by its place in the file's `JavaFacts::anonymous`.
+    Anonymous { anonymous: usize },
 }
 
 /// One thing a Python module binds a name to (`Meaning`).
@@ -463,6 +499,10 @@ pub enum ExtractedExport {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         includes: Option<String>,
     },
+    /// A `use` of a Rust file starts at a name of its scope that stands for the module `path`, from the
+    /// file's own module. Before the 2018 edition that name is one of the crate's root, so the module
+    /// is `root` there: None where the file means `path` by another way to write it too.
+    FromRoot { path: String, root: Option<String> },
     /// A Rust file takes in the file at `path`, from its own folder, by an `include!` in any place.
     Included { path: String },
     /// What a C or C++ file, and each file that includes it, may name a type by.
@@ -571,9 +611,58 @@ pub enum ModuleItem {
     Conditional,
     /// The file may hold the `main` a binary starts at: an item, a glob or a macro gives it.
     Entry,
+    /// What the module has under the name among types (names/namespaces.html), one entry for each name
+    /// an item or a `use` gives there. `some_builds` when a build may leave that one out.
+    Type {
+        is: TypeItem,
+        seen: Seen,
+        some_builds: bool,
+    },
+    /// Under the name `self`: more names the module may have among types, those of the module `source`,
+    /// a path as in `Used`, by a glob import; None for what a macro in an item's place writes and for
+    /// a glob whose path nothing proves.
+    Glob {
+        source: Option<String>,
+        seen: Seen,
+        some_builds: bool,
+    },
     /// Under the name `self`: the module has a `mod` line, and a glob import or a macro in an item's
     /// place, which may give a name where the file of that line is left out.
     Open,
+}
+
+/// What a name of a Rust module is among types (`ModuleItem::Type`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TypeItem {
+    /// A struct, an enum, a union, a type alias or a trait: its row in the file, and its candidate's
+    /// id once handed to the resolver.
+    Declared(usize),
+    /// What a `use` brings in, as in `ModuleItem::Used`; `source` starts with `::` and the crate's
+    /// name when it is another crate's.
+    Used {
+        source: String,
+        original: String,
+    },
+    Module,
+    /// More than one item, as `cfg` writes them, or one no rule follows.
+    Unproven,
+}
+
+/// The modules that may name an item of a Rust module (visibility-and-privacy.html).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Seen {
+    /// `pub`.
+    Everywhere,
+    /// `pub(crate)`.
+    InCrate,
+    /// `pub(super)`: the module around its own, and those in that one.
+    Around,
+    /// No visibility: its own module and those in it.
+    Inside,
+    /// `pub(in …)`, whose path is not followed.
+    Unproven,
 }
 
 /// One column of a table's shape (`ShapeColumn`).

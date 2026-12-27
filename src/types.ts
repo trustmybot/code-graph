@@ -1453,9 +1453,21 @@ export type ScopeFile = {
   via: string[];
   areas: string[];
 };
+/** A test written inside a product file, such as a Rust `#[test]`, that covers what a scope widened. */
+export type ProductFileTest = {
+  /** Its name as tests-for gives it: `path#qualifiedName`. */
+  test: string;
+  path: string;
+  qualifiedName: string;
+  /** Why it is in scope: `test:<name>` for each symbol or file it covers. */
+  via: string[];
+  areas: string[];
+};
 export type ScopeResult = {
   files: ScopeFile[];
   tests: ScopeFile[];
+  /** The covering tests in product files, which `tests`, a list of files, cannot name. Absent when there is none. */
+  productFileTests?: ProductFileTest[];
   unresolvedAnchors: string[];
   /**
    * For each unresolved anchor with any, the nearest files or symbols to retry with: for a file path,

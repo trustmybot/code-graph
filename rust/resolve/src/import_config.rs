@@ -2,7 +2,8 @@
 //! (trustmybot/tmb#147): through a tsconfig's or jsconfig's
 //! `paths` and `baseUrl`, by the nearest config above the importing file, or through the name of a
 //! package whose package.json is in the repo. Nothing is guessed: an import that names no file of
-//! the repo stays unresolved. It also holds the text of each go.mod, which `go_packages` reads.
+//! the repo stays unresolved. It also holds the text of each go.mod, which `go_packages` reads, and
+//! of each Cargo.toml, which `rust_modules` does.
 use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
@@ -10,12 +11,13 @@ use serde::Serialize;
 use crate::go_packages::MODULE_FILE;
 use crate::json::{self, JsValue};
 use crate::posix;
+use crate::rust_modules::MANIFEST;
 
 /// The config files an index reads besides the source: every package.json, tsconfig*.json
-/// and jsconfig*.json, and every go.mod.
+/// and jsconfig*.json, and every go.mod and Cargo.toml.
 pub fn is_import_config_path(rel_path: &str) -> bool {
     let name = posix::basename(rel_path);
-    if name == "package.json" || name == MODULE_FILE {
+    if ["package.json", MODULE_FILE, MANIFEST].contains(&name.as_str()) {
         return true;
     }
     // /^[tj]sconfig(\..+)?\.json$/
@@ -247,6 +249,11 @@ pub struct ImportConfig {
     packages: HashMap<String, Vec<RepoPackage>>,
     /// The text of each go.mod, by its path.
     go_modules: HashMap<String, String>,
+    /// The files that are Python though their names do not end in `.py`, such as a script found by its
+    /// `#!` line; empty until the build names them.
+    pub python_files: HashSet<String>,
+    /// The text of each Cargo.toml, by its path.
+    cargo_manifests: HashMap<String, String>,
 }
 
 impl ImportConfig {
@@ -255,9 +262,13 @@ impl ImportConfig {
         let mut parsed: Vec<(String, JsValue)> = Vec::new();
         let mut config = Self::default();
         for (file, text) in files {
-            if posix::basename(file.as_ref()) == MODULE_FILE {
-                let (file, text) = (file.as_ref().to_string(), text.as_ref().to_string());
-                config.go_modules.insert(file, text);
+            let kept = match posix::basename(file.as_ref()).as_str() {
+                MODULE_FILE => Some(&mut config.go_modules),
+                MANIFEST => Some(&mut config.cargo_manifests),
+                _ => None,
+            };
+            if let Some(kept) = kept {
+                kept.insert(file.as_ref().to_string(), text.as_ref().to_string());
                 continue;
             }
             if let Some(json) = parse_jsonc(text.as_ref()) {
@@ -319,6 +330,11 @@ impl ImportConfig {
     /// The text of each go.mod, by its path.
     pub fn go_modules(&self) -> &HashMap<String, String> {
         &self.go_modules
+    }
+
+    /// The text of each Cargo.toml, by its path.
+    pub fn cargo_manifests(&self) -> &HashMap<String, String> {
+        &self.cargo_manifests
     }
 
     /// The config that governs a file: the nearest folder above it with one.
@@ -641,6 +657,7 @@ mod tests {
     fn config_paths_are_recognised() {
         for path in [
             "package.json",
+            "crates/a/Cargo.toml",
             "a/tsconfig.json",
             "jsconfig.base.json",
             "x/tsconfig.app.json",

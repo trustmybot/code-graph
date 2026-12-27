@@ -1085,8 +1085,10 @@ pub fn tools_install_named(
 
 /// The process environment's lock: a task running on libuv's thread pool (a build, an install)
 /// holds a read guard while it runs, and `syncEnvironment` the write guard while it changes a
-/// variable, so the environment never changes under a running task's C code (getaddrinfo, a
-/// tool's spawn), which reads it without Rust's own lock.
+/// variable, so on Bun the environment never changes under a running task's C code (getaddrinfo, a
+/// tool's spawn), which reads it without Rust's own lock. On Node nothing takes the write guard: a
+/// write to `process.env` changes the C environment at once, and one made while a build runs can make
+/// the build's spawns fail (trustmybot/code-graph#80).
 static ENVIRONMENT: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 /// A read guard on the process environment, which a task holds while it runs.

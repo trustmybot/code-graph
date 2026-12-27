@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 mod vendored;
+pub(crate) use vendored::files_inside;
 
 use crate::contract::{
     Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
@@ -442,12 +443,22 @@ pub struct HelperCall {
     pub error: Option<String>,
 }
 
+/// A name a file reads or uses as a type, and the declaration in the repo go/types names for it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HelperRead {
+    #[serde(default)]
+    pub file: String,
+    pub pos: u32,
+    pub to: HelperPlace,
+}
+
 /// One line of the helper's output; see gotypes.go.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct HelperLine {
     file: Option<String>,
     calls: Vec<HelperCall>,
+    reads: Vec<HelperRead>,
     lost: Option<String>,
     unread: Option<String>,
     may: Option<String>,
@@ -456,10 +467,11 @@ struct HelperLine {
     end: Option<serde::de::IgnoredAny>,
 }
 
-/// The helper's answers: its answer for each call, and what it failed at.
+/// The helper's answers: its answer for each call and each name read, and what it failed at.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HelperOutput {
     pub calls: Vec<HelperCall>,
+    pub reads: Vec<HelperRead>,
     pub lost: Lost,
     /// What could not be checked at all, a module, a workspace or a package, each with why.
     pub not_checked: Vec<String>,
@@ -502,6 +514,11 @@ fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutp
                     out.lost.files.insert(file, error);
                 }
                 None => {
+                    out.reads
+                        .extend(line.reads.into_iter().map(|read| HelperRead {
+                            file: file.clone(),
+                            ..read
+                        }));
                     out.lost.answered.insert(file);
                     out.calls.extend(line.calls);
                 }
@@ -602,7 +619,7 @@ fn unresolved(reason: Option<UnresolvedReason>, may: Vec<MayEdgeGroup>) -> ToolA
     ToolAnswer::Unresolved { reason, may }
 }
 
-/// The answers for the graph's calls, one per call, in order.
+/// The answers for the graph's calls and the names it asks about as reads, one for each, in order.
 pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) -> Vec<ToolAnswer> {
     let mut by_file: HashMap<&str, Vec<Place>> = HashMap::new();
     for (index, node) in nodes.iter().enumerate() {
@@ -623,6 +640,10 @@ pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) 
         } else {
             by_place.insert((c.file.as_str(), c.pos, c.name.as_str()), c);
         }
+    }
+    let mut read_at: HashMap<(&str, u32), &HelperPlace> = HashMap::new();
+    for read in &out.reads {
+        read_at.insert((read.file.as_str(), read.pos), &read.to);
     }
     // The declaration is the innermost node of its name, in its file, that holds its line; several
     // alike: no proof picks one.
@@ -698,6 +719,17 @@ pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) 
     calls
         .iter()
         .map(|call| {
+            if call.read {
+                // A read go/types names no declaration of the repo for is left to the build's rules.
+                let to = read_at.get(&(call.path.as_str(), call.pos));
+                return match to.map(|to| innermost_of(to)).as_deref() {
+                    Some([node]) => ToolAnswer::Resolved {
+                        nodes: vec![*node],
+                        may: Vec::new(),
+                    },
+                    _ => ToolAnswer::Unanswered,
+                };
+            }
             if let Some(c) = by_place.get(&(call.path.as_str(), call.pos, call.name.as_str())) {
                 return answer_of(c);
             }
@@ -809,8 +841,18 @@ impl OpenedTool for OpenedGo {
             let error = c.error.as_deref()?;
             Some(((c.file.as_str(), c.pos, c.name.as_str()), error))
         });
+        // A read with no answer keeps the build's own, so only a call is lost.
+        let called = ToolInput {
+            files: input.files.clone(),
+            configs: Vec::new(),
+            read: input.read,
+            nodes: Vec::new(),
+            calls: input.calls.iter().filter(|c| !c.read).cloned().collect(),
+            fields: None,
+            accesses: None,
+        };
         let notes = [
-            out.lost.note(input, &failed.collect()),
+            out.lost.note(&called, &failed.collect()),
             not_checked_note(&out.not_checked),
         ];
         for note in notes.into_iter().flatten() {
@@ -1082,6 +1124,7 @@ mod tests {
             tool_call(70, "(x)"),
         ];
         let out = HelperOutput {
+            reads: Vec::new(),
             calls: vec![
                 call(
                     10,
@@ -1160,6 +1203,42 @@ mod tests {
                 r#"{"state":"unresolved","reason":"ambiguous"}"#,
                 r#"{"state":"unresolved","reason":"no-declaration"}"#,
                 r#"{"state":"unresolved","reason":"indirect"}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_read_goes_to_the_one_node_go_types_names_or_is_left_to_the_build() {
+        let nodes = [
+            node("a.go", "Rate", 3, 3),
+            node("b.go", "Twin", 1, 3),
+            node("b.go", "Twin", 1, 3),
+        ];
+        let read = |pos, to| HelperRead {
+            file: "m.go".into(),
+            pos,
+            to,
+        };
+        let out = HelperOutput {
+            reads: vec![
+                read(5, place("a.go", 3, "Rate", "const")),
+                read(9, place("b.go", 2, "Twin", "type")),
+            ],
+            ..Default::default()
+        };
+        let asked = [(5, "Rate"), (9, "Twin"), (12, "other")].map(|(pos, name)| ToolCall {
+            read: true,
+            ..tool_call(pos, name)
+        });
+        assert_eq!(
+            answer_calls(&nodes, &asked, &out),
+            [
+                ToolAnswer::Resolved {
+                    nodes: vec![0],
+                    may: Vec::new()
+                },
+                ToolAnswer::Unanswered,
+                ToolAnswer::Unanswered
             ]
         );
     }

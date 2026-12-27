@@ -819,8 +819,10 @@ describe("the benchmark's pinned repos, type-based", () => {
         n += score.recall.n;
         of += score.recall.of;
         right += score.must.asJudged.right;
-        contradicted += score.must.asJudged.contradicted;
-        report.push(`${repo.name}: recall ${score.recall.n}/${score.recall.of}, must ${score.must.asJudged.right} right ${score.must.asJudged.contradicted} contradicted`);
+        // A class whose construction runs nothing of the repo is one the runtime cannot name: not judged.
+        const seen = score.must.asJudged.contradicted - score.must.withMay.notJudged.unnamedClass;
+        contradicted += seen;
+        report.push(`${repo.name}: recall ${score.recall.n}/${score.recall.of}, must ${score.must.asJudged.right} right ${seen} contradicted`);
       } finally {
         db.close();
       }

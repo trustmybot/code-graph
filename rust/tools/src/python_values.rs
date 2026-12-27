@@ -1060,12 +1060,14 @@ impl<'a> Values<'a> {
                         }
                     }
                 }
+                // A class's names are seen in its own body alone, not in a def or a class inside it.
                 "class_definition" if !crossed => {
                     let body = n.child_by_field_name("body")?;
-                    if name.start_byte() >= body.start_byte()
-                        && let Some(b) = self.scope(file, body)?.get(text)
-                    {
-                        return self.bound(file, b, None, env, steps);
+                    if name.start_byte() >= body.start_byte() {
+                        crossed = true;
+                        if let Some(b) = self.scope(file, body)?.get(text) {
+                            return self.bound(file, b, None, env, steps);
+                        }
                     }
                 }
                 _ => {}

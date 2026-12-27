@@ -16,8 +16,8 @@
 //! - a def of the repo its type or its definition names, an `@overload` stub standing for the def
 //!   of its name below it, a property's getter and a method a construction does not run left out;
 //! - a class object called: the class, then the first `__init__` and the first `__new__` written in
-//!   its order, as the parser's `instantiates` names it; one made by a dataclass or attrs decorator
-//!   is no code of the repo;
+//!   its order, as the parser's `instantiates` names it; an `__init__` made by a dataclass or attrs
+//!   decorator is no code of the repo, so the class alone is reached;
 //! - an instance called: its class's `__call__`, the first in its order, as Python runs
 //!   `type(obj).__call__` for `obj()` and for a bare decorator `@obj`;
 //! - a name whose type ty does not know: the def or class the name itself declares, as calling it
@@ -786,12 +786,14 @@ fn answer_call(
     };
     for class in &built {
         let order = repo.repo_order(*class);
+        let itself = nodes.innermost(files[class.0], &repo.class_facts(*class).name, class.1);
+        in_repo |= !itself.is_empty();
+        add(itself);
         for new in [false, true] {
             for c in order.iter().copied() {
                 let facts = repo.class_facts(c);
                 if let Some(line) = if new { facts.new } else { facts.init } {
                     in_repo = true;
-                    add(nodes.innermost(files[class.0], &repo.class_facts(*class).name, class.1));
                     if proven(*class, c, new) {
                         add(nodes.innermost(files[c.0], if new { NEW } else { INIT }, line));
                     }
@@ -2214,6 +2216,17 @@ fn run_in(
 ) -> Result<Vec<ToolAnswer>, String> {
     let folder = scratch.join("repo");
     let files = write_repo(&folder, &input.files, &TY_CONFIG_FILES, input.read)?;
+    let of_ty = settings_at_root(input.read);
+    let configs: Vec<(String, String)> = of_ty
+        .iter()
+        .map(|(name, text)| (name.to_string(), text.clone()))
+        .collect();
+    let installed: Vec<String> = given
+        .into_iter()
+        .flat_map(crate::python_env::site_packages_of)
+        .collect();
+    let ignored = crate::python_ignored::lay_out(repo_dir, &folder, &configs, &installed)?;
+    sink.read_from(&ignored.places);
     let rels: Vec<String> = files.iter().map(|(r, _)| r.clone()).collect();
     let texts: Vec<String> = files.iter().map(|(_, t)| t.clone()).collect();
     let root = standard_path(&folder.to_string_lossy());
@@ -2245,7 +2258,6 @@ fn run_in(
         }
     };
     let lsp = start()?;
-    let of_ty = settings_at_root(input.read);
     if !lsp.shown_errors().is_empty() {
         let own = folder.canonicalize().map_or_else(|_| folder.clone(), plain);
         let said = std::fs::read_to_string(&log).unwrap_or_default();
@@ -2640,12 +2652,12 @@ def main():
             }
         );
         // A hover naming the class object, `type[Hook]`, constructs Hook instead: Hook has no
-        // `__init__` of the repo in its order, so no constructor of the repo runs.
+        // `__init__` of the repo in its order, so the class alone is reached.
         let object = AtCall {
             hover: Some("<class 'Hook'>"),
             ..at
         };
-        assert!(!matches!(
+        assert_eq!(
             answer_call(
                 &repo,
                 &["app.py"],
@@ -2654,8 +2666,11 @@ def main():
                 &object,
                 &|_, _, _| true
             ),
-            ToolAnswer::Resolved { .. }
-        ));
+            ToolAnswer::Resolved {
+                nodes: vec![2],
+                may: Vec::new()
+            }
+        );
     }
 
     #[test]
