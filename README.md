@@ -65,12 +65,25 @@ claude mcp add code-graph -- code-graph mcp --repo "$PWD"
 
 Other MCP clients run the same command: `code-graph mcp --repo /path/to/repo`.
 
-## Best practice
+## Two graphs: how the code connects, and what it is for
 
-Install [tmb](https://github.com/trustmybot/tmb#install), which has code-graph built in, and let **bro**,
-its planner, write your areas and concepts. Areas name the parts of your project, such as billing. Concepts
-say what the code does, such as "checkout totals the cart, then charges the card". Your agents can then
-find code by what it means, not only by its name.
+| | Dependency Graph | Area Graph |
+|---|---|---|
+| **Answers** | What calls this? What breaks if I change it? | Which part of the project is this? Which parts rely on it? |
+| **Made of** | Files, functions, calls and imports | Areas, such as billing or login, and the links between them |
+| **Who makes it** | code-graph, from your code, with no AI model | You or an agent name the areas; code-graph works out the links |
+| **With code-graph alone** | `code-graph index`, again after new commits | By hand, with `code-graph area set` |
+| **With tmb** | Automatic | Automatic |
+
+Use both: start from the area to find the right place, then follow the dependencies to change it safely.
+
+### Best practice: let tmb keep the areas
+
+Areas go out of date as the code changes. [tmb](https://github.com/trustmybot/tmb#install) has code-graph
+built in, and its planner, **bro**, writes your areas and updates them as the code changes. It does the
+same for concepts, which say what the code does, such as "checkout totals the cart, then charges the
+card". So your agents find code by what it means, not only by its name. tmb works with Claude Code, Codex
+and Antigravity, and its dashboard draws both graphs. Set it up in your project, then tell bro:
 
 ```text
 @bro fill the code graph
