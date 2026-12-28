@@ -113,7 +113,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 **What a tag inherits.** `inherit` looks for the newest run by hand of `release.yml` that passed on exactly the tag's commit.
 
 - **A run passed** when each of its jobs succeeded. Only `native-macos` may have failed, been cancelled or still wait; `publish` and `move-main` are skipped in it. The run's own conclusion does not count, and a job that is missing is no pass.
-- **An rc tag** without a passed run is refused, unless an admin bypasses the checks (section 4). A bypassed tag's packages are always built on the tag.
+- **An rc tag** without a passed run is refused, unless an admin bypasses the checks (section 4 says what a bypass needs). A bypassed tag's packages are always built on the tag.
 - **A stable tag** needs its rc (section 5) and proof on its own commit: a passed run by hand, or a run of `release.yml` that the push of an rc tag of its version started there and whose `publish` job succeeded. That run was itself held to the checks or to an admin's bypass, so a bypassed rc counts. With neither, the tag is refused.
 - **The packages** hold no version, so one build serves the rc and the stable release. When the passed run's packages expired, `build` makes them again.
 - **An answer of GitHub** that fails or cannot be read refuses the tag. Re-run the tag's run once GitHub answers.
@@ -127,7 +127,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 
 **The main package holds no native code: each platform's addon (`code-graph.<target>.node`), `code-graph` binary and `typescript-process.js` with its wasm files ship in a platform package, `@trustmybot/code-graph-<target>`, which the main package names as an optional dependency.** The package manager installs only the one whose `os`, `cpu` and `libc` match the machine. The six builds live in one reusable workflow, `build-packages.yml`, which `dev-release.yml` and `release.yml` call, and they release all six with the same `publish` steps. A pull request builds no package, so a target that does not build shows first on the dev release after the merge.
 
-**Every channel builds all six packages, and runs only some of them.** To run a package is to run its binary's `--help`, then `bun scripts/smoke-package.ts <target>`.
+**A dev release and a run of `release.yml` by hand build all six packages, and run only some of them. A tag normally builds none (section 3).** To run a package is to run its binary's `--help`, then `bun scripts/smoke-package.ts <target>`.
 
 | Package | Built on | Run on a dev release | Run when `release.yml` builds it |
 |---|---|---|---|
@@ -245,10 +245,16 @@ git tag -a v0.2.0-rc.1 <commit> -m "v0.2.0-rc.1" -m "Bypass-checks: GitHub has n
 git push origin v0.2.0-rc.1
 ```
 
-The packages are built and smoke-tested on the tag, and the run's summary and the release's notes say who bypassed the checks and why. The tag is refused when the account that pushed it is no admin or the reason is empty, even if a run passed. A stable tag takes no bypass: such a line in its message changes nothing.
+The packages are built and smoke-tested on the tag, and the run's summary and the release's notes say who bypassed the checks and why. A stable tag takes no bypass: such a line in its message changes nothing.
+
+A bypass needs all of these, and without one the tag is refused, even if a run passed:
+
+- **A reason** after `Bypass-checks:`.
+- **The tag as it was pushed.** The tag object GitHub holds is the very one the push that started the run delivered (`github.event.after`). When the tag was replaced since, push it again under a new rc number, or delete it and push it again.
+- **An admin on both sides.** The account that pushed the tag and the account that started this attempt of the run (`github.triggering_actor`) are both admins, so a re-run by anyone else is refused.
 
 - **Edge case.** `native-macos` is the only job of the run by hand that failed, was cancelled or still waits. The run counts as passed (section 3).
-- **Edge case.** An rc tag was pushed before its checks passed, and is refused. Run them on the tag, `gh workflow run release.yml --ref v0.2.0-rc.1`, and once they pass, re-run the tag's run; no new tag is needed.
+- **Edge case.** An rc tag was pushed before its checks passed, and is refused. Run them on the tag, `gh workflow run release.yml --ref v0.2.0-rc.1`, and once they pass, re-run the tag's run; no new tag is needed. The re-run does not wait for a `native-macos` still queued: a run by hand and a tag's own run never hold each other up, while two pushes of one tag run one after the other.
 - **Edge case.** The run by hand fails in any other job. Fix it on `dev` and start a new run; no tag is spent.
 - **Edge case.** `dev` moves on while the checks run. Tag the run's commit all the same; to ship the later one, run the checks on it first.
 - **Edge case.** The rc is broken. Fix on `dev` and cut `v0.2.0-rc.2`; a released version is never replaced.

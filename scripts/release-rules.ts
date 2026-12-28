@@ -12,8 +12,10 @@
 //       prints for $GITHUB_OUTPUT what the tag inherits: `packages-run=<id>`, the run whose packages
 //       it publishes, empty when they are to be built, and `bypass=<who and why>`, empty when the
 //       checks were not bypassed. An rc tag is refused without a passed run by hand on <sha>, unless
-//       $GITHUB_ACTOR, an admin, bypasses it in the tag's message; the summary then says so too. A
-//       stable tag is refused without a passed run by hand or an rc's own run that published on <sha>
+//       the tag's message bypasses it; the summary then says so too. A bypass counts only in the tag
+//       object this push delivered, $PUSHED_OBJECT, and when both $GITHUB_ACTOR, who pushed it, and
+//       $TRIGGERING_ACTOR, who started this attempt, are admins. A stable tag is refused without a
+//       passed run by hand or an rc's own run that published on <sha>
 //   bun scripts/release-rules.ts notes <tag>
 //       prints GitHub's generated release notes for trustmybot/code-graph since the newest earlier
 //       tag of the same kind (stable or rc), or the one-line note when the API fails, below $BYPASS
@@ -280,30 +282,48 @@ function hasPackages(run: Runner, id: number): boolean {
   return PACKAGE_NAMES.every((name) => kept.some((artifact) => artifact.name === name));
 }
 
+/** The push that started the run: the object it gave the tag, who pushed it, and who started this attempt of the run. */
+export type TagPush = { object: string; actor: string; triggeringActor: string };
+
 /**
- * The message of an annotated tag, empty for a lightweight one; throws when the tag is not on `sha`.
+ * The object GitHub holds for a tag now, and its message, empty for a lightweight tag, whose object is
+ * the commit; throws when the tag is not on `sha`.
  * Read from GitHub, because actions/checkout leaves the commit in place of an annotated tag object.
  */
-function tagMessage(run: Runner, tag: string, sha: string): string {
+function readTag(run: Runner, tag: string, sha: string): { object: string; message: string } {
   const refPath = `git/ref/tags/${tag}`;
   const target = readObject(run, refPath).object;
-  if (!isObject(target)) throw unreadable(refPath);
+  if (!isObject(target) || typeof target.sha !== "string") throw unreadable(refPath);
   const annotated = target.type === "tag" ? readObject(run, `git/tags/${target.sha}`) : undefined;
   const commit = annotated ? annotated.object : target;
   if (!isObject(commit) || commit.sha !== sha) throw new Error(`${tag} no longer points at ${sha}`);
-  if (!annotated) return "";
+  if (!annotated) return { object: target.sha, message: "" };
   if (typeof annotated.message !== "string") throw unreadable(refPath);
-  return annotated.message;
+  return { object: target.sha, message: annotated.message };
 }
 
-/** Who bypasses the checks and why, or null when the tag's message asks for no bypass; throws when it may not. */
-function bypassOf(run: Runner, message: string, actor: string): string | null {
-  const reason = /^Bypass-checks:(.*)$/m.exec(message)?.[1]?.trim();
+/**
+ * Who bypasses the checks and why, or null when the tag's message asks for no bypass; throws when it may not.
+ * A re-run keeps the pusher's name while the tag may have been replaced since, so the bypass must be in the
+ * very object that was pushed.
+ */
+function bypassOf(run: Runner, tag: { object: string; message: string }, push: TagPush): string | null {
+  const reason = /^Bypass-checks:(.*)$/m.exec(tag.message)?.[1]?.trim();
   if (reason === undefined) return null;
   if (reason === "") throw new Error("its message has a Bypass-checks line without a reason");
+  const pushed = push.object.trim();
+  if (pushed !== tag.object) {
+    const fault = pushed ? "the tag was replaced after the push that started this run" : "nothing says which tag object was pushed";
+    throw new Error(`${fault}, so its bypass does not count. Push the tag again under a new rc number, or delete it and push it again`);
+  }
+  const actor = push.actor.trim();
+  const triggeringActor = push.triggeringActor.trim();
   if (!actor) throw new Error("nothing says which account pushed it, so the checks cannot be bypassed");
-  const { permission } = readObject(run, `collaborators/${encodeURIComponent(actor)}/permission`);
-  if (permission !== "admin") throw new Error(`only an admin of ${SOURCE_REPO} may bypass the checks, and ${actor} is none`);
+  if (!triggeringActor) throw new Error("nothing says which account started this attempt, so the checks cannot be bypassed");
+  for (const account of new Set([actor, triggeringActor])) {
+    const { permission } = readObject(run, `collaborators/${encodeURIComponent(account)}/permission`);
+    if (permission !== "admin") throw new Error(`only an admin of ${SOURCE_REPO} may bypass the checks, and ${account} is none`);
+  }
   return `Release checks bypassed by ${actor}: ${reason}`;
 }
 
@@ -314,14 +334,14 @@ export type Inheritance = { ok: true; message: string; packagesRun: number | nul
  * An rc tag needs a run by hand that passed on its commit, or an admin's bypass. A stable tag needs
  * such a run, or an rc's own run that published there. Whatever cannot be read from GitHub refuses the tag.
  */
-export function inheritChecks(tag: string, commit: string, actor: string, run: Runner): Inheritance {
+export function inheritChecks(tag: string, commit: string, push: TagPush, run: Runner): Inheritance {
   const parsed = parseTag(tag);
   if (!parsed) return { ok: false, message: `${tag} is neither vX.Y.Z nor vX.Y.Z-rc.N` };
   const sha = commit.trim();
   if (!sha) return { ok: false, message: `no commit given for ${tag}` };
   const isRc = parsed.rc !== null;
   try {
-    const bypass = isRc ? bypassOf(run, tagMessage(run, parsed.tag, sha), actor.trim()) : null;
+    const bypass = isRc ? bypassOf(run, readTag(run, parsed.tag, sha), push) : null;
     if (bypass) return { ok: true, message: bypass, packagesRun: null, bypass };
     const passed = newestPassedRun(run, sha);
     if (passed.id === null) {
@@ -408,7 +428,7 @@ export function main(argv: readonly string[], run: Runner = spawnRunner, env: No
   }
   if (command === "check-stable" && rest.length === 2) return report(checkStable(rest[0]!, rest[1]!, run));
   if (command === "inherit" && rest.length === 2) {
-    const result = inheritChecks(rest[0]!, rest[1]!, env.GITHUB_ACTOR ?? "", run);
+    const result = inheritChecks(rest[0]!, rest[1]!, { object: env.PUSHED_OBJECT ?? "", actor: env.GITHUB_ACTOR ?? "", triggeringActor: env.TRIGGERING_ACTOR ?? "" }, run);
     console.error(result.message);
     if (!result.ok) return 1;
     if (result.bypass && env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `**${result.bypass}**\n`);

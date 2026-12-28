@@ -1017,11 +1017,21 @@ describe("release.yml", () => {
     });
   });
 
+  test("a run by hand on a tag's ref never holds up the tag's own run, and two pushes of one tag wait for each other", () => {
+    const { group, "cancel-in-progress": cancel } = (release as Workflow & { concurrency: { group: string; "cancel-in-progress": boolean } }).concurrency;
+    const groupOf = (event: string, tag: string) => fill(group, { "github.event_name": event, "github.ref_name": tag });
+    expect(groupOf("workflow_dispatch", "v1.0.0-rc.1")).not.toBe(groupOf("push", "v1.0.0-rc.1"));
+    expect(groupOf("push", "v1.0.0-rc.1")).toBe("release-push-v1.0.0-rc.1");
+    expect(groupOf("push", "v1.0.0-rc.2")).not.toBe(groupOf("push", "v1.0.0-rc.1"));
+    expect(group.match(/github\.\w+/g)!.sort()).toEqual(["github.event_name", "github.ref_name"]);
+    expect(cancel).toBe(false);
+  });
+
   test("the version job asks GitHub what the tag inherits, with a token that reads runs", () => {
     const version = release.jobs.version!;
     const step = version.steps.find((step) => step.id === "inherit")!;
     expect(step.run).toBe('bun scripts/release-rules.ts inherit "$GITHUB_REF_NAME" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"');
-    expect(step.env).toEqual({ GH_TOKEN: "${{ github.token }}" });
+    expect(step.env).toEqual({ GH_TOKEN: "${{ github.token }}", PUSHED_OBJECT: "${{ github.event.after }}", TRIGGERING_ACTOR: "${{ github.triggering_actor }}" });
     expect(version.permissions).toEqual({ contents: "read", actions: "read" });
   });
 

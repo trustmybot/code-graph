@@ -12,15 +12,19 @@ name: release
 # Started by hand, normally on dev before an rc tag, it runs every check and build and releases
 # nothing, on a tag's ref neither. A pushed tag runs no check: `version` holds it to the run by hand
 # that passed on its commit, and `publish` releases that run's packages (docs/RELEASE.md, section 3).
-# The packages alone are built again, when that run's are gone or an admin bypassed the checks.
+# An rc tag without such a run is refused, unless an admin bypasses the checks; a stable tag, unless an
+# rc's own run published from its commit. The packages alone are built again, when no passed run's are
+# left or an admin bypassed the checks.
 
 on:
   push:
     tags: ["**"]
   workflow_dispatch:
 
+# Two pushes of one tag wait for each other. A run by hand on the tag's ref releases nothing, so it has
+# its own group: queued for a macOS machine, it would hold up the tag's re-run.
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.event_name }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -56,13 +60,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
-      # Refuses an rc tag whose commit no run by hand passed on, unless an admin bypasses the checks,
-      # and names the run whose packages are released, if they are still there.
+      # Refuses a tag whose commit no run by hand passed on, unless an admin bypasses the checks of an rc
+      # tag, or an rc's own run published from a stable tag's commit. Names the run whose packages are
+      # released, if they are still there. A bypass counts only in the tag object this push delivered:
+      # `after` is that object, not its commit, and stays the same on a re-run.
       - name: Find what the tag inherits
         id: inherit
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
+          PUSHED_OBJECT: ${{ github.event.after }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
         run: bun scripts/release-rules.ts inherit "$GITHUB_REF_NAME" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
   # The whole suite on the run's commit. ci.yml's test job runs only the tests a pull request's change

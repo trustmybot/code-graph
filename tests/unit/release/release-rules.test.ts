@@ -16,6 +16,7 @@ import {
   tagChannel,
   type RunResult,
   type Runner,
+  type TagPush,
 } from "../../../scripts/release-rules.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 
@@ -24,6 +25,7 @@ setDefaultTimeout(30_000);
 
 const SHA = "a".repeat(40);
 const OTHER = "b".repeat(40);
+const TAG_OBJECT = "c".repeat(40);
 
 type Call = { program: string; args: readonly string[] };
 
@@ -238,14 +240,18 @@ type GitHub = {
   /** The message of the annotated tag; a lightweight tag when left out. */
   message?: string;
   tagCommit?: string;
+  /** The object the tag's ref holds. */
+  tagObject?: string;
   permission?: string;
+  /** The accounts whose permission is not `permission`. */
+  permissions?: Record<string, string>;
   /** Answers that replace GitHub's, by a part of the path asked for. */
   answers?: Record<string, RunResult>;
   pageSize?: number;
 };
 
 /** GitHub's API as the rules read it, each list cut into pages as `gh api --paginate --slurp` gives them. */
-function github({ runs = [], tags = { [RC]: SHA }, message, tagCommit = SHA, permission = "admin", answers = {}, pageSize = 100 }: GitHub) {
+function github({ runs = [], tags = { [RC]: SHA }, message, tagCommit = SHA, tagObject = message === undefined ? tagCommit : TAG_OBJECT, permission = "admin", permissions = {}, answers = {}, pageSize = 100 }: GitHub) {
   const list = (key: string, all: readonly unknown[]): RunResult => {
     const pages: unknown[] = [];
     for (let at = 0; at === 0 || at < all.length; at += pageSize) pages.push({ total_count: all.length, [key]: all.slice(at, at + pageSize) });
@@ -258,9 +264,10 @@ function github({ runs = [], tags = { [RC]: SHA }, message, tagCommit = SHA, per
       const asked = args.at(-1)!;
       for (const [part, answer] of Object.entries(answers)) if (asked.includes(part)) return answer;
       const at = asked.replace(`repos/${SOURCE_REPO}/`, "");
-      if (at.startsWith("git/ref/tags/")) return ok(JSON.stringify({ object: message === undefined ? { type: "commit", sha: tagCommit } : { type: "tag", sha: "c".repeat(40) } }));
-      if (at === `git/tags/${"c".repeat(40)}`) return ok(JSON.stringify({ message, object: { type: "commit", sha: tagCommit } }));
-      if (at.startsWith("collaborators/")) return ok(JSON.stringify({ permission }));
+      if (at.startsWith("git/ref/tags/")) return ok(JSON.stringify({ object: { type: message === undefined ? "commit" : "tag", sha: tagObject } }));
+      if (at === `git/tags/${tagObject}`) return ok(JSON.stringify({ message, object: { type: "commit", sha: tagCommit } }));
+      const account = /^collaborators\/(.+)\/permission$/.exec(at)?.[1];
+      if (account) return ok(JSON.stringify({ permission: permissions[account] ?? permission }));
       if (!args.includes("--paginate") || !args.includes("--slurp")) return undefined;
       if (at.startsWith("actions/workflows/release.yml/runs?")) return list("workflow_runs", runs.map(({ id, head_sha = SHA, head_branch = "dev", event = "workflow_dispatch" }) => ({ id, head_sha, head_branch, event })));
       const [, id, key] = /^actions\/runs\/(\d+)\/(jobs|artifacts)\?/.exec(at) ?? [];
@@ -271,7 +278,9 @@ function github({ runs = [], tags = { [RC]: SHA }, message, tagCommit = SHA, per
     },
   ]);
 }
-const inherit = (state: GitHub, tag = RC, actor = "octo-admin") => inheritChecks(tag, SHA, actor, github(state).run);
+/** An admin's push of an annotated tag, in its first attempt. */
+const PUSH: TagPush = { object: TAG_OBJECT, actor: "octo-admin", triggeringActor: "octo-admin" };
+const inherit = (state: GitHub, tag = RC, push: Partial<TagPush> = {}) => inheritChecks(tag, SHA, { ...PUSH, ...push }, github(state).run);
 
 describe("inherit: an rc's tag", () => {
   test("takes the packages of the run by hand that passed on its commit", () => {
@@ -359,7 +368,7 @@ describe("inherit: the bypass", () => {
 
   test("asks GitHub about the account that pushed the tag", () => {
     const { run, calls } = github({ message });
-    inheritChecks(RC, SHA, "octo-admin", run);
+    inheritChecks(RC, SHA, PUSH, run);
     expect(calls.map((call) => call.args.at(-1))).toContain(`repos/${SOURCE_REPO}/collaborators/octo-admin/permission`);
   });
 
@@ -369,7 +378,41 @@ describe("inherit: the bypass", () => {
       expect(verdict.ok).toBe(false);
       expect(verdict.message).toContain("octo-admin");
     }
-    expect(inherit({ message }, RC, "").ok).toBe(false);
+    expect(inherit({ message }, RC, { actor: "" }).ok).toBe(false);
+  });
+
+  test("an admin's refused tag, replaced on its commit by a writer's that asks for a bypass, is refused when the admin's run is re-run", () => {
+    const pushedByAdmin = { object: TAG_OBJECT, actor: "octo-admin" };
+    expect(inherit({ message: "v1.2.0-rc.1" }, RC, pushedByAdmin).ok).toBe(false);
+    const replaced = { message, tagObject: "d".repeat(40), permissions: { "octo-writer": "write" } };
+    expect(inherit(replaced, RC, { object: replaced.tagObject, actor: "octo-writer", triggeringActor: "octo-writer" }).ok).toBe(false);
+    for (const triggeringActor of ["octo-writer", "octo-admin"]) {
+      const verdict = inherit(replaced, RC, { ...pushedByAdmin, triggeringActor });
+      expect(verdict.ok).toBe(false);
+      expect(verdict.message).toContain("push it again");
+      expect(verdict.message).toContain("new rc number");
+    }
+  });
+
+  test("a lightweight tag replaced by an annotated one that asks for a bypass is refused, and inherits a passed run as it is", () => {
+    const lightweight = { object: SHA };
+    expect(inherit({ message }, RC, lightweight).ok).toBe(false);
+    expect(inherit({}, RC, lightweight).ok).toBe(false);
+    expect(inherit({ runs: [{ id: 7, jobs: PASSED }] }, RC, lightweight)).toMatchObject({ ok: true, packagesRun: 7, bypass: null });
+  });
+
+  test("is refused when nothing says which tag object was pushed, or who started the attempt", () => {
+    for (const missing of [{ object: "" }, { object: " " }, { triggeringActor: "" }]) expect({ missing, ok: inherit({ message }, RC, missing).ok }).toEqual({ missing, ok: false });
+    expect(inherit({ message }, RC, { object: "" }).message).toContain("push it again");
+  });
+
+  test("a re-run counts only when an admin started it, and still names the account that pushed", () => {
+    const permissions = { "octo-writer": "write" };
+    const byWriter = inherit({ message, permissions }, RC, { triggeringActor: "octo-writer" });
+    expect(byWriter.ok).toBe(false);
+    expect(byWriter.message).toContain("octo-writer");
+    expect(inherit({ message, permissions }, RC, { actor: "octo-writer" }).ok).toBe(false);
+    expect(inherit({ message, permissions }, RC, { triggeringActor: "other-admin" })).toMatchObject({ ok: true, bypass: "Release checks bypassed by octo-admin: GitHub has no Windows machine" });
   });
 
   test("is refused when GitHub does not say who is an admin", () => {
@@ -386,7 +429,7 @@ describe("inherit: the bypass", () => {
 
   test("a stable tag takes none: its message is not read, and check-stable still wants an rc", () => {
     const { run, calls } = github({ message });
-    expect(inheritChecks("v1.2.0", SHA, "octo-admin", run).ok).toBe(false);
+    expect(inheritChecks("v1.2.0", SHA, PUSH, run).ok).toBe(false);
     expect(calls.some((call) => call.args.at(-1)!.includes("/git/"))).toBe(false);
     expect(checkStable("v1.2.0", SHA, stub([...repo({}, [])]).run).ok).toBe(false);
   });
@@ -448,7 +491,7 @@ describe("inherit: a stable tag", () => {
     expect(inherit({ runs: [rcRun()], answers: { "event=push": fail("HTTP 502") } }, "v1.2.0").message).toContain("HTTP 502");
     const { run } = github({});
     const withoutGit: Runner = (program, args) => (program === "git" ? fail("not a git repository") : run(program, args));
-    expect(inheritChecks("v1.2.0", SHA, "octo-admin", withoutGit)).toMatchObject({ ok: false, message: expect.stringContaining("not a git repository") });
+    expect(inheritChecks("v1.2.0", SHA, PUSH, withoutGit)).toMatchObject({ ok: false, message: expect.stringContaining("not a git repository") });
   });
 
   test("any other tag is refused", () => {
@@ -463,14 +506,14 @@ describe("the inherit command", () => {
   });
   afterEach(() => rmSync(folder, { recursive: true, force: true }));
 
-  function command(state: GitHub): { code: number; out: string; error: string } {
+  function command(state: GitHub, env: NodeJS.ProcessEnv = {}): { code: number; out: string; error: string } {
     const { log, error } = console;
     const out: string[] = [];
     const errors: string[] = [];
     console.log = (line: string) => out.push(line);
     console.error = (line: string) => errors.push(line);
     try {
-      const code = main(["inherit", RC, SHA], github(state).run, { GITHUB_ACTOR: "octo-admin", GITHUB_STEP_SUMMARY: path.join(folder, "summary.md") });
+      const code = main(["inherit", RC, SHA], github(state).run, { PUSHED_OBJECT: TAG_OBJECT, GITHUB_ACTOR: "octo-admin", TRIGGERING_ACTOR: "octo-admin", GITHUB_STEP_SUMMARY: path.join(folder, "summary.md"), ...env });
       return { code, out: out.join("\n"), error: errors.join("\n") };
     } finally {
       Object.assign(console, { log, error });
@@ -482,6 +525,12 @@ describe("the inherit command", () => {
     const refused = command({});
     expect(refused).toMatchObject({ code: 1, out: "" });
     expect(refused.error).toContain("is refused");
+  });
+
+  test("refuses a bypass when the environment lacks a value or holds another tag object", () => {
+    for (const env of [{ PUSHED_OBJECT: undefined }, { PUSHED_OBJECT: OTHER }, { GITHUB_ACTOR: undefined }, { TRIGGERING_ACTOR: undefined }]) {
+      expect(command({ message: "Bypass-checks: urgent" }, env)).toMatchObject({ code: 1, out: "" });
+    }
   });
 
   test("writes a bypass to the run's summary", () => {
