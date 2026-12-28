@@ -378,13 +378,17 @@ mod tests {
     use super::{Run, copies, is_canonical, run_by, run_in};
     use rusqlite::Connection;
 
+    struct Edge {
+        from: i64,
+        to: i64,
+        kind: &'static str,
+        hint: Option<&'static str>,
+        call_state: Option<&'static str>,
+    }
+
     /// A graph of the symbols, each `(id, file, qualified name, parent, signature)`, a class when it
-    /// has no parent, and of the edges, each `(from, to, kind, hint, call state)`.
-    fn graph(
-        lang: &str,
-        symbols: &[(i64, &str, Option<i64>, &str)],
-        edges: &[(i64, i64, &str, Option<&str>, Option<&str>)],
-    ) -> Connection {
+    /// has no parent, and of the edges.
+    fn graph(lang: &str, symbols: &[(i64, &str, Option<i64>, &str)], edges: &[Edge]) -> Connection {
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             "CREATE TABLE files (layer TEXT, path TEXT, lang TEXT);
@@ -419,10 +423,10 @@ mod tests {
             )
             .unwrap();
         }
-        for (from, to, kind, hint, state) in edges {
+        for edge in edges {
             db.execute(
                 "INSERT INTO edges VALUES (?, ?, ?, ?, ?)",
-                rusqlite::params![from, to, kind, hint, state],
+                rusqlite::params![edge.from, edge.to, edge.kind, edge.hint, edge.call_state],
             )
             .unwrap();
         }
@@ -439,8 +443,25 @@ mod tests {
         }
     }
 
-    const EXTENDS: (&str, Option<&str>, Option<&str>) = ("instantiates", None, None);
-    const HERITAGE: (&str, Option<&str>, Option<&str>) = ("uses_type", Some("<heritage>"), None);
+    fn extends(from: i64, to: i64) -> Edge {
+        Edge {
+            from,
+            to,
+            kind: "instantiates",
+            hint: None,
+            call_state: None,
+        }
+    }
+
+    fn heritage(from: i64, to: i64) -> Edge {
+        Edge {
+            from,
+            to,
+            kind: "uses_type",
+            hint: Some("<heritage>"),
+            call_state: None,
+        }
+    }
 
     fn sorted(mut runs: Vec<Run>) -> Vec<(i64, i64, i64)> {
         runs.sort_by_key(|run| (run.constructor, run.class));
@@ -469,7 +490,7 @@ mod tests {
                 (3, "B", None, "class B : public A"),
                 (4, "B.B", Some(3), "B(const B&) = delete;"),
             ],
-            &[(3, 1, HERITAGE.0, HERITAGE.1, HERITAGE.2)],
+            &[heritage(3, 1)],
         );
         let mut runs = run_by(&db, &[2]).unwrap();
         runs.sort_by_key(|run| run.class);
@@ -495,7 +516,6 @@ mod tests {
     #[test]
     fn a_constructor_runs_for_its_class_and_those_below_with_none_of_their_own_through_a_cycle() {
         // 3 and 4 extend 1, 4 with a constructor; 5 extends 3 and 3 extends 5 again; 6 extends 4.
-        let clause = |from, to| (from, to, EXTENDS.0, EXTENDS.1, EXTENDS.2);
         let db = graph(
             "typescript",
             &[
@@ -508,11 +528,11 @@ mod tests {
                 (7, "C.constructor", Some(4), "constructor()"),
             ],
             &[
-                clause(3, 1),
-                clause(4, 1),
-                clause(5, 3),
-                clause(3, 5),
-                clause(6, 4),
+                extends(3, 1),
+                extends(4, 1),
+                extends(5, 3),
+                extends(3, 5),
+                extends(6, 4),
             ],
         );
         assert_eq!(
@@ -535,7 +555,7 @@ mod tests {
                 (3, "A.A", Some(1), "A(int n)"),
                 (4, "B", None, "class B extends A"),
             ],
-            &[(4, 1, HERITAGE.0, HERITAGE.1, HERITAGE.2)],
+            &[heritage(4, 1)],
         );
         assert_eq!(sorted(run_by(&db, &[2]).unwrap()), [(2, 1, 2), (2, 4, 2)]);
         assert_eq!(run_in(&db, &[4]).unwrap(), [run(2, 4, 2), run(3, 4, 2)]);
@@ -550,7 +570,7 @@ mod tests {
                 (2, "A.constructor", Some(1), "constructor()"),
                 (3, "B", None, ""),
             ],
-            &[(3, 1, HERITAGE.0, HERITAGE.1, HERITAGE.2)],
+            &[heritage(3, 1)],
         );
         assert_eq!(run_by(&db, &[2]).unwrap(), [run(2, 1, 1)]);
         assert_eq!(run_in(&db, &[3]).unwrap(), []);

@@ -34,7 +34,7 @@ use crate::tree16::{
 use builtins::BUILTINS;
 use flow::{Several, Use};
 use holders::{AttributeDefaults, Defaults, attribute_defaults, parameter_defaults};
-use reads::{dotted_pattern, is_read};
+use reads::{dotted_pattern, gives_value, is_read, is_target};
 use scopes::{
     Binding, BodyNames, body_names, defined_more_than_once, field_text, global_names,
     has_type_parameter, import_names, is_scope, module_bindings_once, param_name, rebound_globals,
@@ -396,6 +396,54 @@ fn py_fields(cls: Node<'_>, bindings: &HashMap<String, Binding>, src: &Source16)
         }
     }
     sorted_utf16(fields)
+}
+
+/// The names a read of an object's attribute gives no plain method of the class for, though a `def` of
+/// the name may be its own or a parent's: an accessor, and a name a method binds on `self` or `cls`;
+/// but for the class's `fields` (`py_fields`), which say so already.
+fn no_plain_method(cls: Node<'_>, fields: &[String], src: &Source16) -> Vec<String> {
+    let Some(body) = cls.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    let (mut assignments, mut methods) = (Vec::new(), Vec::new());
+    assignments_in(body, &mut assignments, &mut methods);
+    let accessors = methods
+        .into_iter()
+        .filter(|m| is_accessor(*m, src))
+        .filter_map(|m| field_text(m, "name", src));
+    let bound = descendants_of_type(body, &["attribute"])
+        .into_iter()
+        .filter(|a| {
+            a.child_by_field_name("object")
+                .is_some_and(|o| o.kind() == "identifier" && is_receiver_of_class(&src.text(o)))
+                && is_target(*a)
+                && nearest_class(*a).map(|c| c.id()) == Some(cls.id())
+        })
+        .filter_map(|a| field_text(a, "attribute", src));
+    let names = accessors.chain(bound).filter(|n| !fields.contains(n));
+    sorted_utf16(names.collect())
+}
+
+/// Whether a method is an accessor by a decorator: `@property` or one named after it, such as
+/// `@functools.cached_property`, or a part of a property, `@total.setter`.
+fn is_accessor(method: Node<'_>, src: &Source16) -> bool {
+    let Some(definition) = method
+        .parent()
+        .filter(|p| p.kind() == "decorated_definition")
+    else {
+        return false;
+    };
+    named(definition)
+        .into_iter()
+        .filter(|d| d.kind() == "decorator")
+        .filter_map(|d| named(d).into_iter().find(|c| c.kind() != "comment"))
+        .filter_map(|c| match c.kind() {
+            "call" => called_name(c, src),
+            _ => target_name(c, src),
+        })
+        .any(|name| {
+            name.ends_with("property") || matches!(name.as_str(), "setter" | "getter" | "deleter")
+        })
 }
 
 /// `assignmentTargets`: each target of an assignment chain, and the value at its end.
@@ -966,6 +1014,15 @@ impl<'t> Py<'t> {
         self.out.push_edge(ExtractedEdge {
             type_only: type_only.then_some(1),
             ..written(0, e)
+        });
+    }
+
+    /// `edge` of an attribute read or written as a field.
+    fn field_edge(&mut self, attribute: Node<'_>, src: usize, e: Edge<'_>) {
+        let no_value = e.kind == "reads_field" && !gives_value(attribute);
+        self.out.push_edge(ExtractedEdge {
+            no_value: no_value.then_some(1),
+            ..written(src, e)
         });
     }
 
@@ -2206,7 +2263,8 @@ impl<'t> Py<'t> {
                         let pos = Some(start(attribute));
                         let cls = at.cls.clone().filter(|c| !c.is_empty());
                         match cls.filter(|_| is_name && is_receiver_of_class(&object_text)) {
-                            Some(cls) => self.edge(
+                            Some(cls) => self.field_edge(
+                                node,
                                 at.scope,
                                 Edge {
                                     kind,
@@ -2236,7 +2294,8 @@ impl<'t> Py<'t> {
                                         && s.kind() == "function_definition")
                                 }) || is_name
                                     && self.is_unproven_object(object, &object_text);
-                                self.edge(
+                                self.field_edge(
+                                    node,
                                     at.scope,
                                     Edge {
                                         kind,
@@ -2339,8 +2398,12 @@ impl<'t> Py<'t> {
         self.keep_class_types(node, id);
         let bindings = self.bindings_of(node);
         let fields = py_fields(node, &bindings, self.src);
+        let data = no_plain_method(node, &fields, self.src);
         if !fields.is_empty() {
             self.out.symbol_mut(id).fields = Some(fields);
+        }
+        if !data.is_empty() {
+            self.out.symbol_mut(id).data = Some(data);
         }
         *next = Around {
             scope: id,
@@ -2649,6 +2712,22 @@ mod tests {
     }
 
     #[test]
+    fn an_attribute_that_is_a_target_a_callee_or_in_an_annotation_gives_no_value() {
+        let src = "for a.t1 in a.r1: pass\nwith a.r2 as a.t2, cm as (a.t3, x): pass\n[1 for [a.t4, *a.t5] in a.r3]\n(a.t6)()\nv: a.t7 = a.r4\nfor a.r5.t8 in xs: pass\nfor xs[a.r6] in xs: pass\n@a.r7.hook\ndef f(p: a.t9 = a.r8): pass\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let reads = x.edges.iter().filter(|e| e.kind == "reads_field");
+        let (none, value): (Vec<_>, Vec<_>) = reads.partition(|e| e.no_value == Some(1));
+        let names = |edges: Vec<&crate::contract::ExtractedEdge>| {
+            let mut names: Vec<String> = edges.iter().map(|e| e.dst_name.clone()).collect();
+            names.sort();
+            names
+        };
+        let numbered = |c: char, n: usize| (1..=n).map(|i| format!("{c}{i}")).collect::<Vec<_>>();
+        assert_eq!(names(none), numbered('t', 9));
+        assert_eq!(names(value), numbered('r', 8));
+    }
+
+    #[test]
     fn a_class_its_method_and_a_call_on_self() {
         let src = "class A(Base):\n    def run(self):\n        self.go()\n";
         let x = extract_python("a.py", src).expect("python reads");
@@ -2699,5 +2778,18 @@ mod tests {
             (read.src, read.kind.as_str(), read.dst_name.as_str()),
             (1, "reads_data", "moves")
         );
+    }
+
+    #[test]
+    fn a_class_lists_its_accessors_and_the_names_its_methods_bind_on_self() {
+        let src = "class A:\n    @property\n    def p(self): return self.plain\n    @p.setter\n    def p(self, v): self.kept = v\n    @functools.cached_property\n    def c(self): pass\n    @cache()\n    def plain(self): pass\n    def rebound(self): pass\n    def f(self, other):\n        self.rebound = other\n        for self.looped in other: pass\n        other.left = 1\nclass B:\n    def plain(self): return self.plain\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let data = |name: &str| {
+            let class = x.symbols.iter().find(|s| s.qualified_name == name);
+            class.expect("a class").data.clone()
+        };
+        let named = ["c", "looped", "rebound"];
+        assert_eq!(data("A"), Some(named.map(String::from).to_vec()));
+        assert_eq!(data("B"), None);
     }
 }

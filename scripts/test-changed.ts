@@ -19,7 +19,7 @@ import path from "node:path";
 import { parseArgs } from "node:util";
 import { cargoOrExit, runCargo } from "./build-native.ts";
 
-const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts", "python-constructions", "python-narrowing"];
+const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts", "python-constructions", "python-narrowing", "python-method-reads"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules"];
 const JAVA_TOOL = ["java-tool", "java-may-edges", "java-type-uses", "java-cross-file-reads"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", "native/typescript"];
@@ -43,10 +43,10 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/build/src/database": ["native/graph-db", "layer-note-kinds", "standard-terms-migration", "strategy-rename-migration", "miss-lookup-migration"],
   "rust/build/src/git_source": ["native/call-environment", "native/rest-tooling", "no-commit"],
   "rust/build/src/languages": ["native/file-choice", "stylesheet-selectors"],
-  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "sql-call-site", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
+  "rust/build/src/layer": ["native/build", "native/graph-db", "cli/checkout-layers", "sql-call-site", "type-uses", "type-only-imports", "value-references", "path-constants", "deep-files", "typescript/holder-defaults", "typescript/field-instantiation", "python-holder-defaults", "python-possible-bindings", "python-method-reads", "rust-macro-calls", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "dead-interfaces", "typescript/namespace-reexports", "typescript/missed-uses", "dead-languages", "rust-test-marks"],
   "rust/build/src/lib": ["native/file-choice", "minified", "not-read"],
   "rust/build/src/selector_links": ["selector-links"],
-  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "tool-error-notes", "deep-files", "python-holder-defaults", "rust-macro-calls"],
+  "rust/build/src/tool_edges": ["resolution-strategies", "layer-note-kinds", "tool-error-notes", "deep-files", "python-holder-defaults", "python-method-reads", "rust-macro-calls"],
 
   "rust/cli": ["cli/cli", "native/cli-parity"],
   "rust/cli/src/build": ["cli/cli", "native/cli-build-parity"],
@@ -75,7 +75,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/html": ["selector-links"],
   "rust/extract/src/java": ["java-type-uses", "local-class-scope", "java", "java-fields", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages"],
   "rust/extract/src/perl": ["perl", "native/code-languages"],
-  "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "python-type-uses", "native/python", "dead-languages"],
+  "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-method-reads", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "python-type-uses", "native/python", "dead-languages"],
   "rust/extract/src/python/flow": ["python-bindings", "python-possible-bindings", "native/python"],
   "rust/extract/src/python/passed_sql": ["sql-call-site", "native/python"],
   "rust/extract/src/python/reads": ["value-references", "native/python"],
@@ -145,7 +145,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/resolve/src/import_config": [...RESOLVE, "typescript/missed-uses"],
   "rust/resolve/src/json": [...RESOLVE, "deep-files"],
   "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
-  "rust/resolve/src/resolver": [...RESOLVE, "typescript/namespace-reexports", "type-uses", "rust-type-uses", "rust-type-sources", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages"],
+  "rust/resolve/src/resolver": [...RESOLVE, "python-method-reads", "typescript/namespace-reexports", "type-uses", "rust-type-uses", "rust-type-sources", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages"],
   "rust/resolve/src/resolver/c_types": ["c-type-uses"],
   "rust/resolve/src/resolver/java": ["java-type-uses", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls"],
   "rust/resolve/src/resolver/python_types": ["python-type-uses"],
@@ -168,7 +168,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/tools/src/room": ["cli/diff"],
   "rust/tools/src/running": ["cli/diff-interrupt", "helper-failures", "native/typescript-tools", "native/go-tools", "native/java-tools", "native/rust-tools", "pyrefly-tool"],
   "rust/tools/src/rust": ["rust-tool-proofs", "native/rust-tools", "rust-tool", "rust-may-edges", "rust-unresolved-reasons", "rust-missing-crates", "rust-vendored-crates"],
-  "rust/tools/src/ty": ["native/ty-tool", "python-scripts", "python-constructions", "python-narrowing"],
+  "rust/tools/src/ty": ["native/ty-tool", "python-scripts", "python-constructions", "python-narrowing", "python-method-reads"],
   "rust/tools/src/typescript": ["native/typescript-tools", ...COMPILER_FAILURES],
 
   "src/index": ["package-root-exports", "package-switch", "tools-not-carried"],

@@ -672,6 +672,16 @@ fn may_constructions_into(
     Ok(refs)
 }
 
+/// A construction as its edge has it: of `class`, with `candidates` when a may edge holds it.
+struct WrittenConstruction {
+    class: i64,
+    line: Option<i64>,
+    edge: String,
+    rule: String,
+    candidates: Option<i64>,
+    may_copy: bool,
+}
+
 /// The possible calls into a constructor by the constructions `row` writes, proven or not.
 fn may_constructions_out_of(
     db: &Connection,
@@ -680,20 +690,38 @@ fn may_constructions_out_of(
 ) -> rusqlite::Result<Vec<MayEdgeRef>> {
     let from = "(e.src_id = ?1 OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?1))";
     // A construction in place of a may edge has no candidates of its own.
-    let written: Vec<(i64, Option<i64>, String, String, Option<i64>, bool)> = db
+    let written: Vec<WrittenConstruction> = db
         .prepare_cached(&format!(
             "SELECT e.dst_id, e.line, e.kind, '{SEVERAL_CONSTRUCTORS}', NULL, {MAY_COPY} FROM edges e WHERE {from} AND e.dst_id IS NOT NULL AND {CONSTRUCTION}
             UNION ALL SELECT e.dst_id, e.line, e.kind, e.rule, e.candidates, 0 FROM may_edges e WHERE {from} AND e.layer = ?2 AND {MAY_CONSTRUCTION} ORDER BY 2, 1"
         ))?
         .query_map(params![row.id, layer], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+            Ok(WrittenConstruction {
+                class: r.get(0)?,
+                line: r.get(1)?,
+                edge: r.get(2)?,
+                rule: r.get(3)?,
+                candidates: r.get(4)?,
+                may_copy: r.get(5)?,
+            })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let classes: Vec<i64> = written.iter().map(|(class, ..)| *class).collect();
+    let classes: Vec<i64> = written
+        .iter()
+        .map(|construction| construction.class)
+        .collect();
     let runs = constructors::by_class(&constructors::run_in(db, &classes)?);
     let named = constructors_named(db, runs.values().flatten())?;
     let mut refs = Vec::new();
-    for (class, line, edge, rule, candidates, may_copy) in written {
+    for WrittenConstruction {
+        class,
+        line,
+        edge,
+        rule,
+        candidates,
+        may_copy,
+    } in written
+    {
         for run in runs.get(&class).into_iter().flatten() {
             // A proven run is a callee, and a constructor's own `this(…)` never runs itself.
             let of = run.one_of(may_copy);

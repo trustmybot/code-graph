@@ -21,35 +21,35 @@ scripts beside them, all listed in its `SHA256SUMS` file. A stable
 release is tagged `vX.Y.Z`, a release candidate `vX.Y.Z-rc.N` and a build of the dev branch
 `vX.Y.Z-dev.<n>.gh<PR>`.
 
-There is no stable release yet, and `releases/latest` skips prereleases, so the commands below name
-a release by its tag: replace `<version>` with one from the releases page, such as
-`0.1.0-rc.1`. Releases made before the install scripts were added hold no `install.sh` or
-`install.ps1`. Once a stable release exists, `releases/latest/download/install.sh` works too.
+`releases/latest` is the newest stable release: it skips release candidates and dev builds, and finds
+nothing while no stable release is published. To install any other release, take the script from that
+release's own tag: replace `<version>` with one from the releases page, such as `0.1.0-rc.1`.
 
 **macOS and Linux**, with no Node or npm:
 
 ```sh
+curl -fsSL https://github.com/trustmybot/code-graph/releases/latest/download/install.sh | sh
+# or one release by its version, a release candidate or a dev build included
 curl -fsSL https://github.com/trustmybot/code-graph/releases/download/v<version>/install.sh | sh -s -- --version <version>
-# or the newest prerelease, a release candidate or a dev build
-curl -fsSL https://github.com/trustmybot/code-graph/releases/download/v<version>/install.sh | sh -s -- --dev
 ```
 
 It checks the archive against `SHA256SUMS` and installs nothing on a mismatch, unpacks it into
 `~/.local/lib/code-graph/<version>/`, and links `~/.local/bin/code-graph`. `--prefix DIR` installs
-under another folder. It never edits a shell profile: when the `bin` folder is not on `PATH` it
-prints the line to add. `install.sh --help` lists every option.
+under another folder, and `--dev` installs the newest prerelease. It never edits a shell profile: when
+the `bin` folder is not on `PATH` it prints the line to add. `install.sh --help` lists every option.
 
 **Windows**, in PowerShell:
 
 ```powershell
+irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps1 | iex
+# or one release by its version, a release candidate or a dev build included
 & ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/download/v<version>/install.ps1))) -Version <version>
-# or the newest prerelease, a release candidate or a dev build
-& ([scriptblock]::Create((irm https://github.com/trustmybot/code-graph/releases/download/v<version>/install.ps1))) -Dev
 ```
 
 It makes the same check, unpacks into `%LOCALAPPDATA%\code-graph\<version>\`, writes
 `%LOCALAPPDATA%\code-graph\bin\code-graph.cmd`, and adds that `bin` folder to the user's `PATH`
-unless `-NoModifyPath`. `-InstallDir DIR` installs under another folder.
+unless `-NoModifyPath`. `-InstallDir DIR` installs under another folder, and `-Dev` installs the newest
+prerelease.
 
 **By hand:** download `code-graph-<target>.tar.gz` (`.zip` on Windows) and `SHA256SUMS` from a
 release, check it, and unpack it anywhere: its one folder holds the binary and the files it needs

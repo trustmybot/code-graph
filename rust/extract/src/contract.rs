@@ -146,6 +146,8 @@ pub struct ExtractedSymbol {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fields: Option<Vec<String>>,
     /// The members a TypeScript or JavaScript type declares that hold no function (`data`).
+    /// In Python, the names of a class, none of them in `fields`, whose read gives no plain method:
+    /// its accessors, and the names its methods bind on `self` or `cls`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Vec<String>>,
     /// 1 on the getter of an accessor that has a setter too (`getter`).
@@ -312,6 +314,11 @@ pub struct ExtractedEdge {
     /// Python. It is read from the syntax, never from how the name is used.
     #[serde(rename = "typeOnly", skip_serializing_if = "Option::is_none")]
     pub type_only: Option<u32>,
+    /// 1 on a `reads_field` edge in Python whose attribute gives no value: a loop's, a
+    /// comprehension's or a `with`'s target, a callee in parentheses, or a name in an annotation
+    /// (`noValue`). It is an access of a field all the same, and no use of a method.
+    #[serde(rename = "noValue", skip_serializing_if = "Option::is_none")]
+    pub no_value: Option<u32>,
     /// On an edge to a data source: the call whose argument its SQL is, without which it is none
     /// (`passed`).
     #[serde(skip_serializing_if = "Option::is_none")]

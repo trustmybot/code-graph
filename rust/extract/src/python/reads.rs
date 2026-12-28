@@ -38,6 +38,12 @@ pub fn is_read(node: Node<'_>) -> bool {
     read && !in_annotation(node)
 }
 
+/// Whether an attribute gives what it names as a value: it is no callee, no target and in no
+/// annotation.
+pub fn gives_value(attribute: Node<'_>) -> bool {
+    !is_callee(attribute) && !is_target(attribute) && !in_annotation(attribute)
+}
+
 /// Whether a dotted name is one a `case` reads, `conf.RATE` or the class of `Point()`, and no
 /// capture.
 pub fn dotted_pattern(name: Node<'_>) -> bool {
@@ -72,7 +78,7 @@ fn is_decorator_name(attribute: Node<'_>) -> bool {
 
 /// Whether a name is written to, itself or as an item of a tuple or list of targets, or is a
 /// parameter.
-fn is_target(node: Node<'_>) -> bool {
+pub fn is_target(node: Node<'_>) -> bool {
     let mut child = node;
     let parent = ancestors(node).find(|p| {
         let group = TARGET_GROUPS.contains(&p.kind()) || p.kind() == "dictionary_splat_pattern";

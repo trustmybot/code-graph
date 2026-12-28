@@ -801,8 +801,9 @@ mod tests {
     #[test]
     fn a_server_that_ends_midway_leaves_the_answers_it_had_given_and_the_errors_it_showed() {
         let framed = |body: &str| format!("Content-Length: {}\\r\\n\\r\\n{body}", body.len());
+        // No newline ends a body, so request 2 is whole only once the header after it, line 5, is read.
         let script = format!(
-            "read -r line; printf '{}{}{}'; exit 3",
+            "for n in 1 2 3 4 5; do read -r line; done; printf '{}{}{}'; exit 3",
             framed(
                 r#"{"method":"window/showMessage","params":{"type":1,"message":"no settings"}}"#
             ),
