@@ -5,18 +5,30 @@ which tests should I run? It reads a git repo, links
 calls with the language's own compiler or type checker where it has one, and keeps the answers in one
 local file.
 
+It works with TypeScript, JavaScript, Python, Go, Java, Rust, C, C++, Bash, SQL and Perl
+([what each needs](docs/USAGE.md#languages)).
+
+## Example: what breaks if I change this function?
+
+Say you work on [Flask](https://github.com/pallets/flask), a popular Python web framework. It is only an
+example here: code-graph works the same way on your own repo. You want to change a small helper in it,
+`_split_blueprint_path`, and first ask what relies on it:
+
 ```console
-$ code-graph impact _split_blueprint_path     # in the Flask repo, shortened
+$ code-graph impact _split_blueprint_path
 Callers (14):
    1  Request.blueprints  src/flask/wrappers.py:195  calls _split_blueprint_path
    2  Flask.url_for  src/flask/app.py:1245  calls App.inject_url_defaults
    4  login  examples/tutorial/flaskr/auth.py:105  calls url_for
+   ...
 Tests (8):
   tests/test_basic.py  depth 2, reaches App.inject_url_defaults  src/flask/sansio/app.py
+  ...
 ```
 
-It works with TypeScript, JavaScript, Python, Go, Java, Rust, C, C++, Bash, SQL and Perl
-([what each needs](docs/USAGE.md#languages)).
+The answer is shortened here. The number in front counts the steps to your function: `Request.blueprints`
+calls it directly, while `login` reaches it through three other functions. So 14 places may break, some
+of them far from the helper, and 8 test files are the ones to run.
 
 ## Install
 
@@ -73,7 +85,7 @@ Other MCP clients run the same command: `code-graph mcp --repo /path/to/repo`.
 | **Made of** | Files, functions, calls and imports | Areas, such as billing or login, and the links between them |
 | **Who makes it** | code-graph, from your code, with no AI model | You or an agent name the areas; code-graph works out the links |
 | **With code-graph alone** | `code-graph index`, again after new commits | By hand, with `code-graph area set` |
-| **With tmb** | Automatic | Automatic |
+| **With tmb** | tmb keeps it up to date | bro, tmb's planner, writes and updates the areas |
 
 Use both: start from the area to find the right place, then follow the dependencies to change it safely.
 
