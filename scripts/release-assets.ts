@@ -10,7 +10,7 @@
 //       the version scripts/set-version.ts already set
 //   bun scripts/release-assets.ts archive <folder>
 //       packs each npm/<target>/ into <folder> as code-graph-<target>.tar.gz (.zip for Windows),
-//       whose one top folder code-graph-<target>/ holds the package's files but its package.json
+//       whose one top folder code-graph-<target>/ holds the package's files, its package.json among them
 //   bun scripts/release-assets.ts check <version> <folder>
 //       fails unless <folder> holds exactly the release's assets: the seven tarballs, the six
 //       archives, install.sh, install.ps1 and SHA256SUMS
@@ -93,9 +93,9 @@ function run(command: string, args: string[], cwd: string): void {
 
 /**
  * Packs each platform package's folder, `npm/<target>/` under `root`, into `folder` as its archive
- * (archiveName): one top folder, archiveFolder, holding every file of the package but its
- * package.json, with each file's mode kept, so a Unix binary stays executable. Returns the
- * archives' paths. Throws when a platform package's folder is missing, or tar or zip fails.
+ * (archiveName): one top folder, archiveFolder, holding every file of the package, with each
+ * file's mode kept, so a Unix binary stays executable. Its package.json is where the binary reads
+ * the version it prints for --version (rust/cli/src/version.rs). Returns the archives' paths. Throws when a platform package's folder is missing, or tar or zip fails.
  */
 export function packArchives(folder: string, root: string = ROOT): string[] {
   const missing = PLATFORM_TARGETS.map((t) => path.join(root, "npm", t.target)).filter((dir) => !existsSync(dir));
@@ -107,7 +107,7 @@ export function packArchives(folder: string, root: string = ROOT): string[] {
     return PLATFORM_TARGETS.map(({ target, os }) => {
       const source = path.join(root, "npm", target);
       const top = archiveFolder(target);
-      cpSync(source, path.join(staging, top), { recursive: true, filter: (file) => path.relative(source, file) !== "package.json" });
+      cpSync(source, path.join(staging, top), { recursive: true });
       const archive = path.join(destination, archiveName(target));
       rmSync(archive, { force: true });
       if (os === "win32") run("zip", ["-q", "-r", "-X", archive, top], staging);
