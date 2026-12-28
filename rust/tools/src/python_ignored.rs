@@ -34,6 +34,15 @@ fn is_read(name: &str) -> bool {
     name.ends_with(".py") || name.ends_with(".pyi") || name == TYPED
 }
 
+/// Whether a name starts with a drive, as `C:libs`, which Windows reads from that drive's own current
+/// folder and never from the folder it is joined to.
+fn names_a_drive(style: PathStyle, name: &str) -> bool {
+    let bytes = name.as_bytes();
+    style == PathStyle::Windows
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.get(1) == Some(&b':')
+}
+
 /// The repo's folders the settings files (`configs`, each with its text) name for packages, each once.
 /// The repo's top is none: the copy is made of it. A name is read in this path style and given as the
 /// graph names the repo's files.
@@ -42,11 +51,18 @@ fn folders_named(style: PathStyle, configs: &[(String, String)]) -> Vec<String> 
     for (rel, text) in configs {
         let dir = rel.rsplit_once('/').map_or(".", |(dir, _)| dir);
         for folder in package_folders(rel, text) {
-            if !root_of(style, &folder).0.is_empty() || folder.starts_with('~') {
+            let is_elsewhere = !root_of(style, &folder).0.is_empty()
+                || names_a_drive(style, &folder)
+                || folder.starts_with('~');
+            if is_elsewhere {
                 continue;
             }
             let folder = style.slashed(&normalize_as(style, &format!("{dir}/{folder}")));
-            let is_below = folder != "." && folder != ".." && !folder.starts_with("../");
+            // Taking back `.` and `..` may leave a drive first, as in `./C:libs`.
+            let is_below = folder != "."
+                && folder != ".."
+                && !folder.starts_with("../")
+                && !names_a_drive(style, &folder);
             if is_below && !out.contains(&folder) {
                 out.push(folder);
             }
@@ -230,11 +246,17 @@ mod tests {
                 assert_eq!(folders, Vec::<String>::new(), "{style:?} {text}");
             }
         }
-        for folder in [r"C:\libs", "C:/libs", r"\\server\share\libs", r"..\up"] {
+        let of_a_drive = ["C:libs", "c:", r"C:..\libs", "./C:libs", "a/../C:libs"];
+        let absolute = [r"C:\libs", "C:/libs", r"\\server\share\libs", r"..\up"];
+        for folder in of_a_drive.into_iter().chain(absolute) {
             let text = format!("[environment]\nextra-paths = ['{folder}']\n");
             let folders = named(PathStyle::Windows, "ty.toml", &text);
             assert_eq!(folders, Vec::<String>::new(), "{folder}");
         }
+        let text = "[environment]\nextra-paths = ['C:libs', './D:more', 'é:x']\n";
+        let folders = |style| named(style, "ty.toml", text);
+        assert_eq!(folders(PathStyle::Posix), ["C:libs", "D:more", "é:x"]);
+        assert_eq!(folders(PathStyle::Windows), ["é:x"]);
     }
 
     #[cfg(unix)]

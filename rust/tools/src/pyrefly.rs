@@ -1796,6 +1796,18 @@ fn drop_folders_not_taken(
     Ok(())
 }
 
+/// The file on disk that a file Pyrefly names in the repo's copy, at one of `roots`, was read from;
+/// none for a file of the commit or one outside the copy.
+fn file_on_disk<'a>(
+    style: PathStyle,
+    roots: &[String],
+    source: &str,
+    ignored: &'a HashMap<String, PathBuf>,
+) -> Option<&'a PathBuf> {
+    let rel = roots.iter().find_map(|root| style.below(root, source))?;
+    ignored.get(&rel)
+}
+
 fn run_in(
     scratch: &Path,
     files: &[(String, String)],
@@ -1897,11 +1909,9 @@ fn run_in(
     let stub_places = stub_places(&own, &python, &configs);
     let mut report = Report::read(HERE, &out, &repo, files, named || !stubs.is_empty())?;
     // A file read from disk is named by its place there, as the copy goes.
+    let roots = [&own, &repo].map(|root| root.to_string_lossy().into_owned());
     for source in report.sources.values_mut().flatten() {
-        let in_copy = Path::new(source.as_str());
-        let below = in_copy.strip_prefix(&own).or(in_copy.strip_prefix(&repo));
-        let file = below.ok().and_then(|rel| ignored.files.get(rel.to_str()?));
-        if let Some(file) = file {
+        if let Some(file) = file_on_disk(HERE, &roots, source, &ignored.files) {
             *source = file.to_string_lossy().into_owned();
         }
     }
@@ -2939,6 +2949,53 @@ mod tests {
         assert_eq!(report.sites["app.py"][0].targets[0].module, 1);
         assert_eq!(report.errors["app.py"].len(), 1);
         assert!(report.outside.contains("other"));
+    }
+
+    #[test]
+    fn a_file_git_ignores_is_named_by_its_place_on_disk() {
+        let ignored: HashMap<String, PathBuf> = ["libs/ext.py", "libs/pkg/ext.py"]
+            .map(|rel| (rel.to_string(), Path::new("/disk").join(rel)))
+            .into();
+        let named = |style, roots: [&str; 2], source: &str| {
+            let file = file_on_disk(style, &roots.map(str::to_string), source, &ignored)?;
+            Some(file.to_string_lossy().replace('\\', "/"))
+        };
+        let posix = |source: &str| named(PathStyle::Posix, ["/private/s/repo", "/s/repo"], source);
+        let windows = |source: &str| {
+            let roots = [r"C:\Users\runner\s\repo", r"C:\Users\RUNNER~1\s\repo"];
+            named(PathStyle::Windows, roots, source)
+        };
+        let on_disk = |rel: &str| Some(format!("/disk/{rel}"));
+        for root in ["/private/s/repo", "/s/repo"] {
+            for rel in ["libs/ext.py", "libs/pkg/ext.py"] {
+                assert_eq!(posix(&format!("{root}/{rel}")), on_disk(rel), "{root}");
+            }
+        }
+        for source in [
+            "/s/repo/app.py",
+            r"/s/repo/libs\pkg\ext.py",
+            "/s/repo2/libs/ext.py",
+            "/site/libs/ext.py",
+            "libs/ext.py",
+        ] {
+            assert_eq!(posix(source), None, "{source}");
+        }
+        for (source, rel) in [
+            (r"C:\Users\runner\s\repo\libs\pkg\ext.py", "libs/pkg/ext.py"),
+            (r"C:\Users\RUNNER~1\s\repo\libs\ext.py", "libs/ext.py"),
+            (r"\\?\C:\Users\runner\s\repo\libs\ext.py", "libs/ext.py"),
+            ("c:/Users/runner/s/repo/libs/pkg/ext.py", "libs/pkg/ext.py"),
+        ] {
+            assert_eq!(windows(source), on_disk(rel), "{source}");
+        }
+        for source in [
+            r"C:\Users\runner\s\repo\app.py",
+            r"C:\Users\runner\s\repo2\libs\ext.py",
+            r"C:\site\libs\ext.py",
+            r"libs\ext.py",
+        ] {
+            assert_eq!(windows(source), None, "{source}");
+        }
     }
 
     #[test]
