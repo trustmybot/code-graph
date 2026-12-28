@@ -98,7 +98,7 @@ folder. When `code-graph index`, or a host through the package, makes `.code-gra
 | Language | Calls are resolved by | You need |
 |---|---|---|
 | TypeScript, JavaScript | The TypeScript compiler | Node 22.15 or later (on Node 23, 23.5 or later), or Bun, also used when Node is older |
-| Python | Pyrefly or ty | Nothing more |
+| Python | Pyrefly or ty | The project's Python environment, with its packages installed, for calls into them |
 | Go | Go's own type checker | Go |
 | Java | javac | A JDK |
 | Rust | rust-analyzer | The Rust toolchain |
@@ -117,7 +117,8 @@ shows what is in use.
 
 On 11 public Python projects, checked against the calls their own test suites made: 98% of the calls the
 graph states as proven and the tests could judge were right, and it found 83.5% of the calls the tests
-made ([how it is measured](../tests/benchmark/README.md#runtime-edge-recall)). A call that may
+made. That is with Pyrefly; ty scores within 0.3 points ([the figures](RUST_MIGRATION.md#step-5-pythons-modules-on-pyrefly),
+[how they are measured](../tests/benchmark/README.md#runtime-edge-recall)). A call that may
 go somewhere is listed apart, as possible. An empty answer is not proof
 that nothing calls something: `symbol` says how many calls in the code it could not resolve, and
 `unresolved` lists them.
@@ -224,7 +225,7 @@ as `code-graph diff` does. Its `annotations.readOnlyHint` is `false`.
 
 Each tool's description points to its group's lead. Each call reads `<repo>/.code-graph/`, or a
 linked worktree's main checkout's, afresh, so an index run between calls is seen; the server never
-builds the graph of HEAD, so run
+builds the graph of HEAD and never uses the network, so run
 `code-graph index` first and again after new commits (a tool says so when the graph is behind HEAD).
 
 The [README](../README.md#use) has the command for Claude Code. Any other MCP client takes the same one in its JSON config:

@@ -30,7 +30,8 @@ added later that writes is left out until the host chooses to serve it.
 
 By default a session reads `<repo>/.code-graph/graph.db`, or for a linked worktree its main checkout's,
 at the checkout's layer or `base`, chosen on each call as the commands choose it. A host that keeps its
-graph elsewhere names the database, by path (opened read only) or as its own open `bun:sqlite`
+graph elsewhere names the database, by path (opened read only, but
+written by `code_graph_diff`) or as its own open `bun:sqlite`
 `Database` (on Node, `node:sqlite`'s) (never closed by the session), and the layer to answer from:
 
 ```ts

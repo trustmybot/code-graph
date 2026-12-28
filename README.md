@@ -1,8 +1,9 @@
 # code-graph
 
 A map of your code that you and your AI agents can ask: what calls this, what breaks if I change it,
-which tests should I run? It reads a git repo with each language's own compiler or type checker, and
-keeps the answers in one local file.
+which tests should I run? It reads a git repo, links
+calls with the language's own compiler or type checker where it has one, and keeps the answers in one
+local file.
 
 ```console
 $ code-graph impact _split_blueprint_path     # in the Flask repo, shortened
