@@ -8,10 +8,11 @@ flowchart TD
     DEV -->|"every push"| DR["dev-release.yml"]
     DR --> DC["GitHub prerelease vX.Y.Z-dev.n"]
     DEV -->|"started by hand"| RH["release.yml's checks, releasing nothing"]
-    RH -->|"passed"| RT["tag vX.Y.Z-rc.N on that commit"]
-    RT --> RW["release.yml"]
+    RH -->|"passed, or an admin's bypass"| RT["tag vX.Y.Z-rc.N on that commit"]
+    RT --> RW["release.yml, running no check"]
+    RH -->|"its packages, kept 90 days"| RW
     RW --> RC["GitHub prerelease vX.Y.Z-rc.N"]
-    DEV --> ST["tag vX.Y.Z on the rc's commit"]
+    RC --> ST["tag vX.Y.Z on the rc's commit"]
     ST --> RW
     RW --> SC["GitHub release vX.Y.Z"]
 ```
@@ -35,13 +36,14 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 
 ## 1a. What runs when
 
-**A push to `dev` or `main` runs static checks and lint, a pull request adds the tests its change reaches, and `release.yml` runs everything, started by hand before a tag and again by the rc or stable tag.**
+**A push to `dev` or `main` runs static checks and lint, a pull request adds the tests its change reaches, and `release.yml` runs everything, started by hand before an rc tag. The rc and stable tags inherit that run's result and run no check again.**
 
 | Event | Workflow | What runs |
 |---|---|---|
 | a push to `dev` or `main` | `ci.yml`, jobs `static` and `test`, on Linux | Typecheck, the import boundaries, `cargo fmt --check`, `tests/lint` and the link check. No other test, no build of the Rust core, no language tool. A push to `dev` also makes the dev build (section 2). |
 | a pull request | `ci.yml`, on Linux, several jobs side by side | The same, and the tests `bun run test:changed origin/<base>` picks, with only what they need built or installed. |
-| a tag `vX.Y.Z-rc.N` or `vX.Y.Z`, or a run started by hand before one (section 4) | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; each language tool, the tests of the crate that runs them and `install.ps1` on Windows; the six packages, `alpine`'s in its container. |
+| a run started by hand before an rc tag (section 4) | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; each language tool, the tests of the crate that runs them and `install.ps1` on Windows; the six packages, `alpine`'s in its container. Nothing is released. |
+| a tag `vX.Y.Z-rc.N` or `vX.Y.Z` | `release.yml` (section 3) | No check: the release alone, from the packages of the passed run on the tag's commit. Only when those are gone, the six packages are built and smoke-tested again. |
 
 The jobs of `ci.yml`. `test` is the one check the rulesets require:
 
@@ -74,8 +76,8 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 
 - **Example.** A pull request changes `rust/read/src/near.rs`. It runs `cargo test -p code-graph-read` and `tests/unit/near-names.test.ts`.
 - **Edge case.** Only prose changed. No test is picked, and the link check still runs.
-- **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the `test` job of `release.yml` fails, in the run by hand before the tag. Fix it on `dev`, and add the test to the row if the change should have reached it.
-- **Edge case.** clippy, the tests on macOS and all the tests on Windows run in `release.yml` alone, so what they find shows first in the run by hand before the tag (section 4).
+- **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the `test` job of `release.yml` fails, in the run by hand before the rc tag. Fix it on `dev`, and add the test to the row if the change should have reached it.
+- **Edge case.** clippy, the tests on macOS and all the tests on Windows run only in `release.yml`'s run by hand, so what they find shows first there, before the rc tag (section 4).
 
 ## 2. Every push to `dev` makes a dev build
 
@@ -94,26 +96,31 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 
 ## 3. Tags: `vX.Y.Z-rc.N` and `vX.Y.Z`
 
-**`release.yml` runs on every pushed tag. The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had. Started by hand on a branch, it runs the same checks and builds and releases nothing.**
+**`release.yml` runs on every pushed tag. The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had. A tag runs no check: it inherits the result and the packages of the run by hand that passed on its commit. Started by hand, `release.yml` runs every check and build and releases nothing.**
 
-A pushed tag alone releases: in a run by hand, `version` skips the steps that read the tag, `publish` and `move-main` are skipped, and every other job runs as on a tag.
+| Job | Runs on | What it does |
+|---|---|---|
+| `version` | both | On a tag alone: `bun scripts/release-rules.ts channel <tag>` reads the version and the channel, and fails on any other tag; `check-stable` holds a stable tag to its rc (section 5); `inherit` finds what the tag inherits (below). A failure stops the release. |
+| `test` | a run by hand | The whole suite on the run's commit: typecheck, boundary lint, `bun test`, link check. |
+| `native` | a run by hand | The Rust core's tests on `ubuntu-latest` (`native-tests.yml`): formatting, clippy, every crate's tests, and the addon's. |
+| `native-macos` | a run by hand | The same tests on `macos-latest`. Their result shows on the run, which passes without it, because GitHub often has no Apple Silicon machine free. |
+| `install-windows` | a run by hand | The tests of `install.ps1` on `windows-latest` (section 3b). |
+| `windows` | a run by hand | The language tools on `windows-latest` (`windows-tests.yml`): each one of type-based resolution (the TypeScript compiler, Pyrefly, ty, Go, javac, rust-analyzer, and clangd for C and C++) indexes a small repo and must resolve a call into another file (`tests/unit/native/language-tools.test.ts`); then the cargo tests of `rust/tools`. A step that fails stops no other, so one run shows every tool's result, with the layer's notes. The rest of the suite does not run on Windows. |
+| `build` | a run by hand; a tag only when no passed run's packages are left | The six platform packages, one job per target, every one but `darwin-arm64` smoke-tested (section 3a). They are kept 90 days, the repo's maximum. A failure on a tag stops the release. |
+| `publish` | a tag | Takes the packages of the run `inherit` found, or `build`'s when it ran. Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
+| `move-main` | a stable tag | Fast-forwards `main` to the tag's commit, once `publish` succeeded. |
 
-| Job | What it does |
-|---|---|
-| `version` | `bun scripts/release-rules.ts channel <tag>` reads the version and the channel, and fails on any other tag. For a stable tag, `check-stable` (section 5) runs before anything else. |
-| `test` | The whole suite on the run's commit: typecheck, boundary lint, `bun test`, link check. A failure stops the release. |
-| `native` | The Rust core's tests on `ubuntu-latest` (`native-tests.yml`): formatting, clippy, every crate's tests, and the addon's. A failure stops the release. |
-| `native-macos` | The same tests on `macos-latest`. Their result shows on the run and does not hold the release: no job needs this one, because GitHub often has no Apple Silicon machine free. |
-| `install-windows` | The tests of `install.ps1` on `windows-latest` (section 3b). A failure stops the release. |
-| `windows` | The language tools on `windows-latest` (`windows-tests.yml`): each one of type-based resolution (the TypeScript compiler, Pyrefly, ty, Go, javac, rust-analyzer, and clangd for C and C++) indexes a small repo and must resolve a call into another file (`tests/unit/native/language-tools.test.ts`); then the cargo tests of `rust/tools`. A step that fails stops no other, so one run shows every tool's result, with the layer's notes. The rest of the suite does not run on Windows. A failure stops the release. |
-| `build` | The six platform packages, one job per target, every one but `darwin-arm64` smoke-tested (section 3a). A failure stops the release. |
-| `publish` | Waits for every job above but `native-macos`. Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
-| `move-main` | Stable only: fast-forwards `main` to the tag's commit. |
+**What a tag inherits.** `inherit` looks for the newest run by hand of `release.yml` that passed on exactly the tag's commit.
 
-- **Example 1.** The tag `v0.2.0-rc.1` is pushed. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives, `install.sh`, `install.ps1` and `SHA256SUMS`.
+- **A run passed** when each of its jobs succeeded. Only `native-macos` may have failed, been cancelled or still wait; `publish` and `move-main` are skipped in it. The run's own conclusion does not count, and a job that is missing is no pass.
+- **An rc tag** without a passed run is refused, unless an admin bypasses the checks (section 4). A bypassed tag's packages are always built on the tag.
+- **A stable tag** needs its rc, a bypassed one included (section 5), and no passed run of its own.
+- **The packages** hold no version, so one build serves the rc and the stable release. When the passed run's packages expired, `build` makes them again.
+- **An answer of GitHub** that fails or cannot be read refuses the tag. Re-run the tag's run once GitHub answers.
+
+- **Example 1.** The tag `v0.2.0-rc.1` is pushed. Its commit has a passed run by hand, so only `version` and `publish` run. GitHub gets the prerelease `v0.2.0-rc.1`, holding `trustmybot-code-graph-0.2.0-rc.1.tgz`, the six platform tarballs, the six archives, `install.sh`, `install.ps1` and `SHA256SUMS`.
 - **Example 2.** A tag is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`, such as `v0.2` or `release-1`. The `version` job fails and nothing is released.
 - **Example 3.** The same tag is pushed again. Its release already exists, so the run fails at `gh release create` and the release keeps its assets.
-- **Edge case.** `native-macos` gets no machine, or fails. The release is made all the same, and a stable tag still moves `main`; the run stays open, or ends red, for the maintainer to read.
 - **Edge case.** A run is started by hand on a tag's ref instead of a branch. It releases nothing and moves nothing either.
 
 ## 3a. The platform packages
@@ -122,7 +129,7 @@ A pushed tag alone releases: in a run by hand, `version` skips the steps that re
 
 **Every channel builds all six packages, and runs only some of them.** To run a package is to run its binary's `--help`, then `bun scripts/smoke-package.ts <target>`.
 
-| Package | Built on | Run on a dev release | Run by `release.yml` |
+| Package | Built on | Run on a dev release | Run when `release.yml` builds it |
 |---|---|---|---|
 | `darwin-arm64` | `macos-15-intel`, compiled for `aarch64-apple-darwin` | no | no |
 | `darwin-x64` | `macos-15-intel` | no | yes |
@@ -135,8 +142,8 @@ A pushed tag alone releases: in a run by hand, `version` skips the steps that re
 
 | Job | What it does |
 |---|---|
-| `build` | `build-packages.yml`: one job per target, on the machine the table above names. It installs the Rust toolchain `rust/rust-toolchain.toml` pins and runs `bun scripts/build-package.ts <target>` (the addon, the binary and the script into `npm/<target>`). Where the package is run, it runs the binary's `--help`, then `bun scripts/smoke-package.ts <target>`: the binary indexes a one-file git repo it makes, and Node loads the package's addon and finds a function in that graph. It then uploads `npm/<target>` as an artifact. |
-| `publish` | Needs every `build`. Downloads the six folders into `npm/`, runs `bun scripts/set-version.ts <version>` (the version of the main package, of each `npm/<target>/package.json` and of each optional dependency), checks with `bun scripts/build-package.ts verify` that each folder holds its addon, binary and script, builds `dist/` with `bun scripts/build-package.ts dist`, then makes the assets and the GitHub release (section 3b). |
+| `build` | `build-packages.yml`: one job per target, on the machine the table above names. It installs the Rust toolchain `rust/rust-toolchain.toml` pins and runs `bun scripts/build-package.ts <target>` (the addon, the binary and the script into `npm/<target>`). Where the package is run, it runs the binary's `--help`, then `bun scripts/smoke-package.ts <target>`: the binary indexes a one-file git repo it makes, and Node loads the package's addon and finds a function in that graph. It then uploads `npm/<target>` as an artifact, kept one day for `dev-release.yml` and 90 days for `release.yml`. |
+| `publish` | Needs every `build`, or in `release.yml` the packages of a passed run (section 3). Downloads the six folders into `npm/`, runs `bun scripts/set-version.ts <version>` (the version of the main package, of each `npm/<target>/package.json` and of each optional dependency), checks with `bun scripts/build-package.ts verify` that each folder holds its addon, binary and script, builds `dist/` with `bun scripts/build-package.ts dist`, then makes the assets and the GitHub release (section 3b). |
 
 The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflows (`build-packages.yml`, `native-tests.yml`, `windows-tests.yml`) and composite actions (`test-tools`, `cargo-cache`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
 
@@ -206,28 +213,42 @@ irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps
 | Install | Unpacks into `<InstallDir>\<version>\`, replacing that folder whole, points the directory junction `<InstallDir>\current` at it and writes `<InstallDir>\bin\code-graph.cmd`, which runs `current\code-graph.exe` with all its arguments. A junction and a cmd shim need no administrator or symbolic-link right. |
 | PATH | Adds `<InstallDir>\bin` to the user's `PATH` (HKCU) when it is not there, and says so; with `-NoModifyPath` it prints the folder to add instead. |
 
-Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseUrl URL` and `-ApiUrl URL` as `install.sh`'s `--base-url` and `--api-url`, `-NoModifyPath` and `-Help`. A failure prints one line and, run as a file, exits 1; run with `irm | iex`, it leaves the PowerShell session open. `tests/install/install-ps1.tests.ps1` installs fixture releases from disk with it, and `release.yml`'s `install-windows` job runs that test on `windows-latest` in PowerShell 7 and Windows PowerShell 5.1, after PSScriptAnalyzer when the runner image has it.
+Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseUrl URL` and `-ApiUrl URL` as `install.sh`'s `--base-url` and `--api-url`, `-NoModifyPath` and `-Help`. A failure prints one line and, run as a file, exits 1; run with `irm | iex`, it leaves the PowerShell session open. `tests/install/install-ps1.tests.ps1` installs fixture releases from disk with it, and the `install-windows` job of `release.yml`'s run by hand runs that test on `windows-latest` in PowerShell 7 and Windows PowerShell 5.1, after PSScriptAnalyzer when the runner image has it.
 
 ## 4. Cut an rc, then stable
 
-**There is no rc branch: an rc is the tag `vX.Y.Z-rc.N` on a `dev` commit, and stable is the tag `vX.Y.Z` on the commit an rc passed.** Before the first rc of a version, set `package.json`'s `version` to `X.Y.Z` on `dev` through a pull request, so dev builds carry the version being prepared.
+**There is no rc branch: an rc is the tag `vX.Y.Z-rc.N` on a `dev` commit, and stable is the tag `vX.Y.Z` on a released rc's commit.** Before the first rc of a version, set `package.json`'s `version` to `X.Y.Z` on `dev` through a pull request, so dev builds carry the version being prepared.
 
-**Before an rc tag, run the release checks by hand on `dev`, wait for them to pass, and tag the commit they ran on, not a later one.** The tag's own run does every check and build again, and nothing checks that a run by hand passed: the maintainer does.
+**Before an rc tag, run the release checks by hand on `dev`, wait for them to pass, and tag the commit they ran on, not a later one.** The tag is refused when no run passed on its commit (section 3).
 
 ```sh
+since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 gh workflow run release.yml --ref dev   # every check and build, no release
-# the new run's id and commit, once GitHub lists it:
-gh run list --workflow release.yml --event workflow_dispatch --limit 1 --json databaseId,headSha
-gh run watch <databaseId>            # wait for it to pass
+# the new run's id and commit; repeat until GitHub lists it, an earlier run is left out:
+gh run list --workflow release.yml --event workflow_dispatch --created ">=$since" --json databaseId,headSha
+# the jobs without a success so far; repeat until only publish, move-main and perhaps native-macos are left:
+gh run view <databaseId> --json jobs --jq '.jobs[] | select(.conclusion != "success") | "\(.name): \(.status) \(.conclusion)"'
 git fetch origin
 git tag v0.2.0-rc.1 <headSha>        # the commit the checks passed on
 git push origin v0.2.0-rc.1          # release.yml makes the prerelease v0.2.0-rc.1
-# after the rc passed and was tried:
+# after the rc was released and tried:
 git tag v0.2.0 v0.2.0-rc.1^{commit}  # the same commit
 git push origin v0.2.0               # release.yml makes the release v0.2.0
 ```
 
-- **Edge case.** `native-macos` is the only job of the run by hand that failed or was cancelled. The run counts as passed: no job of a release needs that one, because GitHub often has no Apple Silicon machine free (section 3).
+`gh run watch` is no help here: it waits on while `native-macos` is queued, although the run already counts as passed.
+
+**An admin of the repo can release an rc without a passed run, by an annotated tag whose message has a line `Bypass-checks: <reason>`:**
+
+```sh
+git tag -a v0.2.0-rc.1 <commit> -m "v0.2.0-rc.1" -m "Bypass-checks: GitHub has no Windows machine today"
+git push origin v0.2.0-rc.1
+```
+
+The packages are built and smoke-tested on the tag, and the run's summary and the release's notes say who bypassed the checks and why. The tag is refused when the account that pushed it is no admin or the reason is empty, even if a run passed. A stable tag takes no bypass: such a line in its message changes nothing.
+
+- **Edge case.** `native-macos` is the only job of the run by hand that failed, was cancelled or still waits. The run counts as passed (section 3).
+- **Edge case.** An rc tag was pushed before its checks passed, and is refused. Run them on the tag, `gh workflow run release.yml --ref v0.2.0-rc.1`, and once they pass, re-run the tag's run; no new tag is needed.
 - **Edge case.** The run by hand fails in any other job. Fix it on `dev` and start a new run; no tag is spent.
 - **Edge case.** `dev` moves on while the checks run. Tag the run's commit all the same; to ship the later one, run the checks on it first.
 - **Edge case.** The rc is broken. Fix on `dev` and cut `v0.2.0-rc.2`; a released version is never replaced.
@@ -235,10 +256,10 @@ git push origin v0.2.0               # release.yml makes the release v0.2.0
 
 ## 5. What a stable release must hold
 
-**A stable tag sits on a commit that passed rc, and `main` moves to it. `scripts/release-rules.ts` holds each rule, and `release.yml` runs it.**
+**A stable tag sits on a released rc's commit, and `main` moves to it. `scripts/release-rules.ts` holds each rule, and `release.yml` runs it.**
 
-- **Example 1.** `v0.2.0-rc.2` passed. The maintainer tags `v0.2.0` on that same commit. `check-stable` finds `v0.2.0-rc.2` on the commit, with its GitHub prerelease, which the rc run makes only after its tests and builds pass. After the release, `move-main` fast-forwards `main` to the commit.
+- **Example 1.** `v0.2.0-rc.2` passed. The maintainer tags `v0.2.0` on that same commit. `check-stable` finds `v0.2.0-rc.2` on the commit, with its GitHub prerelease, which the rc's run makes only when the checks passed or an admin bypassed them. After the release, `move-main` fast-forwards `main` to the commit.
 - **Example 2.** A release's notes are the ones GitHub generates from its pull requests, since the newest earlier tag of the same kind: `v0.2.0` since `v0.1.0`, `v0.2.0-rc.2` since `v0.2.0-rc.1`. Dev tags are of neither kind. code-graph keeps no changelog file.
-- **Edge case.** A stable tag is pushed on a commit no rc passed. The run refuses it before any test or release, and names what is missing: no rc tag of that version, an rc tag of that version on another commit only, or an rc tag on the commit with no published prerelease. An rc tag is never refused this way.
+- **Edge case.** A stable tag is pushed on a commit no rc was released from. The run refuses it before any build or release, and names what is missing: no rc tag of that version, an rc tag of that version on another commit only, or an rc tag on the commit with no published prerelease. An rc tag needs a passed run instead (section 3).
 - **Edge case.** The generate-notes API fails. The release gets the one-line note instead: `code-graph X.Y.Z (stable) from trustmybot/code-graph@<sha>.`
 - **Edge case.** `main` has commits the stable tag does not, or `main`'s ruleset refuses the workflow's push. `move-main` fails with that message and pushes nothing; the release stays published, and the maintainer settles `main` by hand.
