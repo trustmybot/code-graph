@@ -313,7 +313,8 @@ Setup:
   knowledge   export the declared areas, concepts and databases to a file, or import them
   mcp         serve the graph as read-only MCP tools over stdio
 
-Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options."#;
+Every command takes --repo <dir> and --help, and every one but mcp --json. Run `code-graph <command> --help` for its options.
+`code-graph --version`, or -V, prints the installed version."#;
 
 /// The usage of `code-graph index`.
 pub const INDEX_USAGE: &str = r#"Usage: code-graph index [--ref <ref>] [--strategy type-based|name-based] [--force]

@@ -4,7 +4,7 @@
 // pick the same package for a machine.
 import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import pkg from "../../../package.json" with { type: "json" };
@@ -95,6 +95,75 @@ test("bin/code-graph.js runs the binary on Node with the same arguments, output 
     expect({ status: viaLauncher.status, stdout: viaLauncher.stdout, stderr: viaLauncher.stderr }).toEqual({ status: viaBinary.status, stdout: viaBinary.stdout, stderr: viaBinary.stderr });
   }
   expect(direct(["no-such-command"]).status).toBe(2);
+});
+
+/** Runs `check` with a copy of the binary in a folder of its own, outside any git repo. */
+function withBinaryCopy(check: (binary: string, folder: string) => void): void {
+  ensureCliBinary();
+  const scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-version-")));
+  try {
+    const folder = path.join(scratch, "package");
+    mkdirSync(folder);
+    const binary = path.join(folder, launch.binaryName(process.platform));
+    copyFileSync(cliBinaryPath(), binary);
+    check(binary, folder);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function printed(binary: string, flag: string): { status: number | null; stdout: string; stderr: string } {
+  const { status, stdout, stderr } = spawnSync(binary, [flag], { cwd: tmpdir(), encoding: "utf8", timeout: 60_000 });
+  return { status, stdout, stderr };
+}
+
+const prints = (line: string) => ({ status: 0, stdout: `${line}\n`, stderr: "" });
+
+test("--version and -V print the version of the platform package.json beside the binary, for every target", () => {
+  withBinaryCopy((binary, folder) => {
+    for (const { target } of PLATFORM_TARGETS) {
+      writeFileSync(path.join(folder, "package.json"), JSON.stringify({ name: `@trustmybot/code-graph-${target}`, version: "9.8.7-rc.2" }));
+      for (const flag of ["--version", "-V"]) expect({ target, flag, ...printed(binary, flag) }).toEqual({ target, flag, ...prints("code-graph 9.8.7-rc.2") });
+    }
+  });
+});
+
+test.skipIf(process.platform === "win32")("--version through a symlink reads the package.json beside the real binary, not beside the link", () => {
+  withBinaryCopy((binary, folder) => {
+    writeFileSync(path.join(folder, "package.json"), JSON.stringify({ name: "@trustmybot/code-graph-darwin-arm64", version: "9.8.7" }));
+    const bin = path.join(path.dirname(folder), "bin");
+    mkdirSync(bin);
+    writeFileSync(path.join(bin, "package.json"), JSON.stringify({ name: "@trustmybot/code-graph-darwin-arm64", version: "1.1.1" }));
+    const link = path.join(bin, "code-graph");
+    symlinkSync(binary, link);
+    expect(printed(link, "--version")).toEqual(prints("code-graph 9.8.7"));
+  });
+});
+
+test("--version is the crate's version, marked a local build, with no platform package.json it can read beside the binary", () => {
+  const crate = /^version = "(.+)"$/m.exec(readFileSync(path.join(ROOT, "rust", "cli", "Cargo.toml"), "utf8"))![1]!;
+  const local = prints(`code-graph ${crate} (local build)`);
+  withBinaryCopy((binary, folder) => {
+    const manifest = path.join(folder, "package.json");
+    expect(printed(binary, "--version")).toEqual(local);
+    const unusable = {
+      "the main package": JSON.stringify({ name: "@trustmybot/code-graph", version: "9.8.7" }),
+      "a target with no package": JSON.stringify({ name: "@trustmybot/code-graph-docs", version: "9.8.7" }),
+      "another package": JSON.stringify({ name: "shop", version: "9.8.7" }),
+      "no name": JSON.stringify({ version: "9.8.7" }),
+      "no version": JSON.stringify({ name: "@trustmybot/code-graph-darwin-arm64" }),
+      "an empty version": JSON.stringify({ name: "@trustmybot/code-graph-darwin-arm64", version: "" }),
+      "broken JSON": '{ "name": "@trustmybot/code-graph-darwin-arm64", "version": "9.8.7"',
+      "an empty file": "",
+    };
+    for (const [holds, text] of Object.entries(unusable)) {
+      writeFileSync(manifest, text);
+      expect({ holds, ...printed(binary, "--version") }).toEqual({ holds, ...local });
+    }
+    rmSync(manifest);
+    mkdirSync(manifest);
+    expect(printed(binary, "--version")).toEqual(local);
+  });
 });
 
 test("the loader requires each target's platform package by its name written out, so a bundler can embed it", () => {
