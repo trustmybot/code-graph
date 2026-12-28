@@ -9,7 +9,8 @@ name: ci
 #   pick --+-- crates -------------+-- test
 #          +-- core -- shard x 4 --+
 #
-# The whole suite, the native jobs and the other systems run on an rc or stable tag (release.yml).
+# The whole suite, the native jobs and the other systems run in release.yml, started by hand before an
+# rc tag; a tag runs none of them.
 # docs/RELEASE.md, "What runs when", says it all in one place. Needs no secret.
 
 on:

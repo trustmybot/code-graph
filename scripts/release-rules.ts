@@ -12,7 +12,8 @@
 //       prints for $GITHUB_OUTPUT what the tag inherits: `packages-run=<id>`, the run whose packages
 //       it publishes, empty when they are to be built, and `bypass=<who and why>`, empty when the
 //       checks were not bypassed. An rc tag is refused without a passed run by hand on <sha>, unless
-//       $GITHUB_ACTOR, an admin, bypasses it in the tag's message; the summary then says so too
+//       $GITHUB_ACTOR, an admin, bypasses it in the tag's message; the summary then says so too. A
+//       stable tag is refused without a passed run by hand or an rc's own run that published on <sha>
 //   bun scripts/release-rules.ts notes <tag>
 //       prints GitHub's generated release notes for trustmybot/code-graph since the newest earlier
 //       tag of the same kind (stable or rc), or the one-line note when the API fails, below $BYPASS
@@ -112,11 +113,23 @@ function tagCommit(run: Runner, tag: string): string | undefined {
   return result.status === 0 ? result.stdout.trim() || undefined : undefined;
 }
 
-/** Whether `tag` has a published prerelease on the repo: the rc's run makes it only when the checks passed or an admin bypassed them. */
+/** Whether `tag` has a published prerelease on the repo. One can be made by hand, so it proves no checks: `inheritChecks` does. */
 function hasPrerelease(run: Runner, tag: string): boolean {
   const result = run("gh", ["release", "view", tag, "--repo", SOURCE_REPO, "--json", "isPrerelease", "-q", ".isPrerelease"]);
   return result.status === 0 && result.stdout.trim() === "true";
 }
+
+/** The rc tags of a stable tag's version, newest first; throws when git cannot list them. */
+function rcTagsOf(run: Runner, stable: ReleaseTag): ReleaseTag[] {
+  const listed = run("git", ["tag", "--list", `${stable.tag}-rc.*`]);
+  if (listed.status !== 0) throw new Error(`git tag --list failed: ${listed.stderr.trim()}`);
+  return lines(listed.stdout)
+    .map(parseTag)
+    .filter((t): t is ReleaseTag => t !== null && isRcOf(t, stable))
+    .sort((a, b) => compareTags(b, a));
+}
+
+const isRcOf = (tag: ReleaseTag, stable: ReleaseTag): boolean => tag.rc !== null && compareTags({ ...tag, rc: null }, stable) === 0;
 
 /** A stable tag may publish only on the commit of a published rc of the same version. */
 export function checkStable(tag: string, sha: string, run: Runner): Verdict {
@@ -125,12 +138,12 @@ export function checkStable(tag: string, sha: string, run: Runner): Verdict {
   if (parsed.rc !== null) return { ok: true, message: `${tag} is an rc: no rc is needed before it` };
   if (!sha.trim()) return { ok: false, message: `no commit given for ${tag}` };
 
-  const listed = run("git", ["tag", "--list", `${parsed.tag}-rc.*`]);
-  if (listed.status !== 0) return { ok: false, message: `git tag --list failed: ${listed.stderr.trim()}` };
-  const rcTags = lines(listed.stdout)
-    .map(parseTag)
-    .filter((t): t is ReleaseTag => t !== null && t.rc !== null && compareTags({ ...t, rc: null }, parsed) === 0)
-    .sort((a, b) => compareTags(b, a));
+  let rcTags: ReleaseTag[];
+  try {
+    rcTags = rcTagsOf(run, parsed);
+  } catch (error) {
+    return { ok: false, message: (error as Error).message };
+  }
   if (rcTags.length === 0) {
     return { ok: false, message: `${tag} is refused: no rc tag ${tag}-rc.N exists. Cut an rc on ${sha} and let it publish first.` };
   }
@@ -205,12 +218,20 @@ function readList(run: Runner, path: string, key: string): Json[] {
   return entries;
 }
 
+type Job = { name: string; state: string; succeeded: boolean };
+
+/** The jobs of a run's latest attempt, or of all its attempts. */
+function jobsOf(run: Runner, id: number, attempts: "latest" | "all"): Job[] {
+  return readList(run, `actions/runs/${id}/jobs?filter=${attempts}&per_page=100`, "jobs").map((job) => ({
+    name: String(job.name),
+    state: String(job.conclusion ?? job.status),
+    succeeded: job.status === "completed" && job.conclusion === "success",
+  }));
+}
+
 /** Why a run by hand did not pass, one entry for each job at fault; empty when it passed. */
 function faultsOf(run: Runner, id: number): string[] {
-  const jobs = readList(run, `actions/runs/${id}/jobs?filter=latest&per_page=100`, "jobs").map((job) => {
-    const name = String(job.name);
-    return { name, topLevel: name.split(" / ")[0]!, state: String(job.conclusion ?? job.status), succeeded: job.status === "completed" && job.conclusion === "success" };
-  });
+  const jobs = jobsOf(run, id, "latest").map((job) => ({ ...job, topLevel: job.name.split(" / ")[0]! }));
   const missing = [
     ...RELEASE_CHECKS.filter((name) => !jobs.some((job) => job.name === name)),
     ...MAY_LACK_SUCCESS.filter((name) => !jobs.some((job) => job.topLevel === name)),
@@ -219,23 +240,38 @@ function faultsOf(run: Runner, id: number): string[] {
   return [...unsuccessful.map((job) => `${job.name}: ${job.state}`), ...missing.map((name) => `${name}: missing`)];
 }
 
-/** The newest run by hand of release.yml that passed on `sha`, and why each newer one did not. */
-function newestPassedRun(run: Runner, sha: string): { id: number | null; faults: string[] } {
-  const path = `actions/workflows/release.yml/runs?event=workflow_dispatch&head_sha=${sha}&per_page=100`;
-  const ids = readList(run, path, "workflow_runs")
-    .filter((entry) => entry.event === "workflow_dispatch" && entry.head_sha === sha)
+/** The runs of release.yml that `event` started on `sha`, newest first; `ref` is the branch or the tag each ran on. */
+function runsOn(run: Runner, sha: string, event: "workflow_dispatch" | "push"): { id: number; ref: string }[] {
+  const path = `actions/workflows/release.yml/runs?event=${event}&head_sha=${sha}&per_page=100`;
+  return readList(run, path, "workflow_runs")
+    .filter((entry) => entry.event === event && entry.head_sha === sha)
     .map((entry) => {
       if (typeof entry.id !== "number") throw unreadable(path);
-      return entry.id;
+      return { id: entry.id, ref: String(entry.head_branch) };
     })
-    .sort((a, b) => b - a);
+    .sort((a, b) => b.id - a.id);
+}
+
+/** The newest run by hand of release.yml that passed on `sha`, and why each newer one did not. */
+function newestPassedRun(run: Runner, sha: string): { id: number | null; faults: string[] } {
   const faults: string[] = [];
-  for (const id of ids) {
+  for (const { id } of runsOn(run, sha, "workflow_dispatch")) {
     const found = faultsOf(run, id);
     if (found.length === 0) return { id, faults };
     faults.push(`run ${id} did not pass (${found.join(", ")})`);
   }
   return { id: null, faults };
+}
+
+/**
+ * The rc of `stable`'s version whose own run published on `sha`, or undefined when none did. Every
+ * attempt counts: re-running a run that published fails, since its release is already there.
+ */
+function publishedRc(run: Runner, stable: ReleaseTag, sha: string): string | undefined {
+  return runsOn(run, sha, "push").find(({ id, ref }) => {
+    const tag = parseTag(ref);
+    return tag !== null && isRcOf(tag, stable) && jobsOf(run, id, "all").some((job) => job.name === "publish" && job.succeeded);
+  })?.ref;
 }
 
 /** Whether a run still holds all six platform packages. */
@@ -276,7 +312,7 @@ export type Inheritance = { ok: true; message: string; packagesRun: number | nul
 
 /**
  * An rc tag needs a run by hand that passed on its commit, or an admin's bypass. A stable tag needs
- * neither here: check-stable holds it to its rc. Whatever cannot be read from GitHub refuses the tag.
+ * such a run, or an rc's own run that published there. Whatever cannot be read from GitHub refuses the tag.
  */
 export function inheritChecks(tag: string, commit: string, actor: string, run: Runner): Inheritance {
   const parsed = parseTag(tag);
@@ -289,8 +325,17 @@ export function inheritChecks(tag: string, commit: string, actor: string, run: R
     if (bypass) return { ok: true, message: bypass, packagesRun: null, bypass };
     const passed = newestPassedRun(run, sha);
     if (passed.id === null) {
-      if (!isRc) return { ok: true, message: `no run by hand passed on ${sha}: the packages are built again`, packagesRun: null, bypass: null };
       const found = passed.faults.join("; ") || "there is none";
+      if (!isRc) {
+        const rc = publishedRc(run, parsed, sha);
+        if (rc) return { ok: true, message: `${rc} was released from ${sha}, and no run by hand passed there: the packages are built again`, packagesRun: null, bypass: null };
+        const rcTags = rcTagsOf(run, parsed).filter((t) => tagCommit(run, t.tag) === sha);
+        const names = rcTags.map((t) => t.tag).join(", ") || "none";
+        return {
+          ok: false,
+          message: `${tag} is refused: no rc's own run published from ${sha} (rc tags of ${tag} on it: ${names}), and no run by hand of the release checks passed on it: ${found}. Tag ${tag} on the commit an rc was released from, or run the checks with \`gh workflow run release.yml --ref ${tag}\`, and once they pass, re-run this run.`,
+        };
+      }
       return {
         ok: false,
         message: `${tag} is refused: no run by hand of the release checks passed on ${sha}: ${found}. Run them with \`gh workflow run release.yml --ref ${tag}\`, and once they pass, re-run this run.`,

@@ -5,10 +5,10 @@ name: dev release
 # packages and of the main package, an archive of each platform package, install.sh, install.ps1, and SHA256SUMS
 # over them (docs/RELEASE.md). Nothing goes
 # to npm, so no npm account or token is needed. The run only builds and releases: a pull request's
-# own checks gate dev, and the tests run again on an rc or stable tag. The workflow's own token
-# creates the tag through `gh release create --target`, and GitHub starts no workflow from an event
-# that token made, so the dev tag starts no release.yml run. Ported from trustmybot/tmb's
-# dev-release.yml.
+# own checks gate dev, and the whole suite runs in release.yml, started by hand before an rc tag.
+# The workflow's own token creates the tag through `gh release create --target`, and GitHub starts no
+# workflow from an event that token made, so the dev tag starts no release.yml run. Ported from
+# trustmybot/tmb's dev-release.yml.
 
 on:
   push:
@@ -24,7 +24,7 @@ permissions:
 
 jobs:
   # The six platform packages, built by build-packages.yml, which uploads them for publish. Only the
-  # Linux glibc ones are run: the macOS, Windows and Alpine ones are run on an rc or stable tag.
+  # Linux glibc ones are run: the Intel macOS, Windows and Alpine ones are run when release.yml builds them.
   build:
     # A run started by hand from another branch builds and releases nothing.
     if: github.ref == 'refs/heads/dev'

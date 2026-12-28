@@ -114,7 +114,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 
 - **A run passed** when each of its jobs succeeded. Only `native-macos` may have failed, been cancelled or still wait; `publish` and `move-main` are skipped in it. The run's own conclusion does not count, and a job that is missing is no pass.
 - **An rc tag** without a passed run is refused, unless an admin bypasses the checks (section 4). A bypassed tag's packages are always built on the tag.
-- **A stable tag** needs its rc, a bypassed one included (section 5), and no passed run of its own.
+- **A stable tag** needs its rc (section 5) and proof on its own commit: a passed run by hand, or a run of `release.yml` that the push of an rc tag of its version started there and whose `publish` job succeeded. That run was itself held to the checks or to an admin's bypass, so a bypassed rc counts. With neither, the tag is refused.
 - **The packages** hold no version, so one build serves the rc and the stable release. When the passed run's packages expired, `build` makes them again.
 - **An answer of GitHub** that fails or cannot be read refuses the tag. Re-run the tag's run once GitHub answers.
 
@@ -258,8 +258,9 @@ The packages are built and smoke-tested on the tag, and the run's summary and th
 
 **A stable tag sits on a released rc's commit, and `main` moves to it. `scripts/release-rules.ts` holds each rule, and `release.yml` runs it.**
 
-- **Example 1.** `v0.2.0-rc.2` passed. The maintainer tags `v0.2.0` on that same commit. `check-stable` finds `v0.2.0-rc.2` on the commit, with its GitHub prerelease, which the rc's run makes only when the checks passed or an admin bypassed them. After the release, `move-main` fast-forwards `main` to the commit.
+- **Example 1.** `v0.2.0-rc.2` passed. The maintainer tags `v0.2.0` on that same commit. `check-stable` finds `v0.2.0-rc.2` on the commit, with its GitHub prerelease, and `inherit` finds the proof section 3 asks for. After the release, `move-main` fast-forwards `main` to the commit.
 - **Example 2.** A release's notes are the ones GitHub generates from its pull requests, since the newest earlier tag of the same kind: `v0.2.0` since `v0.1.0`, `v0.2.0-rc.2` since `v0.2.0-rc.1`. Dev tags are of neither kind. code-graph keeps no changelog file.
 - **Edge case.** A stable tag is pushed on a commit no rc was released from. The run refuses it before any build or release, and names what is missing: no rc tag of that version, an rc tag of that version on another commit only, or an rc tag on the commit with no published prerelease. An rc tag needs a passed run instead (section 3).
+- **Edge case.** The released tag `v0.2.0-rc.2` is moved to a later commit, or its prerelease was made by hand. `check-stable` passes, but `inherit` finds no proof on the commit and refuses `v0.2.0`. Run the checks on the tag, `gh workflow run release.yml --ref v0.2.0`, and once they pass, re-run the tag's run; or tag the commit the rc was released from.
 - **Edge case.** The generate-notes API fails. The release gets the one-line note instead: `code-graph X.Y.Z (stable) from trustmybot/code-graph@<sha>.`
 - **Edge case.** `main` has commits the stable tag does not, or `main`'s ruleset refuses the workflow's push. `move-main` fails with that message and pushes nothing; the release stays published, and the maintainer settles `main` by hand.

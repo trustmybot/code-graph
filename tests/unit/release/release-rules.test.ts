@@ -212,7 +212,16 @@ describe("notes", () => {
 });
 
 type Job = { name: string; status: string; conclusion: string | null };
-type HandRun = { id: number; jobs: Job[]; packages?: { name: string; expired: boolean }[]; head_sha?: string; event?: string };
+type WorkflowRun = {
+  id: number;
+  jobs: Job[];
+  /** The jobs of the attempts before the latest one. */
+  earlierJobs?: Job[];
+  packages?: { name: string; expired: boolean }[];
+  head_sha?: string;
+  head_branch?: string;
+  event?: string;
+};
 
 const RC = "v1.2.0-rc.1";
 const TARGETS = PLATFORM_TARGETS.map((t) => t.target as string);
@@ -223,7 +232,9 @@ const PASSED = [...RELEASE_CHECKS.map((name) => done(name)), done("native-macos 
 const withJob = (job: Job): Job[] => PASSED.map((passed) => (passed.name === job.name ? job : passed));
 
 type GitHub = {
-  runs?: HandRun[];
+  runs?: WorkflowRun[];
+  /** The checkout's tags and their commits. */
+  tags?: Record<string, string>;
   /** The message of the annotated tag; a lightweight tag when left out. */
   message?: string;
   tagCommit?: string;
@@ -234,13 +245,14 @@ type GitHub = {
 };
 
 /** GitHub's API as the rules read it, each list cut into pages as `gh api --paginate --slurp` gives them. */
-function github({ runs = [], message, tagCommit = SHA, permission = "admin", answers = {}, pageSize = 100 }: GitHub) {
+function github({ runs = [], tags = { [RC]: SHA }, message, tagCommit = SHA, permission = "admin", answers = {}, pageSize = 100 }: GitHub) {
   const list = (key: string, all: readonly unknown[]): RunResult => {
     const pages: unknown[] = [];
     for (let at = 0; at === 0 || at < all.length; at += pageSize) pages.push({ total_count: all.length, [key]: all.slice(at, at + pageSize) });
     return ok(JSON.stringify(pages));
   };
   return stub([
+    ...repo(tags, []),
     ({ program, args }) => {
       if (program !== "gh" || args[0] !== "api") return undefined;
       const asked = args.at(-1)!;
@@ -250,11 +262,12 @@ function github({ runs = [], message, tagCommit = SHA, permission = "admin", ans
       if (at === `git/tags/${"c".repeat(40)}`) return ok(JSON.stringify({ message, object: { type: "commit", sha: tagCommit } }));
       if (at.startsWith("collaborators/")) return ok(JSON.stringify({ permission }));
       if (!args.includes("--paginate") || !args.includes("--slurp")) return undefined;
-      if (at.startsWith("actions/workflows/release.yml/runs?")) return list("workflow_runs", runs.map(({ id, head_sha = SHA, event = "workflow_dispatch" }) => ({ id, head_sha, event })));
+      if (at.startsWith("actions/workflows/release.yml/runs?")) return list("workflow_runs", runs.map(({ id, head_sha = SHA, head_branch = "dev", event = "workflow_dispatch" }) => ({ id, head_sha, head_branch, event })));
       const [, id, key] = /^actions\/runs\/(\d+)\/(jobs|artifacts)\?/.exec(at) ?? [];
       const found = runs.find((run) => String(run.id) === id);
       if (!found) return undefined;
-      return key === "jobs" ? list("jobs", found.jobs) : list("artifacts", found.packages ?? PACKAGES);
+      if (key === "artifacts") return list("artifacts", found.packages ?? PACKAGES);
+      return list("jobs", at.includes("filter=all") ? [...found.jobs, ...(found.earlierJobs ?? [])] : found.jobs);
     },
   ]);
 }
@@ -373,7 +386,7 @@ describe("inherit: the bypass", () => {
 
   test("a stable tag takes none: its message is not read, and check-stable still wants an rc", () => {
     const { run, calls } = github({ message });
-    expect(inheritChecks("v1.2.0", SHA, "octo-admin", run)).toMatchObject({ ok: true, bypass: null });
+    expect(inheritChecks("v1.2.0", SHA, "octo-admin", run).ok).toBe(false);
     expect(calls.some((call) => call.args.at(-1)!.includes("/git/"))).toBe(false);
     expect(checkStable("v1.2.0", SHA, stub([...repo({}, [])]).run).ok).toBe(false);
   });
@@ -383,11 +396,59 @@ describe("inherit: a stable tag", () => {
   test("takes the packages of the passed run, and builds only when there are none left", () => {
     expect(inherit({ runs: [{ id: 7, jobs: PASSED }] }, "v1.2.0")).toMatchObject({ ok: true, packagesRun: 7, bypass: null });
     expect(inherit({ runs: [{ id: 7, jobs: PASSED, packages: [] }] }, "v1.2.0")).toMatchObject({ ok: true, packagesRun: null });
-    expect(inherit({}, "v1.2.0")).toMatchObject({ ok: true, packagesRun: null });
   });
 
-  test("is refused when GitHub's answer fails", () => {
-    expect(inherit({ answers: { "/runs?": fail("HTTP 502") } }, "v1.2.0").ok).toBe(false);
+  /** The run a push of the rc's tag started: no check ran in it, as the tag inherits them. */
+  const rcRun = (publish: Job[] = [done("publish")], more: Partial<WorkflowRun> = {}): WorkflowRun => ({ id: 20, event: "push", head_branch: RC, jobs: [done("version"), done("test", "skipped"), ...publish, done("move-main", "skipped")], ...more });
+
+  test("passes on the commit of an rc whose own run published, a bypassed one included, and is built anew", () => {
+    expect(inherit({ runs: [rcRun()] }, "v1.2.0")).toMatchObject({ ok: true, packagesRun: null, bypass: null });
+  });
+
+  test("passes when a later attempt of the rc's run failed because the release was already there", () => {
+    expect(inherit({ runs: [rcRun([done("publish", "failure")], { earlierJobs: [done("publish")] })] }, "v1.2.0").ok).toBe(true);
+  });
+
+  test("is refused on a moved rc tag or a prerelease made by hand, naming the rc tags there and how to go on", () => {
+    const tags = { [RC]: SHA, "v1.2.0-rc.2": SHA, "v1.2.0-rc.3": OTHER, "v1.3.0-rc.1": SHA };
+    expect(checkStable("v1.2.0", SHA, stub(repo(tags, [RC])).run).ok).toBe(true);
+    for (const runs of [[], [rcRun([done("publish")], { head_sha: OTHER })]]) {
+      const verdict = inherit({ runs, tags }, "v1.2.0");
+      expect(verdict.ok).toBe(false);
+      expect(verdict.message).toContain(`v1.2.0-rc.2, ${RC}`);
+      expect(verdict.message).not.toContain("v1.2.0-rc.3");
+      expect(verdict.message).not.toContain("v1.3.0-rc.1");
+      expect(verdict.message).toContain("gh workflow run release.yml --ref v1.2.0");
+    }
+  });
+
+  test("is refused when the rc's run did not publish", () => {
+    const unpublished: Job[][] = [...["failure", "cancelled", "skipped"].map((conclusion) => [done("publish", conclusion)]), [{ name: "publish", status: "in_progress", conclusion: null }], [], [done("other / publish")]];
+    for (const publish of unpublished) expect(inherit({ runs: [rcRun(publish)] }, "v1.2.0").ok).toBe(false);
+  });
+
+  test("takes only a run started by the push of an rc tag of its own version", () => {
+    for (const more of [{ event: "workflow_dispatch" }, ...["v1.3.0-rc.1", "v1.2.0", "dev", "v1.2.0-dev.3"].map((head_branch) => ({ head_branch }))]) {
+      expect({ more, ok: inherit({ runs: [rcRun([done("publish")], more)] }, "v1.2.0").ok }).toEqual({ more, ok: false });
+    }
+  });
+
+  test("finds the rc's run and its publish job on a later page, past an rc that did not publish", () => {
+    const runs = [rcRun([done("publish", "failure")], { id: 30, head_branch: "v1.2.0-rc.2" }), rcRun()];
+    expect(inherit({ runs, pageSize: 1 }, "v1.2.0").ok).toBe(true);
+  });
+
+  test("is refused when any answer of GitHub or git fails or cannot be read", () => {
+    const short = ok(JSON.stringify([{ total_count: 9, workflow_runs: [], jobs: [] }]));
+    for (const part of ["event=workflow_dispatch", "event=push", "/jobs?"]) {
+      for (const answer of [fail("HTTP 502"), ok(""), ok("<html>"), ok("null"), ok("[]"), ok("[{}]"), short]) {
+        expect({ part, answer, ok: inherit({ runs: [rcRun()], answers: { [part]: answer } }, "v1.2.0").ok }).toEqual({ part, answer, ok: false });
+      }
+    }
+    expect(inherit({ runs: [rcRun()], answers: { "event=push": fail("HTTP 502") } }, "v1.2.0").message).toContain("HTTP 502");
+    const { run } = github({});
+    const withoutGit: Runner = (program, args) => (program === "git" ? fail("not a git repository") : run(program, args));
+    expect(inheritChecks("v1.2.0", SHA, "octo-admin", withoutGit)).toMatchObject({ ok: false, message: expect.stringContaining("not a git repository") });
   });
 
   test("any other tag is refused", () => {
