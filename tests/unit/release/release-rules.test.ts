@@ -1,17 +1,23 @@
-import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import {
   checkStable,
   fallbackNote,
+  inheritChecks,
   main,
   moveMain,
   previousTag,
   parseTag,
   releaseNotes,
+  RELEASE_CHECKS,
   SOURCE_REPO,
   tagChannel,
   type RunResult,
   type Runner,
 } from "../../../scripts/release-rules.ts";
+import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine.
 setDefaultTimeout(30_000);
@@ -182,9 +188,245 @@ describe("notes", () => {
     expect(fallbackNote("v1.2.0-rc.1", SHA)).toBe(`code-graph 1.2.0-rc.1 (rc) from trustmybot/code-graph@${SHA}.`);
   });
 
+  test("the command puts a bypass above the notes, GitHub's or the fallback's", () => {
+    const bypass = "Release checks bypassed by octo-admin: urgent";
+    const { log, error } = console;
+    try {
+      for (const [answer, notes] of [[ok("## What's Changed"), "## What's Changed"], [fail("down"), fallbackNote("v1.2.0-rc.1", SHA)]] as const) {
+        const { run } = stub([...repo(tags, []), ({ program }) => (program === "gh" ? answer : undefined)]);
+        const out: string[] = [];
+        console.log = (line: string) => out.push(line);
+        console.error = () => {};
+        expect(main(["notes", "v1.2.0-rc.1"], run, { GITHUB_SHA: SHA, BYPASS: bypass })).toBe(0);
+        expect(out.join("\n")).toBe(`**${bypass}**\n\n${notes}`);
+      }
+    } finally {
+      Object.assign(console, { log, error });
+    }
+  });
+
   test("the command prints the notes and exits zero even on the fallback", () => {
     const { run } = stub([...repo(tags, []), ({ program }) => (program === "gh" ? fail("down") : undefined)]);
     expect(main(["notes", "v1.2.0"], run, { GITHUB_SHA: SHA })).toBe(0);
+  });
+});
+
+type Job = { name: string; status: string; conclusion: string | null };
+type HandRun = { id: number; jobs: Job[]; packages?: { name: string; expired: boolean }[]; head_sha?: string; event?: string };
+
+const RC = "v1.2.0-rc.1";
+const TARGETS = PLATFORM_TARGETS.map((t) => t.target as string);
+const PACKAGES = TARGETS.map((name) => ({ name, expired: false }));
+const done = (name: string, conclusion = "success"): Job => ({ name, status: "completed", conclusion });
+/** The jobs GitHub lists for a run by hand that passed. */
+const PASSED = [...RELEASE_CHECKS.map((name) => done(name)), done("native-macos / macos-latest"), done("publish", "skipped"), done("move-main", "skipped")];
+const withJob = (job: Job): Job[] => PASSED.map((passed) => (passed.name === job.name ? job : passed));
+
+type GitHub = {
+  runs?: HandRun[];
+  /** The message of the annotated tag; a lightweight tag when left out. */
+  message?: string;
+  tagCommit?: string;
+  permission?: string;
+  /** Answers that replace GitHub's, by a part of the path asked for. */
+  answers?: Record<string, RunResult>;
+  pageSize?: number;
+};
+
+/** GitHub's API as the rules read it, each list cut into pages as `gh api --paginate --slurp` gives them. */
+function github({ runs = [], message, tagCommit = SHA, permission = "admin", answers = {}, pageSize = 100 }: GitHub) {
+  const list = (key: string, all: readonly unknown[]): RunResult => {
+    const pages: unknown[] = [];
+    for (let at = 0; at === 0 || at < all.length; at += pageSize) pages.push({ total_count: all.length, [key]: all.slice(at, at + pageSize) });
+    return ok(JSON.stringify(pages));
+  };
+  return stub([
+    ({ program, args }) => {
+      if (program !== "gh" || args[0] !== "api") return undefined;
+      const asked = args.at(-1)!;
+      for (const [part, answer] of Object.entries(answers)) if (asked.includes(part)) return answer;
+      const at = asked.replace(`repos/${SOURCE_REPO}/`, "");
+      if (at.startsWith("git/ref/tags/")) return ok(JSON.stringify({ object: message === undefined ? { type: "commit", sha: tagCommit } : { type: "tag", sha: "c".repeat(40) } }));
+      if (at === `git/tags/${"c".repeat(40)}`) return ok(JSON.stringify({ message, object: { type: "commit", sha: tagCommit } }));
+      if (at.startsWith("collaborators/")) return ok(JSON.stringify({ permission }));
+      if (!args.includes("--paginate") || !args.includes("--slurp")) return undefined;
+      if (at.startsWith("actions/workflows/release.yml/runs?")) return list("workflow_runs", runs.map(({ id, head_sha = SHA, event = "workflow_dispatch" }) => ({ id, head_sha, event })));
+      const [, id, key] = /^actions\/runs\/(\d+)\/(jobs|artifacts)\?/.exec(at) ?? [];
+      const found = runs.find((run) => String(run.id) === id);
+      if (!found) return undefined;
+      return key === "jobs" ? list("jobs", found.jobs) : list("artifacts", found.packages ?? PACKAGES);
+    },
+  ]);
+}
+const inherit = (state: GitHub, tag = RC, actor = "octo-admin") => inheritChecks(tag, SHA, actor, github(state).run);
+
+describe("inherit: an rc's tag", () => {
+  test("takes the packages of the run by hand that passed on its commit", () => {
+    expect(inherit({ runs: [{ id: 7, jobs: PASSED }] })).toMatchObject({ ok: true, packagesRun: 7, bypass: null });
+  });
+
+  test("an annotated tag without a bypass line is no different", () => {
+    expect(inherit({ runs: [{ id: 7, jobs: PASSED }], message: "the first rc" })).toMatchObject({ ok: true, packagesRun: 7, bypass: null });
+    expect(inherit({ message: "no Bypass-checks: here" }).ok).toBe(false);
+  });
+
+  test("is refused without a run by hand on its commit, saying how to run the checks", () => {
+    for (const runs of [[], [{ id: 7, jobs: PASSED, head_sha: OTHER }], [{ id: 7, jobs: PASSED, event: "push" }]]) {
+      const verdict = inherit({ runs });
+      expect(verdict.ok).toBe(false);
+      expect(verdict.message).toContain(SHA);
+      expect(verdict.message).toContain(`gh workflow run release.yml --ref ${RC}`);
+    }
+  });
+
+  for (const name of RELEASE_CHECKS) {
+    test(`is refused when ${name} failed, was cancelled or skipped, still runs or waits, or is missing`, () => {
+      const endings: Job[][] = [...["failure", "cancelled", "skipped", "timed_out"].map((conclusion) => withJob(done(name, conclusion))), ...["in_progress", "queued"].map((status) => withJob({ name, status, conclusion: null })), PASSED.filter((job) => job.name !== name)];
+      for (const jobs of endings) {
+        const verdict = inherit({ runs: [{ id: 7, jobs }] });
+        expect(verdict.ok).toBe(false);
+        expect(verdict.message).toContain(name);
+      }
+    });
+  }
+
+  test("is refused when a job the rules do not know failed", () => {
+    expect(inherit({ runs: [{ id: 7, jobs: [...PASSED, done("new-check", "failure")] }] }).ok).toBe(false);
+  });
+
+  test("passes whatever native-macos did, but not without that job", () => {
+    const others = PASSED.filter((job) => !job.name.startsWith("native-macos"));
+    for (const macos of [done("native-macos / macos-latest", "failure"), done("native-macos", "cancelled"), { name: "native-macos / macos-latest", status: "queued", conclusion: null }]) {
+      expect(inherit({ runs: [{ id: 7, jobs: [...others, macos] }] })).toMatchObject({ ok: true, packagesRun: 7 });
+    }
+    expect(inherit({ runs: [{ id: 7, jobs: others }] }).ok).toBe(false);
+  });
+
+  test("takes the newest passed run of several, past a newer one that failed", () => {
+    const failed = withJob(done("test", "failure"));
+    expect(inherit({ runs: [{ id: 7, jobs: PASSED }, { id: 9, jobs: PASSED }, { id: 8, jobs: PASSED }, { id: 10, jobs: failed }] })).toMatchObject({ ok: true, packagesRun: 9 });
+  });
+
+  test("reads every page: of the runs, of a run's jobs and of its packages", () => {
+    const runs = [{ id: 10, jobs: [...PASSED, done("late", "failure")] }, { id: 7, jobs: PASSED }];
+    expect(inherit({ runs, pageSize: 1 })).toMatchObject({ ok: true, packagesRun: 7 });
+  });
+
+  test("is built anew when a package of the passed run expired or is gone", () => {
+    for (const packages of [PACKAGES.map((p, at) => ({ ...p, expired: at === 0 })), PACKAGES.slice(1), []]) {
+      expect(inherit({ runs: [{ id: 7, jobs: PASSED, packages }] })).toMatchObject({ ok: true, packagesRun: null, bypass: null });
+    }
+  });
+
+  test("is refused when any answer of GitHub fails or cannot be read", () => {
+    const runs = [{ id: 7, jobs: PASSED }];
+    const short = ok(JSON.stringify([{ total_count: 2, workflow_runs: [], jobs: [], artifacts: [] }]));
+    for (const part of ["git/ref/tags/", "/runs?", "/jobs?", "/artifacts?"]) {
+      for (const answer of [fail("HTTP 502"), ok(""), ok("<html>"), ok("null"), ok("{}"), ok("[]"), ok("[{}]"), short]) {
+        expect({ part, answer, ok: inherit({ runs, answers: { [part]: answer } }).ok }).toEqual({ part, answer, ok: false });
+      }
+    }
+    expect(inherit({ runs, answers: { "/jobs?": fail("HTTP 502") } }).message).toContain("HTTP 502");
+  });
+
+  test("is refused when the tag moved to another commit since the push", () => {
+    const runs = [{ id: 7, jobs: PASSED }];
+    expect(inherit({ runs, tagCommit: OTHER }).ok).toBe(false);
+    expect(inherit({ tagCommit: OTHER, message: "Bypass-checks: urgent" }).ok).toBe(false);
+  });
+});
+
+describe("inherit: the bypass", () => {
+  const message = "v1.2.0-rc.1\n\nBypass-checks: GitHub has no Windows machine\n";
+
+  test("an admin's reason lets an rc's tag through without a passed run, and names who and why", () => {
+    const verdict = inherit({ message });
+    expect(verdict).toMatchObject({ ok: true, packagesRun: null, bypass: "Release checks bypassed by octo-admin: GitHub has no Windows machine" });
+  });
+
+  test("asks GitHub about the account that pushed the tag", () => {
+    const { run, calls } = github({ message });
+    inheritChecks(RC, SHA, "octo-admin", run);
+    expect(calls.map((call) => call.args.at(-1))).toContain(`repos/${SOURCE_REPO}/collaborators/octo-admin/permission`);
+  });
+
+  test("anyone else's is refused, even with a passed run", () => {
+    for (const permission of ["maintain", "write", "read", "none", "Admin "]) {
+      const verdict = inherit({ message, permission, runs: [{ id: 7, jobs: PASSED }] });
+      expect(verdict.ok).toBe(false);
+      expect(verdict.message).toContain("octo-admin");
+    }
+    expect(inherit({ message }, RC, "").ok).toBe(false);
+  });
+
+  test("is refused when GitHub does not say who is an admin", () => {
+    for (const answer of [fail("HTTP 404"), ok(""), ok("{}"), ok("null")]) expect(inherit({ message, answers: { "collaborators/": answer } }).ok).toBe(false);
+  });
+
+  test("an empty reason is refused, even an admin's", () => {
+    for (const empty of ["Bypass-checks:", "rc\n\nBypass-checks:   \r\n", "Bypass-checks:\nnot the reason"]) {
+      const verdict = inherit({ message: empty });
+      expect(verdict.ok).toBe(false);
+      expect(verdict.message).toContain("reason");
+    }
+  });
+
+  test("a stable tag takes none: its message is not read, and check-stable still wants an rc", () => {
+    const { run, calls } = github({ message });
+    expect(inheritChecks("v1.2.0", SHA, "octo-admin", run)).toMatchObject({ ok: true, bypass: null });
+    expect(calls.some((call) => call.args.at(-1)!.includes("/git/"))).toBe(false);
+    expect(checkStable("v1.2.0", SHA, stub([...repo({}, [])]).run).ok).toBe(false);
+  });
+});
+
+describe("inherit: a stable tag", () => {
+  test("takes the packages of the passed run, and builds only when there are none left", () => {
+    expect(inherit({ runs: [{ id: 7, jobs: PASSED }] }, "v1.2.0")).toMatchObject({ ok: true, packagesRun: 7, bypass: null });
+    expect(inherit({ runs: [{ id: 7, jobs: PASSED, packages: [] }] }, "v1.2.0")).toMatchObject({ ok: true, packagesRun: null });
+    expect(inherit({}, "v1.2.0")).toMatchObject({ ok: true, packagesRun: null });
+  });
+
+  test("is refused when GitHub's answer fails", () => {
+    expect(inherit({ answers: { "/runs?": fail("HTTP 502") } }, "v1.2.0").ok).toBe(false);
+  });
+
+  test("any other tag is refused", () => {
+    expect(inherit({ runs: [{ id: 7, jobs: PASSED }] }, "v1.2").ok).toBe(false);
+  });
+});
+
+describe("the inherit command", () => {
+  let folder = "";
+  beforeEach(() => {
+    folder = mkdtempSync(path.join(tmpdir(), "release-rules-"));
+  });
+  afterEach(() => rmSync(folder, { recursive: true, force: true }));
+
+  function command(state: GitHub): { code: number; out: string; error: string } {
+    const { log, error } = console;
+    const out: string[] = [];
+    const errors: string[] = [];
+    console.log = (line: string) => out.push(line);
+    console.error = (line: string) => errors.push(line);
+    try {
+      const code = main(["inherit", RC, SHA], github(state).run, { GITHUB_ACTOR: "octo-admin", GITHUB_STEP_SUMMARY: path.join(folder, "summary.md") });
+      return { code, out: out.join("\n"), error: errors.join("\n") };
+    } finally {
+      Object.assign(console, { log, error });
+    }
+  }
+
+  test("prints the outputs alone, and nothing on a refusal", () => {
+    expect(command({ runs: [{ id: 7, jobs: PASSED }] })).toMatchObject({ code: 0, out: "packages-run=7\nbypass=" });
+    const refused = command({});
+    expect(refused).toMatchObject({ code: 1, out: "" });
+    expect(refused.error).toContain("is refused");
+  });
+
+  test("writes a bypass to the run's summary", () => {
+    const line = "Release checks bypassed by octo-admin: urgent";
+    expect(command({ message: "Bypass-checks: urgent" })).toMatchObject({ code: 0, out: `packages-run=\nbypass=${line}` });
+    expect(readFileSync(path.join(folder, "summary.md"), "utf8")).toContain(line);
   });
 });
 

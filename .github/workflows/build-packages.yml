@@ -2,9 +2,11 @@ name: build packages
 
 # Builds the six platform packages (npm/<target>, docs/RELEASE.md section 3a), one job per target,
 # and uploads each as an artifact for the caller's publish job. Called by dev-release.yml and
-# release.yml. A package is run, by its `--help` and a smoke test, as its `smoke` says:
-#   always   on every channel
-#   release  only when the caller asks for `smoke-all`, as an rc or stable release does
+# release.yml: by the latter in a run by hand, and on a tag only when no passed run's packages are
+# left (docs/RELEASE.md section 3). `retention-days` says how long the artifacts are kept. A package
+# is run, by its `--help` and a smoke test, as its `smoke` says:
+#   always   by every caller
+#   release  only when the caller asks for `smoke-all`, as release.yml does
 #   never    built for another cpu than its runner's
 
 on:
@@ -14,6 +16,10 @@ on:
         description: Run every package its runner can run, not only the Linux glibc ones.
         type: boolean
         default: false
+      retention-days:
+        description: How many days the packages are kept.
+        type: number
+        default: 1
 
 permissions:
   contents: read
@@ -99,4 +105,4 @@ jobs:
           name: ${{ matrix.target }}
           path: npm/${{ matrix.target }}
           if-no-files-found: error
-          retention-days: 1
+          retention-days: ${{ inputs.retention-days }}

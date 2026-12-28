@@ -8,13 +8,20 @@
 //   bun scripts/release-rules.ts check-stable <tag> <sha>
 //       a stable tag vX.Y.Z passes only when an rc tag vX.Y.Z-rc.N points at <sha> and its
 //       prerelease exists in trustmybot/code-graph; an rc tag always passes
+//   bun scripts/release-rules.ts inherit <tag> <sha>
+//       prints for $GITHUB_OUTPUT what the tag inherits: `packages-run=<id>`, the run whose packages
+//       it publishes, empty when they are to be built, and `bypass=<who and why>`, empty when the
+//       checks were not bypassed. An rc tag is refused without a passed run by hand on <sha>, unless
+//       $GITHUB_ACTOR, an admin, bypasses it in the tag's message; the summary then says so too
 //   bun scripts/release-rules.ts notes <tag>
 //       prints GitHub's generated release notes for trustmybot/code-graph since the newest earlier
-//       tag of the same kind (stable or rc), or the one-line note when the API fails
+//       tag of the same kind (stable or rc), or the one-line note when the API fails, below $BYPASS
 //   bun scripts/release-rules.ts move-main <sha>
 //       fast-forwards origin's main to <sha>, and fails when main is not an ancestor of it
 // Every git and gh call goes through a runner, so the tests stub both.
 import { spawnSync } from "node:child_process";
+import { appendFileSync } from "node:fs";
+import { PLATFORM_TARGETS } from "../src/native/platform.ts";
 
 export const SOURCE_REPO = "trustmybot/code-graph";
 
@@ -23,7 +30,7 @@ export type RunResult = { status: number; stdout: string; stderr: string };
 export type Runner = (program: string, args: readonly string[]) => RunResult;
 
 export const spawnRunner: Runner = (program, args) => {
-  const result = spawnSync(program, [...args], { encoding: "utf8", timeout: 60_000 });
+  const result = spawnSync(program, [...args], { encoding: "utf8", timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
   return {
     status: result.status ?? 1,
     stdout: result.stdout ?? "",
@@ -105,13 +112,13 @@ function tagCommit(run: Runner, tag: string): string | undefined {
   return result.status === 0 ? result.stdout.trim() || undefined : undefined;
 }
 
-/** Whether `tag` has a published prerelease on the repo: the rc run makes it only after its tests and build pass. */
+/** Whether `tag` has a published prerelease on the repo: the rc's run makes it only when the checks passed or an admin bypassed them. */
 function hasPrerelease(run: Runner, tag: string): boolean {
   const result = run("gh", ["release", "view", tag, "--repo", SOURCE_REPO, "--json", "isPrerelease", "-q", ".isPrerelease"]);
   return result.status === 0 && result.stdout.trim() === "true";
 }
 
-/** A stable tag may publish only on a commit an rc of the same version passed. */
+/** A stable tag may publish only on the commit of a published rc of the same version. */
 export function checkStable(tag: string, sha: string, run: Runner): Verdict {
   const parsed = parseTag(tag);
   if (!parsed) return { ok: false, message: `${tag} is neither vX.Y.Z nor vX.Y.Z-rc.N` };
@@ -145,6 +152,155 @@ export function checkStable(tag: string, sha: string, run: Runner): Verdict {
     };
   }
   return { ok: true, message: `${tag} on ${sha} passed as ${published.tag}` };
+}
+
+const PACKAGE_NAMES: readonly string[] = PLATFORM_TARGETS.map((t) => t.target);
+
+/** The jobs of release.yml that must have succeeded, by the names GitHub lists: a called workflow's job is `<caller> / <job>`. */
+export const RELEASE_CHECKS: readonly string[] = [
+  "version",
+  "test",
+  "native / ubuntu-latest",
+  "install-windows",
+  "windows / windows-latest",
+  ...PACKAGE_NAMES.map((name) => `build / ${name}`),
+];
+
+/** The jobs of release.yml a passed run by hand may have without a success (docs/RELEASE.md, section 4). */
+export const MAY_LACK_SUCCESS: readonly string[] = ["native-macos", "publish", "move-main"];
+
+type Json = Record<string, unknown>;
+const isObject = (value: unknown): value is Json => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/** GitHub's answer to a read of its API; throws when it fails or is not JSON. */
+function readApi(run: Runner, path: string, flags: readonly string[] = []): unknown {
+  const result = run("gh", ["api", ...flags, `repos/${SOURCE_REPO}/${path}`]);
+  if (result.status !== 0) throw new Error(`GitHub did not answer ${path}: ${result.stderr.trim() || `exit ${result.status}`}`);
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    throw unreadable(path);
+  }
+}
+
+const unreadable = (path: string): Error => new Error(`GitHub's answer to ${path} cannot be read`);
+
+function readObject(run: Runner, path: string): Json {
+  const answer = readApi(run, path);
+  if (!isObject(answer)) throw unreadable(path);
+  return answer;
+}
+
+/** The entries under `key` on every page of a list; throws when they are fewer than GitHub counts. */
+function readList(run: Runner, path: string, key: string): Json[] {
+  const pages = readApi(run, path, ["--paginate", "--slurp"]);
+  if (!Array.isArray(pages) || pages.length === 0) throw unreadable(path);
+  const entries = pages.flatMap((page: unknown) => {
+    const list = isObject(page) ? page[key] : undefined;
+    if (!Array.isArray(list) || !list.every(isObject)) throw unreadable(path);
+    return list;
+  });
+  const total = (pages[0] as Json).total_count;
+  if (typeof total !== "number" || entries.length < total) throw unreadable(path);
+  return entries;
+}
+
+/** Why a run by hand did not pass, one entry for each job at fault; empty when it passed. */
+function faultsOf(run: Runner, id: number): string[] {
+  const jobs = readList(run, `actions/runs/${id}/jobs?filter=latest&per_page=100`, "jobs").map((job) => {
+    const name = String(job.name);
+    return { name, topLevel: name.split(" / ")[0]!, state: String(job.conclusion ?? job.status), succeeded: job.status === "completed" && job.conclusion === "success" };
+  });
+  const missing = [
+    ...RELEASE_CHECKS.filter((name) => !jobs.some((job) => job.name === name)),
+    ...MAY_LACK_SUCCESS.filter((name) => !jobs.some((job) => job.topLevel === name)),
+  ];
+  const unsuccessful = jobs.filter((job) => !job.succeeded && !MAY_LACK_SUCCESS.includes(job.topLevel));
+  return [...unsuccessful.map((job) => `${job.name}: ${job.state}`), ...missing.map((name) => `${name}: missing`)];
+}
+
+/** The newest run by hand of release.yml that passed on `sha`, and why each newer one did not. */
+function newestPassedRun(run: Runner, sha: string): { id: number | null; faults: string[] } {
+  const path = `actions/workflows/release.yml/runs?event=workflow_dispatch&head_sha=${sha}&per_page=100`;
+  const ids = readList(run, path, "workflow_runs")
+    .filter((entry) => entry.event === "workflow_dispatch" && entry.head_sha === sha)
+    .map((entry) => {
+      if (typeof entry.id !== "number") throw unreadable(path);
+      return entry.id;
+    })
+    .sort((a, b) => b - a);
+  const faults: string[] = [];
+  for (const id of ids) {
+    const found = faultsOf(run, id);
+    if (found.length === 0) return { id, faults };
+    faults.push(`run ${id} did not pass (${found.join(", ")})`);
+  }
+  return { id: null, faults };
+}
+
+/** Whether a run still holds all six platform packages. */
+function hasPackages(run: Runner, id: number): boolean {
+  const kept = readList(run, `actions/runs/${id}/artifacts?per_page=100`, "artifacts").filter((artifact) => artifact.expired === false);
+  return PACKAGE_NAMES.every((name) => kept.some((artifact) => artifact.name === name));
+}
+
+/**
+ * The message of an annotated tag, empty for a lightweight one; throws when the tag is not on `sha`.
+ * Read from GitHub, because actions/checkout leaves the commit in place of an annotated tag object.
+ */
+function tagMessage(run: Runner, tag: string, sha: string): string {
+  const refPath = `git/ref/tags/${tag}`;
+  const target = readObject(run, refPath).object;
+  if (!isObject(target)) throw unreadable(refPath);
+  const annotated = target.type === "tag" ? readObject(run, `git/tags/${target.sha}`) : undefined;
+  const commit = annotated ? annotated.object : target;
+  if (!isObject(commit) || commit.sha !== sha) throw new Error(`${tag} no longer points at ${sha}`);
+  if (!annotated) return "";
+  if (typeof annotated.message !== "string") throw unreadable(refPath);
+  return annotated.message;
+}
+
+/** Who bypasses the checks and why, or null when the tag's message asks for no bypass; throws when it may not. */
+function bypassOf(run: Runner, message: string, actor: string): string | null {
+  const reason = /^Bypass-checks:(.*)$/m.exec(message)?.[1]?.trim();
+  if (reason === undefined) return null;
+  if (reason === "") throw new Error("its message has a Bypass-checks line without a reason");
+  if (!actor) throw new Error("nothing says which account pushed it, so the checks cannot be bypassed");
+  const { permission } = readObject(run, `collaborators/${encodeURIComponent(actor)}/permission`);
+  if (permission !== "admin") throw new Error(`only an admin of ${SOURCE_REPO} may bypass the checks, and ${actor} is none`);
+  return `Release checks bypassed by ${actor}: ${reason}`;
+}
+
+/** What a tag's release takes from an earlier run: `packagesRun` is null when the packages are to be built. */
+export type Inheritance = { ok: true; message: string; packagesRun: number | null; bypass: string | null } | { ok: false; message: string };
+
+/**
+ * An rc tag needs a run by hand that passed on its commit, or an admin's bypass. A stable tag needs
+ * neither here: check-stable holds it to its rc. Whatever cannot be read from GitHub refuses the tag.
+ */
+export function inheritChecks(tag: string, commit: string, actor: string, run: Runner): Inheritance {
+  const parsed = parseTag(tag);
+  if (!parsed) return { ok: false, message: `${tag} is neither vX.Y.Z nor vX.Y.Z-rc.N` };
+  const sha = commit.trim();
+  if (!sha) return { ok: false, message: `no commit given for ${tag}` };
+  const isRc = parsed.rc !== null;
+  try {
+    const bypass = isRc ? bypassOf(run, tagMessage(run, parsed.tag, sha), actor.trim()) : null;
+    if (bypass) return { ok: true, message: bypass, packagesRun: null, bypass };
+    const passed = newestPassedRun(run, sha);
+    if (passed.id === null) {
+      if (!isRc) return { ok: true, message: `no run by hand passed on ${sha}: the packages are built again`, packagesRun: null, bypass: null };
+      const found = passed.faults.join("; ") || "there is none";
+      return {
+        ok: false,
+        message: `${tag} is refused: no run by hand of the release checks passed on ${sha}: ${found}. Run them with \`gh workflow run release.yml --ref ${tag}\`, and once they pass, re-run this run.`,
+      };
+    }
+    if (hasPackages(run, passed.id)) return { ok: true, message: `the checks passed on ${sha} in run ${passed.id}, whose packages are released`, packagesRun: passed.id, bypass: null };
+    return { ok: true, message: `the checks passed on ${sha} in run ${passed.id}, whose packages are gone: they are built again`, packagesRun: null, bypass: null };
+  } catch (error) {
+    return { ok: false, message: `${tag} is refused: ${(error as Error).message}` };
+  }
 }
 
 /** GitHub's generated notes since the previous tag of the same kind, or the one-line note when the API fails. */
@@ -192,7 +348,7 @@ function pushFailureMessage(target: string, stderr: string): string {
   return `pushing ${target} to main failed: ${stderr.trim()}`;
 }
 
-const USAGE = "usage: release-rules.ts channel <tag> | check-stable <tag> <sha> | notes <tag> | move-main <sha>";
+const USAGE = "usage: release-rules.ts channel <tag> | check-stable <tag> <sha> | inherit <tag> <sha> | notes <tag> | move-main <sha>";
 
 export function main(argv: readonly string[], run: Runner = spawnRunner, env: NodeJS.ProcessEnv = process.env): number {
   const [command, ...rest] = argv;
@@ -206,6 +362,14 @@ export function main(argv: readonly string[], run: Runner = spawnRunner, env: No
     return 0;
   }
   if (command === "check-stable" && rest.length === 2) return report(checkStable(rest[0]!, rest[1]!, run));
+  if (command === "inherit" && rest.length === 2) {
+    const result = inheritChecks(rest[0]!, rest[1]!, env.GITHUB_ACTOR ?? "", run);
+    console.error(result.message);
+    if (!result.ok) return 1;
+    if (result.bypass && env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `**${result.bypass}**\n`);
+    console.log(`packages-run=${result.packagesRun ?? ""}\nbypass=${result.bypass ?? ""}`);
+    return 0;
+  }
   if (command === "move-main" && rest.length === 1) return report(moveMain(rest[0]!, run));
   if (command === "notes" && rest.length === 1) {
     const tag = rest[0]!;
@@ -216,7 +380,7 @@ export function main(argv: readonly string[], run: Runner = spawnRunner, env: No
     const sha = env.GITHUB_SHA?.trim() || tagCommit(run, tag) || "unknown";
     const result = releaseNotes(tag, sha, run);
     if (result.warning) console.error(result.warning);
-    console.log(result.notes);
+    console.log(env.BYPASS ? `**${env.BYPASS}**\n\n${result.notes}` : result.notes);
     return 0;
   }
   console.error(USAGE);
