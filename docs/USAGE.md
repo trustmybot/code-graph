@@ -117,7 +117,7 @@ shows what is in use.
 
 On 11 public Python projects, checked against the calls their own test suites made: 98% of the calls the
 graph states as proven and the tests could judge were right, and it found 83.5% of the calls the tests
-made. That is with Pyrefly; ty scores within 0.3 points ([the figures](RUST_MIGRATION.md#step-5-pythons-modules-on-pyrefly),
+made. That is with Pyrefly; ty scores within 0.3 points ([the figures](RUST_MIGRATION.md#step-12-the-metaclass-rule-the-alias-miss-and-the-tool-choice-after-an-install),
 [how they are measured](../tests/benchmark/README.md#runtime-edge-recall)). A call that may
 go somewhere is listed apart, as possible. An empty answer is not proof
 that nothing calls something: `symbol` says how many calls in the code it could not resolve, and
