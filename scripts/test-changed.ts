@@ -12,7 +12,8 @@
 // Takes the files changed since the merge base with <base ref>, committed or not. A changed crate
 // runs its own `cargo test`. Its bun tests cannot be read off the imports, since a test reaches the
 // Rust core through the addon or the command: COVERS names them. Any other file runs the tests that
-// import it, and test data the tests that read it. The whole suite runs on an rc or stable tag alone.
+// import it, and test data the tests that read it. The whole suite runs only in
+// release.yml, started by hand before an rc tag.
 import { spawnSync } from "node:child_process";
 import { appendFileSync, existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
@@ -213,7 +214,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "tests/unit/native/frozen-commit": ["native/frozen-commit"],
 };
 
-/** The tests that no change but their own picks, each with why. They run on an rc or stable tag. */
+/** The tests that no change but their own picks, each with why. They run in release.yml, started by hand before an rc tag. */
 export const LEFT_OUT: Readonly<Record<string, string>> = {
   "native/one-sqlite-library": "it reads every file of src/ and tests/, so its row would be every change",
 };

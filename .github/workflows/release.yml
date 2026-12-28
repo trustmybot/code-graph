@@ -2,23 +2,29 @@ name: release
 
 # Ships an rc or stable release as a GitHub release of this repo when a tag is pushed
 # (docs/RELEASE.md): vX.Y.Z-rc.N makes the prerelease X.Y.Z-rc.N; vX.Y.Z makes the release X.Y.Z,
-# only when an rc of the same version passed on the same commit. Either holds the `npm pack`
+# only when an rc of the same version was released from the same commit. Either holds the `npm pack`
 # tarballs of the six platform packages and of the main package, an archive of each platform
 # package, install.sh, install.ps1, and SHA256SUMS over them.
 # Any other tag fails. Nothing is released on a merge; only a pushed tag releases. The version
 # comes from the tag alone. Nothing goes to npm, so no npm account or token is needed. Ported from
 # trustmybot/tmb's release.yml.
 #
-# Started by hand on a branch, normally dev before a tag, it runs the same checks and builds and
-# releases nothing. The event alone decides: a run by hand on a tag's ref releases nothing either.
+# Started by hand, normally on dev before an rc tag, it runs every check and build and releases
+# nothing, on a tag's ref neither. A pushed tag runs no check: `version` holds it to the run by hand
+# that passed on its commit, and `publish` releases that run's packages (docs/RELEASE.md, section 3).
+# An rc tag without such a run is refused, unless an admin bypasses the checks; a stable tag, unless an
+# rc's own run published from its commit. The packages alone are built again, when no passed run's are
+# left or an admin bypassed the checks.
 
 on:
   push:
     tags: ["**"]
   workflow_dispatch:
 
+# Two pushes of one tag wait for each other. A run by hand on the tag's ref releases nothing, so it has
+# its own group: queued for a macOS machine, it would hold up the tag's re-run.
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.event_name }}-${{ github.ref_name }}
   cancel-in-progress: false
 
 permissions:
@@ -28,9 +34,15 @@ jobs:
   # Every other job needs this one, so a run by hand starts it too, without the steps that read the tag.
   version:
     runs-on: ubuntu-latest
+    # actions to read the runs by hand, their jobs and their packages.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
       channel: ${{ steps.version.outputs.channel }}
+      packages-run: ${{ steps.inherit.outputs.packages-run }}
+      bypass: ${{ steps.inherit.outputs.bypass }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,18 +54,30 @@ jobs:
       - id: version
         if: github.event_name == 'push'
         run: bun scripts/release-rules.ts channel "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
-      # A stable tag must sit on the commit an rc of the same version passed, before anything is
-      # tested or released. An rc tag always passes.
-      - name: Check the stable tag has a passed rc
+      # A stable tag must sit on the commit of a released rc of the same version. An rc tag always passes.
+      - name: Check the stable tag has a released rc
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
+      # Refuses a tag whose commit no run by hand passed on, unless an admin bypasses the checks of an rc
+      # tag, or an rc's own run published from a stable tag's commit. Names the run whose packages are
+      # released, if they are still there. A bypass counts only in the tag object this push delivered:
+      # `after` is that object, not its commit, and stays the same on a re-run.
+      - name: Find what the tag inherits
+        id: inherit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUSHED_OBJECT: ${{ github.event.after }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+        run: bun scripts/release-rules.ts inherit "$GITHUB_REF_NAME" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
 
-  # The whole suite on the run's commit, before anything is released. ci.yml's test job runs only the
-  # tests a pull request's change reaches.
+  # The whole suite on the run's commit. ci.yml's test job runs only the tests a pull request's change
+  # reaches.
   test:
     needs: version
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -80,14 +104,16 @@ jobs:
   # tests of the crates it changes.
   native:
     needs: version
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/native-tests.yml
     with:
       os: ubuntu-latest
 
-  # The same on macOS, beside the release: its result shows on the run, and no job needs it, because
-  # GitHub often has no Apple Silicon machine free.
+  # The same on macOS: its result shows on the run, and the run passes without it, because GitHub
+  # often has no Apple Silicon machine free.
   native-macos:
     needs: version
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/native-tests.yml
     with:
       os: macos-latest
@@ -97,6 +123,7 @@ jobs:
   # can run it. PSScriptAnalyzer lints it when the runner image has the module, and is skipped when not.
   install-windows:
     needs: version
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -120,24 +147,33 @@ jobs:
   # The language tools and the crate that runs them on Windows (windows-tests.yml).
   windows:
     needs: version
+    if: github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/windows-tests.yml
 
   # The six platform packages, built by build-packages.yml, which uploads them for publish and
-  # smoke-tests every one but darwin-arm64.
+  # smoke-tests every one but darwin-arm64. On a tag, only when no passed run's packages are left.
   build:
     needs: version
+    if: github.event_name == 'workflow_dispatch' || needs.version.outputs.packages-run == ''
     uses: ./.github/workflows/build-packages.yml
     with:
       smoke-all: true
+      # The repo's maximum: an rc and its stable tag release the packages of the run by hand before them.
+      retention-days: 90
 
-  # Waits for every job but native-macos. Only a pushed tag releases.
+  # Only a pushed tag releases: the passed run's packages with `build` skipped, or `build`'s own.
   publish:
-    needs: [version, test, native, install-windows, windows, build]
-    if: github.event_name == 'push'
+    needs: [version, build]
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.version.result == 'success' &&
+      ((needs.version.outputs.packages-run != '' && needs.build.result == 'skipped') ||
+      (needs.version.outputs.packages-run == '' && needs.build.result == 'success'))
     runs-on: ubuntu-latest
-    # contents for the GitHub release and the generate-notes API.
+    # contents for the GitHub release and the generate-notes API, actions for the runs `inherit` reads and
+    # another run's packages.
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       VERSION: ${{ needs.version.outputs.version }}
@@ -151,9 +187,18 @@ jobs:
           bun-version: "1.4"
       - run: bun install --frozen-lockfile
       # Every platform package the build jobs made, each into its own npm/<target>.
-      - uses: actions/download-artifact@v4
+      - name: Download this run's packages
+        if: needs.version.outputs.packages-run == ''
+        uses: actions/download-artifact@v4
         with:
           path: npm
+      - name: Download the passed run's packages
+        if: needs.version.outputs.packages-run != ''
+        uses: actions/download-artifact@v4
+        with:
+          path: npm
+          run-id: ${{ needs.version.outputs.packages-run }}
+          github-token: ${{ github.token }}
       - name: Make the binaries executable
         run: chmod +x npm/darwin-arm64/code-graph npm/darwin-x64/code-graph npm/linux-x64-gnu/code-graph npm/linux-arm64-gnu/code-graph npm/linux-x64-musl/code-graph
       # npm packs the tarballs; nothing is published to a registry.
@@ -186,9 +231,23 @@ jobs:
       # Fails unless the folder holds exactly the seven tarballs, the six archives, install.sh, install.ps1 and SHA256SUMS.
       - run: bun scripts/release-assets.ts check "$VERSION" "$RUNNER_TEMP/assets"
       # GitHub's generated notes since the previous tag of the same kind; the one-line note when
-      # the API fails.
+      # the API fails. A bypass of the checks stands above them.
       - name: Write the release notes
+        env:
+          BYPASS: ${{ needs.version.outputs.bypass }}
         run: bun scripts/release-rules.ts notes "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      # The version job's two rules again: a re-run of the failed jobs keeps that job's answer, whatever
+      # the tag has become and whoever started it. Nothing may come between them and the release.
+      - name: Check again that the stable tag has a released rc
+        run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
+      # Also refuses the tag when the answer is no longer the one this release was made from.
+      - name: Check again what the tag inherits
+        env:
+          PUSHED_OBJECT: ${{ github.event.after }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          PACKAGES_RUN: ${{ needs.version.outputs.packages-run }}
+          BYPASS: ${{ needs.version.outputs.bypass }}
+        run: bun scripts/release-rules.ts inherit "$GITHUB_REF_NAME" "$GITHUB_SHA" "$PACKAGES_RUN" "$BYPASS"
       - name: Create the GitHub release
         run: |
           # A stable release is marked latest only when it is the highest, so a fix tagged on an
@@ -206,10 +265,13 @@ jobs:
             "$RUNNER_TEMP"/assets/*
 
   # Fast-forwards main to the stable tag's commit once the release is published. Fails, and
-  # pushes nothing, when main has commits the tag does not or main is protected.
+  # pushes nothing, when main has commits the tag does not or main is protected. Without a status
+  # function in the condition, GitHub would skip it whenever `build`, before publish, was skipped.
   move-main:
     needs: [version, publish]
-    if: github.event_name == 'push' && needs.version.outputs.channel == 'stable'
+    if: >-
+      !cancelled() && github.event_name == 'push' && needs.publish.result == 'success' &&
+      needs.version.outputs.channel == 'stable'
     runs-on: ubuntu-latest
     permissions:
       contents: write

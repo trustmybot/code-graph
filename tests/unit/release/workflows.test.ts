@@ -7,6 +7,7 @@ import { REPO_ROOT } from "../../lib/paths.ts";
 import { platformFiles } from "../../../scripts/build-package.ts";
 import { cliBinaryPath, HANDED_OVER_ENV } from "../../../scripts/build-native.ts";
 import { jobsFor, needsOf } from "../../../scripts/test-changed.ts";
+import { MAY_LACK_SUCCESS, RELEASE_CHECKS } from "../../../scripts/release-rules.ts";
 import { archiveName, INSTALL_POWERSHELL_SCRIPT, INSTALL_SCRIPT } from "../../../scripts/release-assets.ts";
 import { nativeAddonPath } from "../../../src/native/index.ts";
 import { PLATFORM_TARGETS } from "../../../src/native/platform.ts";
@@ -468,9 +469,9 @@ describe("build-packages.yml", () => {
   const workflow = parse("build-packages.yml");
   const build = workflow.jobs.build as BuildJob;
 
-  test("is a reusable workflow whose caller chooses whether every package is smoke-tested, by default not", () => {
+  test("is a reusable workflow whose caller chooses whether every package is smoke-tested, by default not, and how long they are kept, by default a day", () => {
     expect(Object.keys(workflow.on)).toEqual(["workflow_call"]);
-    expect(workflow.on.workflow_call).toMatchObject({ inputs: { "smoke-all": { type: "boolean", default: false } } });
+    expect(workflow.on.workflow_call).toMatchObject({ inputs: { "smoke-all": { type: "boolean", default: false }, "retention-days": { type: "number", default: 1 } } });
     expect(Object.keys(workflow.jobs)).toEqual(["build"]);
     expect(workflow.permissions).toEqual({ contents: "read" });
   });
@@ -521,7 +522,7 @@ describe("build-packages.yml", () => {
   test("uploads every package", () => {
     const upload = build.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")) as Step & { if?: string };
     expect(upload.if).toBeUndefined();
-    expect(upload.with).toMatchObject({ name: "${{ matrix.target }}", path: "npm/${{ matrix.target }}", "if-no-files-found": "error" });
+    expect(upload.with).toMatchObject({ name: "${{ matrix.target }}", path: "npm/${{ matrix.target }}", "if-no-files-found": "error", "retention-days": "${{ inputs.retention-days }}" });
   });
 });
 
@@ -531,14 +532,43 @@ type RawJob = Job & { "runs-on"?: string; container?: string; strategy?: { matri
 type StartedJob = { workflow: string; job: string; machine: string; container: string; target?: string; commands: string[] };
 
 /** A condition's or a placeholder's value; throws on a name the test gives no value, so no condition is passed over. */
-function evaluate(expression: string, values: Values): unknown {
+function evaluate(expression: string, values: Values, cancelled = false): unknown {
   const literal = expression.replace(/\b(?:matrix|inputs|github|runner|needs|steps)(?:\.[\w-]+)+/g, (name) => {
     if (!(name in values)) throw new Error(`no value for ${name} in \`${expression}\``);
     return JSON.stringify(values[name]);
   });
-  // No job of the run is cancelled here; the test job's own cases say what a cancelled one does.
-  return new Function("always", "cancelled", "fromJSON", `return (${literal});`)(() => true, () => false, JSON.parse);
+  return new Function("always", "cancelled", "fromJSON", `return (${literal});`)(() => true, () => cancelled, JSON.parse);
 }
+
+type Ending = "success" | "failure" | "cancelled" | "skipped";
+type ReleaseRun = { event: "push" | "workflow_dispatch"; outputs?: Record<string, string>; endings?: Record<string, Ending>; cancelled?: boolean };
+
+/**
+ * How each top-level job of release.yml ends, by GitHub's rules: a condition that calls no status
+ * function also needs every job before it, at any depth, to have succeeded. A job that starts ends as
+ * `endings` says, in success when it says nothing.
+ */
+function releaseRun({ event, outputs = {}, endings = {}, cancelled = false }: ReleaseRun): Record<string, Ending> {
+  const { jobs } = parse("release.yml");
+  const results: Record<string, Ending> = {};
+  const before = (id: string): string[] => [jobs[id]!.needs ?? []].flat().flatMap((need) => [need, ...before(need)]);
+  const finish = (id: string): void => {
+    if (id in results) return;
+    const needs = [jobs[id]!.needs ?? []].flat();
+    needs.forEach(finish);
+    const condition = jobs[id]!.if ?? "true";
+    const values: Values = { "github.event_name": event };
+    for (const need of needs) {
+      values[`needs.${need}.result`] = results[need];
+      for (const name of Object.keys((jobs[need] as Job & { outputs?: Record<string, string> }).outputs ?? {})) values[`needs.${need}.outputs.${name}`] = outputs[name] ?? "";
+    }
+    const held = /\b(always|cancelled|failure)\(\)/.test(condition) || (!cancelled && before(id).every((need) => results[need] === "success"));
+    results[id] = held && evaluate(condition, values, cancelled) ? (endings[id] ?? "success") : "skipped";
+  };
+  Object.keys(jobs).forEach(finish);
+  return results;
+}
+const startedIn = (run: ReleaseRun): string[] => Object.entries(releaseRun(run)).filter(([, ending]) => ending !== "skipped").map(([id]) => id);
 const fill = (text: string, values: Values): string => text.replace(/\$\{\{\s*(.+?)\s*\}\}/g, (_, expression: string) => String(evaluate(expression, values)));
 const named = (scope: string, entries: Values): Values => Object.fromEntries(Object.entries(entries).map(([key, value]) => [`${scope}.${key}`, value]));
 
@@ -588,12 +618,24 @@ const jobsOf = (starts: (workflow: Workflow) => boolean, values: Values): Starte
 /** A pull request whose change reaches something for every job of ci.yml. */
 const PICKED: Values = { "needs.core.result": "success", "needs.pick.outputs.shards": '["1/2","2/2"]', ...Object.fromEntries(["core", "cargo", "tests", "hono"].map((name) => [`needs.pick.outputs.${name}`, "true"])) };
 
+/** What a pushed tag's jobs read: the run it takes the packages of, empty when it builds them. */
+function tagValues(channel: string, packagesRun: string): Values {
+  const tag = channel === "rc" ? "v1.0.0-rc.1" : "v1.0.0";
+  return { "github.ref": `refs/tags/${tag}`, "github.event_name": "push", "needs.version.result": "success", "needs.version.outputs.channel": channel, "needs.version.outputs.packages-run": packagesRun, "needs.build.result": packagesRun ? "skipped" : "success", "needs.publish.result": "success" };
+}
+function byHand(ref: string, channel = ""): Values {
+  return { "github.ref": ref, "github.event_name": "workflow_dispatch", "needs.version.result": "success", "needs.version.outputs.channel": channel, "needs.version.outputs.packages-run": "", "needs.build.result": "success", "needs.publish.result": "skipped" };
+}
+
 const EVENTS = {
   "a pull request": jobsOf((workflow) => "pull_request" in workflow.on || "pull_request_target" in workflow.on, { "github.ref": "refs/pull/1/merge", "github.event_name": "pull_request", ...PICKED }),
   "a push to dev": jobsOf((workflow) => startsOnPush(workflow, "branches", "dev"), { "github.ref": "refs/heads/dev", "github.event_name": "push", "needs.core.result": "skipped", "needs.pick.outputs.core": "", "needs.pick.outputs.cargo": "", "needs.pick.outputs.tests": "" }),
-  "an rc tag": jobsOf((workflow) => startsOnPush(workflow, "tags", "v1.0.0-rc.1"), { "github.ref": "refs/tags/v1.0.0-rc.1", "github.event_name": "push", "needs.version.outputs.channel": "rc" }),
+  "an rc tag": jobsOf((workflow) => startsOnPush(workflow, "tags", "v1.0.0-rc.1"), tagValues("rc", "7")),
+  "a run by hand": startedJobs("release.yml", byHand("refs/heads/dev")),
 };
-const STABLE_TAG = startedJobs("release.yml", { "github.ref": "refs/tags/v1.0.0", "github.event_name": "push", "needs.version.outputs.channel": "stable" });
+const STABLE_TAG = startedJobs("release.yml", tagValues("stable", "7"));
+/** The same tags when no passed run's packages are left. */
+const BUILDING_TAGS = { rc: startedJobs("release.yml", tagValues("rc", "")), stable: startedJobs("release.yml", tagValues("stable", "")) };
 
 const onPlainLinux = (job: StartedJob): boolean => job.machine.startsWith("ubuntu-") && job.container === "";
 const RUN_BINARY = "./npm/$TARGET/$BINARY --help";
@@ -664,8 +706,8 @@ const jobs = EVENTS["a push to dev"].filter((job) => job.workflow === "ci.yml");
     for (const command of [RUN_BINARY, SMOKE_TEST]) expect(packages.filter((job) => job.commands.includes(command)).map((job) => job.target!).sort()).toEqual(["linux-arm64-gnu", "linux-x64-gnu"]);
   });
 
-  test("an rc tag runs every test on every machine: the suite, the Rust core on Linux and macOS, and the language tools and the installer on Windows", () => {
-    const ran = (machine: string): string[] => EVENTS["an rc tag"].filter((job) => job.machine === machine && job.container === "").flatMap((job) => job.commands);
+  test("a run by hand of release.yml runs every test on every machine: the suite, the Rust core on Linux and macOS, and the language tools and the installer on Windows", () => {
+    const ran = (machine: string): string[] => EVENTS["a run by hand"].filter((job) => job.machine === machine && job.container === "").flatMap((job) => job.commands);
     const native = ["bun run test:rust", "bun run build:native", "bun test tests/unit/native"];
     expect(ran("ubuntu-latest")).toEqual(expect.arrayContaining(["bun run typecheck", "bun run lint:boundaries", "bun test", "bun tests/lint/links.ts", ...native]));
     expect(ran("macos-latest")).toEqual(expect.arrayContaining(native));
@@ -679,19 +721,21 @@ const jobs = EVENTS["a push to dev"].filter((job) => job.workflow === "ci.yml");
     );
   });
 
-  test("an rc tag runs every command a pull request runs, or the wider one that holds it", () => {
-    const tagged = new Set(EVENTS["an rc tag"].flatMap((job) => job.commands));
+  test("a run by hand of release.yml runs every command a pull request runs, or the wider one that holds it", () => {
+    const checked = new Set(EVENTS["a run by hand"].flatMap((job) => job.commands));
     // The formatter runs in test:rust (scripts/test-rust.ts), tests/lint in `bun test`, and what test:changed picks is part of both.
     const wider: Record<string, string> = { "cargo fmt --all --check": "bun run test:rust", "bun run test:lint": "bun test", 'bun run test:changed "$BASE" --list': "bun test", 'bun run test:changed "$BASE" --crates': "bun run test:rust", 'bun run test:changed "$BASE" --shard "$SHARD"': "bun test" };
-    expect(EVENTS["a pull request"].flatMap((job) => job.commands).filter((command) => !isHousekeeping(command) && !tagged.has(wider[command] ?? command))).toEqual([]);
+    expect(EVENTS["a pull request"].flatMap((job) => job.commands).filter((command) => !isHousekeeping(command) && !checked.has(wider[command] ?? command))).toEqual([]);
   });
 
-  test("an rc tag builds all six packages, and runs and smoke-tests every one but darwin-arm64", () => {
-    const packages = EVENTS["an rc tag"].filter((job) => job.target !== undefined);
-    const all = PLATFORM_TARGETS.map((t) => t.target as string).sort();
-    expect(packages.map((job) => job.target!).sort()).toEqual(all);
-    for (const command of [RUN_BINARY, SMOKE_TEST]) expect(packages.filter((job) => job.commands.includes(command)).map((job) => job.target!).sort()).toEqual(all.filter((target) => target !== "darwin-arm64"));
-  });
+  for (const [event, jobs] of [["a run by hand", EVENTS["a run by hand"]], ["an rc tag with no packages to take", BUILDING_TAGS.rc], ["a stable tag with no packages to take", BUILDING_TAGS.stable]] as const) {
+    test(`${event} builds all six packages, and runs and smoke-tests every one but darwin-arm64`, () => {
+      const packages = jobs.filter((job) => job.target !== undefined);
+      const all = PLATFORM_TARGETS.map((t) => t.target as string).sort();
+      expect(packages.map((job) => job.target!).sort()).toEqual(all);
+      for (const command of [RUN_BINARY, SMOKE_TEST]) expect(packages.filter((job) => job.commands.includes(command)).map((job) => job.target!).sort()).toEqual(all.filter((target) => target !== "darwin-arm64"));
+    });
+  }
 
   /** The jobs of a workflow that `id` waits for, directly or through another job. */
   function waitsFor(workflow: Workflow, id: string): string[] {
@@ -703,38 +747,94 @@ const jobs = EVENTS["a push to dev"].filter((job) => job.workflow === "ci.yml");
     return [...found].sort();
   }
 
-  test("a tag's publish waits for every job of the run but the native tests on macOS", () => {
-    const others = [...new Set(EVENTS["an rc tag"].map((job) => job.job))].filter((job) => !["publish", "native-macos"].includes(job));
+  test("a tag's publish waits for every other job a tag can start", () => {
+    const others = [...new Set(BUILDING_TAGS.rc.map((job) => job.job))].filter((job) => job !== "publish");
     expect(waitsFor(parse("release.yml"), "publish")).toEqual(others.sort());
-    expect(EVENTS["an rc tag"].filter((job) => job.job === "native-macos").map((job) => job.machine)).toEqual(["macos-latest"]);
+    expect(EVENTS["a run by hand"].filter((job) => job.job === "native-macos").map((job) => job.machine)).toEqual(["macos-latest"]);
   });
 
-  describe("a run of release.yml started by hand checks and builds as a tag's run does, and releases nothing", () => {
-    const READS_THE_TAG = ['bun scripts/release-rules.ts channel "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"', 'bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"'];
-    const checked = EVENTS["an rc tag"].filter((job) => job.job !== "publish").map((job) => (job.job === "version" ? { ...job, commands: job.commands.filter((command) => !READS_THE_TAG.includes(command)) } : job));
-    // No step names a channel in a run by hand. The channels a tag would give show that the event alone holds the release back.
+  /** The version job's commands that read the tag, in order. */
+  const READS_THE_TAG = ["channel \"$GITHUB_REF_NAME\" >> \"$GITHUB_OUTPUT\"", "check-stable \"$GITHUB_REF_NAME\" \"$GITHUB_SHA\"", "inherit \"$GITHUB_REF_NAME\" \"$GITHUB_SHA\" >> \"$GITHUB_OUTPUT\""].map((command) => `bun scripts/release-rules.ts ${command}`);
+  const CHECKS_AND_BUILDS = ["version", "test", "native", "native-macos", "install-windows", "windows", "build"];
+
+  describe("a run of release.yml started by hand checks and builds everything, and releases nothing", () => {
+    // The channels a tag would give show that the event alone holds the release back.
     for (const ref of ["refs/heads/dev", "refs/tags/v1.0.0-rc.1", "refs/tags/v1.0.0"]) {
       for (const channel of ["", "rc", "stable"]) {
         test(`on ${ref}, with ${channel === "" ? "no channel" : `the channel ${channel}`}`, () => {
-          expect(startedJobs("release.yml", { "github.ref": ref, "github.event_name": "workflow_dispatch", "needs.version.outputs.channel": channel })).toEqual(checked);
+          const jobs = startedJobs("release.yml", byHand(ref, channel));
+          expect([...new Set(jobs.map((job) => job.job))]).toEqual(CHECKS_AND_BUILDS);
+          expect(jobs.find((job) => job.job === "version")!.commands).toEqual([]);
         });
       }
     }
 
-    test("a pushed tag still starts every job, its version job reads the tag, and main moves for a stable one only", () => {
-      const names = (jobs: StartedJob[]): string[] => [...new Set(jobs.map((job) => job.job))];
-      const all = ["version", "test", "native", "native-macos", "install-windows", "windows", "build", "publish"];
-      expect(names(EVENTS["an rc tag"])).toEqual(all);
-      expect(names(STABLE_TAG)).toEqual([...all, "move-main"]);
+    test("whichever job fails", () => {
+      expect(startedIn({ event: "workflow_dispatch" })).toEqual(CHECKS_AND_BUILDS);
+      for (const id of CHECKS_AND_BUILDS) for (const ending of ["failure", "cancelled"] as const) expect(startedIn({ event: "workflow_dispatch", endings: { [id]: ending } })).not.toContain("publish");
+    });
+
+    test("the rules judge it by every job it starts, named as GitHub names it", () => {
+      const names = Object.entries(parse("release.yml").jobs as Record<string, RawJob>).flatMap(([id, job]) => {
+        if (!job.uses) return [id];
+        return Object.values(parse(path.basename(job.uses)).jobs as Record<string, RawJob & { name: string }>).flatMap((called) =>
+          combinations(called.strategy?.matrix as Record<string, unknown[]> | undefined).map((entry) => `${id} / ${fill(called.name, { ...named("matrix", entry), ...named("inputs", job.with ?? {}) })}`),
+        );
+      });
+      const mayLack = (name: string): boolean => MAY_LACK_SUCCESS.includes(name.split(" / ")[0]!);
+      expect(names.filter((name) => !mayLack(name)).sort()).toEqual([...RELEASE_CHECKS].sort());
+      expect(names.filter(mayLack).map((name) => name.split(" / ")[0]!).sort()).toEqual([...MAY_LACK_SUCCESS].sort());
+    });
+  });
+
+  describe("a pushed tag", () => {
+    const inherited = (channel: string) => ({ event: "push", outputs: { channel, "packages-run": "7" } }) as const;
+    const building = (channel: string) => ({ event: "push", outputs: { channel, "packages-run": "" } }) as const;
+
+    test("with a passed run's packages starts version and publish alone, and move-main on stable", () => {
+      expect(startedIn(inherited("rc"))).toEqual(["version", "publish"]);
+      expect(startedIn(inherited("stable"))).toEqual(["version", "publish", "move-main"]);
+      expect(EVENTS["an rc tag"].map((job) => job.job)).toEqual(["version", "publish"]);
+      expect(STABLE_TAG.map((job) => job.job)).toEqual(["version", "publish", "move-main"]);
+    });
+
+    test("without them also builds, and runs no test but the packages' own", () => {
+      expect(startedIn(building("rc"))).toEqual(["version", "build", "publish"]);
+      expect(startedIn(building("stable"))).toEqual(["version", "build", "publish", "move-main"]);
+    });
+
+    test("has its version job read the tag, check a stable one and decide what it inherits, in that order", () => {
       for (const jobs of [EVENTS["an rc tag"], STABLE_TAG]) expect(jobs.find((job) => job.job === "version")!.commands).toEqual(READS_THE_TAG);
+    });
+
+    test("publishes for no other ending of version and build, whatever version said before it failed", () => {
+      const endings = ["success", "failure", "cancelled", "skipped"] as const;
+      const condition = parse("release.yml").jobs.publish!.if!;
+      const published: string[] = [];
+      for (const version of endings) for (const build of endings) for (const packagesRun of ["7", ""]) for (const cancelled of [false, true]) {
+        const values = { "github.event_name": "push", "needs.version.result": version, "needs.version.outputs.packages-run": packagesRun, "needs.build.result": build };
+        if (evaluate(condition, values, cancelled)) published.push(`version ${version}, build ${build}, packages of ${packagesRun || "this run"}${cancelled ? ", cancelled" : ""}`);
+      }
+      expect(published).toEqual(["version success, build success, packages of this run", "version success, build skipped, packages of 7"]);
+    });
+
+    test("releases nothing when version or build failed or was cancelled, and moves main only after its publish", () => {
+      for (const ending of ["failure", "cancelled"] as const) {
+        for (const run of [inherited("stable"), building("stable")]) {
+          expect(startedIn({ ...run, endings: { version: ending } })).toEqual(["version"]);
+          expect(startedIn({ ...run, endings: { publish: ending } })).not.toContain("move-main");
+        }
+        expect(startedIn({ ...building("stable"), endings: { build: ending } })).toEqual(["version", "build"]);
+      }
+      expect(startedIn({ ...inherited("stable"), cancelled: true })).not.toContain("publish");
     });
   });
 
   test("nothing a release waits for, on any channel, asks for an Apple Silicon machine", () => {
     const channels = [
       { workflow: "dev-release.yml", last: "publish", jobs: EVENTS["a push to dev"] },
-      { workflow: "release.yml", last: "publish", jobs: EVENTS["an rc tag"] },
-      { workflow: "release.yml", last: "move-main", jobs: STABLE_TAG },
+      { workflow: "release.yml", last: "publish", jobs: BUILDING_TAGS.rc },
+      { workflow: "release.yml", last: "move-main", jobs: BUILDING_TAGS.stable },
     ];
     for (const { workflow, last, jobs } of channels) {
       const needed = [last, ...waitsFor(parse(workflow), last)];
@@ -753,7 +853,7 @@ const createsRelease = (job: Job): number => stepContaining(job, "gh release cre
 const loopTargets = (script: string): string[] | undefined => /for target in ([^;]+);/.exec(script)?.[1]?.trim().split(/\s+/);
 
 /** The build and publish jobs of a release workflow, as both release workflows hold them. */
-function describeBuildAndPublish(name: string): void {
+function describeBuildAndPublish(name: string, permissions: Record<string, string>): void {
   const workflow = parse(name);
   const build = workflow.jobs.build!;
   const publish = workflow.jobs.publish!;
@@ -821,7 +921,7 @@ function describeBuildAndPublish(name: string): void {
   }
 
   test("publish may write the repo's contents, for the release and its tag, and nothing else", () => {
-    expect(publish.permissions).toEqual({ contents: "write" });
+    expect(publish.permissions).toEqual(permissions);
     expect(publish.env?.GH_TOKEN).toBe("${{ github.token }}");
   });
 
@@ -854,12 +954,12 @@ describe("dev-release.yml", () => {
     expect(create).not.toContain("--latest ");
   });
 
-  describeBuildAndPublish("dev-release.yml");
+  describeBuildAndPublish("dev-release.yml", { contents: "write" });
 });
 
 describe("both release workflows", () => {
-  test("build the platform packages with build-packages.yml, where only release.yml asks to smoke-test every one", () => {
-    expect(parse("release.yml").jobs.build!.with).toEqual({ "smoke-all": true });
+  test("build the platform packages with build-packages.yml, where only release.yml asks to smoke-test every one and to keep them 90 days", () => {
+    expect(parse("release.yml").jobs.build!.with).toEqual({ "smoke-all": true, "retention-days": 90 });
     expect(parse("dev-release.yml").jobs.build!.with).toBeUndefined();
   });
 });
@@ -876,14 +976,13 @@ describe("release.yml", () => {
   test("the version job checks a stable tag before anything is tested or published", () => {
     expect(runs(release.jobs.version!)).toContain('bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"');
     expect(release.jobs.test!.needs).toBe("version");
-    expect(release.jobs.publish!.needs).toEqual(["version", "test", "native", "install-windows", "windows", "build"]);
+    expect(release.jobs.publish!.needs).toEqual(["version", "build"]);
     expect(release.jobs.build!.needs).toBe("version");
   });
 
   test("the install-windows job runs the install.ps1 test on windows-latest in PowerShell 7 and in Windows PowerShell 5.1", () => {
     const job = release.jobs["install-windows"] as Job & { "runs-on"?: string };
     expect(job["runs-on"]).toBe("windows-latest");
-    expect(job.if).toBeUndefined();
     const test7 = stepRunning(job, "pwsh -NoProfile -File tests/install/install-ps1.tests.ps1");
     const test51 = stepRunning(job, "powershell -NoProfile -ExecutionPolicy Bypass -File tests/install/install-ps1.tests.ps1");
     expect(test7).toBeGreaterThan(job.steps.findIndex((step) => step.uses?.startsWith("actions/checkout@")));
@@ -899,7 +998,7 @@ describe("release.yml", () => {
     expect(lint).toBeLessThan(stepContaining(job, "install-ps1.tests.ps1"));
   });
 
-  test("the tests run on the tag before the publish", () => {
+  test("the test job runs the whole suite and the static checks", () => {
     const commands = runs(release.jobs.test!);
     for (const command of ["bun install --frozen-lockfile", "bun run typecheck", "bun run lint:boundaries", "bun test"]) expect(commands).toContain(command);
   });
@@ -913,10 +1012,62 @@ describe("release.yml", () => {
     expect((release.jobs.version as Job & { outputs?: Record<string, string> }).outputs).toEqual({
       version: "${{ steps.version.outputs.version }}",
       channel: "${{ steps.version.outputs.channel }}",
+      "packages-run": "${{ steps.inherit.outputs.packages-run }}",
+      bypass: "${{ steps.inherit.outputs.bypass }}",
     });
   });
 
-  describeBuildAndPublish("release.yml");
+  test("a run by hand on a tag's ref never holds up the tag's own run, and two pushes of one tag wait for each other", () => {
+    const { group, "cancel-in-progress": cancel } = (release as Workflow & { concurrency: { group: string; "cancel-in-progress": boolean } }).concurrency;
+    const groupOf = (event: string, tag: string) => fill(group, { "github.event_name": event, "github.ref_name": tag });
+    expect(groupOf("workflow_dispatch", "v1.0.0-rc.1")).not.toBe(groupOf("push", "v1.0.0-rc.1"));
+    expect(groupOf("push", "v1.0.0-rc.1")).toBe("release-push-v1.0.0-rc.1");
+    expect(groupOf("push", "v1.0.0-rc.2")).not.toBe(groupOf("push", "v1.0.0-rc.1"));
+    expect(group.match(/github\.\w+/g)!.sort()).toEqual(["github.event_name", "github.ref_name"]);
+    expect(cancel).toBe(false);
+  });
+
+  test("the version job asks GitHub what the tag inherits, with a token that reads runs", () => {
+    const version = release.jobs.version!;
+    const step = version.steps.find((step) => step.id === "inherit")!;
+    expect(step.run).toBe('bun scripts/release-rules.ts inherit "$GITHUB_REF_NAME" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"');
+    expect(step.env).toEqual({ GH_TOKEN: "${{ github.token }}", PUSHED_OBJECT: "${{ github.event.after }}", TRIGGERING_ACTOR: "${{ github.triggering_actor }}" });
+    expect(version.permissions).toEqual({ contents: "read", actions: "read" });
+  });
+
+  test("publish asks both rules again right before it creates the release, on every tag, with the version job's values and answer", () => {
+    const { steps, permissions, env } = release.jobs.publish!;
+    const version = release.jobs.version!;
+    const create = createsRelease(release.jobs.publish!);
+    const [stable, inherit] = steps.slice(create - 2, create) as [Step, Step];
+    const before = (command: string) => version.steps.find((step) => step.run?.includes(`release-rules.ts ${command} `))!;
+    expect(stable.run).toBe(before("check-stable").run!);
+    expect(inherit.run).toBe(before("inherit").run!.replace(' >> "$GITHUB_OUTPUT"', ' "$PACKAGES_RUN" "$BYPASS"'));
+    expect<Record<string, string | undefined>>({ GH_TOKEN: env!.GH_TOKEN, ...stable.env }).toEqual(before("check-stable").env!);
+    expect<Record<string, string | undefined>>({ GH_TOKEN: env!.GH_TOKEN, ...inherit.env }).toEqual({ ...before("inherit").env!, PACKAGES_RUN: "${{ needs.version.outputs.packages-run }}", BYPASS: "${{ needs.version.outputs.bypass }}" });
+    // A step without a condition runs only when every step before it succeeded.
+    for (const step of [stable, inherit, steps[create]!]) {
+      expect(step.if).toBeUndefined();
+      expect(step).not.toHaveProperty("continue-on-error");
+    }
+    for (const scope of Object.keys(version.permissions!)) expect(["read", "write"]).toContain(permissions![scope]!);
+    expect(raw).not.toContain("continue-on-error");
+  });
+
+  test("publish downloads the packages of the inherited run, or of its own when there is none", () => {
+    const downloads = release.jobs.publish!.steps.filter((step) => step.uses === "actions/download-artifact@v4");
+    const taken = (packagesRun: string) => downloads.filter((step) => evaluate(step.if!, { "needs.version.outputs.packages-run": packagesRun })).map((step) => step.with);
+    expect(taken("")).toEqual([{ path: "npm" }]);
+    expect(taken("7")).toEqual([{ path: "npm", "run-id": "${{ needs.version.outputs.packages-run }}", "github-token": "${{ github.token }}" }]);
+  });
+
+  test("the release's notes get the bypass through the environment, never into a script", () => {
+    const notes = release.jobs.publish!.steps[stepContaining(release.jobs.publish!, "release-rules.ts notes")]!;
+    expect(notes.env).toEqual({ BYPASS: "${{ needs.version.outputs.bypass }}" });
+    for (const job of Object.values(release.jobs)) for (const run of runs(job)) expect(run).not.toContain("${{");
+  });
+
+  describeBuildAndPublish("release.yml", { contents: "write", actions: "read" });
 
   test("the version comes from the tag only: no step reads package.json's version", () => {
     expect(raw).not.toMatch(/package\.json|npm_package_version|npm pkg get/);
@@ -936,7 +1087,6 @@ describe("release.yml", () => {
   test("main moves only after a stable publish", () => {
     const move = release.jobs["move-main"]!;
     expect(move.needs).toEqual(["version", "publish"]);
-    expect(move.if).toBe("github.event_name == 'push' && needs.version.outputs.channel == 'stable'");
     expect(move.permissions).toEqual({ contents: "write" });
     expect(runs(move)).toContain('bun scripts/release-rules.ts move-main "$GITHUB_SHA"');
   });
