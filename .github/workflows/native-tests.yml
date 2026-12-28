@@ -3,7 +3,7 @@ name: native tests
 # The Rust core (docs/RUST_MIGRATION.md): formatted, clean under clippy and tested, then built as the
 # Node-API addon Bun loads and tested through it, on the one machine the caller names. Only
 # release.yml calls it, in a run started by hand before an rc tag, once for Linux and once for macOS,
-# whose result alone may be missing from a passed run. A pull request runs the tests of the crates it
+# which alone may fail or still wait in a passed run. A pull request runs the tests of the crates it
 # changes in ci.yml (docs/RELEASE.md, "What runs when").
 
 on:
