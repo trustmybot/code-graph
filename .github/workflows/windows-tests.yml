@@ -2,7 +2,8 @@ name: windows tests
 
 # The language tools on Windows: each one of type-based resolution indexes a small repo
 # (tests/unit/native/language-tools.test.ts), and the cargo tests of the crate that runs them. Only
-# release.yml calls it, on an rc or stable tag (docs/RELEASE.md, "What runs when").
+# release.yml calls it, on an rc or stable tag or started by hand before one (docs/RELEASE.md, "What
+# runs when").
 #
 # A run on Windows is rare, so one run shows everything: a step that fails stops no other, and the job
 # still fails. Each step that can hang has a time limit of its own, so it cannot use up the others'.
