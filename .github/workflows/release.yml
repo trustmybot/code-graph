@@ -8,10 +8,14 @@ name: release
 # Any other tag fails. Nothing is released on a merge; only a pushed tag releases. The version
 # comes from the tag alone. Nothing goes to npm, so no npm account or token is needed. Ported from
 # trustmybot/tmb's release.yml.
+#
+# Started by hand on a branch, normally dev before a tag, it runs the same checks and builds and
+# releases nothing. The event alone decides: a run by hand on a tag's ref releases nothing either.
 
 on:
   push:
     tags: ["**"]
+  workflow_dispatch:
 
 concurrency:
   group: release-${{ github.ref_name }}
@@ -21,6 +25,7 @@ permissions:
   contents: read
 
 jobs:
+  # Every other job needs this one, so a run by hand starts it too, without the steps that read the tag.
   version:
     runs-on: ubuntu-latest
     outputs:
@@ -35,15 +40,17 @@ jobs:
           bun-version: "1.4"
       # Fails on a tag that is neither vX.Y.Z nor vX.Y.Z-rc.N.
       - id: version
+        if: github.event_name == 'push'
         run: bun scripts/release-rules.ts channel "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
       # A stable tag must sit on the commit an rc of the same version passed, before anything is
       # tested or released. An rc tag always passes.
       - name: Check the stable tag has a passed rc
+        if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
         run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
 
-  # The whole suite on the tagged commit, before anything is released. ci.yml's test job runs only the
+  # The whole suite on the run's commit, before anything is released. ci.yml's test job runs only the
   # tests a pull request's change reaches.
   test:
     needs: version
@@ -123,9 +130,10 @@ jobs:
     with:
       smoke-all: true
 
-  # Waits for every job but native-macos.
+  # Waits for every job but native-macos. Only a pushed tag releases.
   publish:
     needs: [version, test, native, install-windows, windows, build]
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     # contents for the GitHub release and the generate-notes API.
     permissions:
@@ -201,7 +209,7 @@ jobs:
   # pushes nothing, when main has commits the tag does not or main is protected.
   move-main:
     needs: [version, publish]
-    if: needs.version.outputs.channel == 'stable'
+    if: github.event_name == 'push' && needs.version.outputs.channel == 'stable'
     runs-on: ubuntu-latest
     permissions:
       contents: write

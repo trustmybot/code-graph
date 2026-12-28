@@ -7,7 +7,8 @@ flowchart TD
     PR["pull request, ci.yml's test check"] -->|"squash merge"| DEV["dev branch"]
     DEV -->|"every push"| DR["dev-release.yml"]
     DR --> DC["GitHub prerelease vX.Y.Z-dev.n"]
-    DEV --> RT["tag vX.Y.Z-rc.N"]
+    DEV -->|"started by hand"| RH["release.yml's checks, releasing nothing"]
+    RH -->|"passed"| RT["tag vX.Y.Z-rc.N on that commit"]
     RT --> RW["release.yml"]
     RW --> RC["GitHub prerelease vX.Y.Z-rc.N"]
     DEV --> ST["tag vX.Y.Z on the rc's commit"]
@@ -34,13 +35,13 @@ A person installs the main tarball's URL, `https://github.com/trustmybot/code-gr
 
 ## 1a. What runs when
 
-**A push to `dev` or `main` runs static checks and lint, a pull request adds the tests its change reaches, and an rc or stable tag runs everything.**
+**A push to `dev` or `main` runs static checks and lint, a pull request adds the tests its change reaches, and `release.yml` runs everything, started by hand before a tag and again by the rc or stable tag.**
 
 | Event | Workflow | What runs |
 |---|---|---|
 | a push to `dev` or `main` | `ci.yml`, jobs `static` and `test`, on Linux | Typecheck, the import boundaries, `cargo fmt --check`, `tests/lint` and the link check. No other test, no build of the Rust core, no language tool. A push to `dev` also makes the dev build (section 2). |
 | a pull request | `ci.yml`, on Linux, several jobs side by side | The same, and the tests `bun run test:changed origin/<base>` picks, with only what they need built or installed. |
-| a tag `vX.Y.Z-rc.N` or `vX.Y.Z` | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; each language tool, the tests of the crate that runs them and `install.ps1` on Windows; the six packages, `alpine`'s in its container. |
+| a tag `vX.Y.Z-rc.N` or `vX.Y.Z`, or a run started by hand before one (section 4) | `release.yml` (section 3) | The whole `bun test`; the Rust core's formatting, clippy and tests on Linux and macOS; each language tool, the tests of the crate that runs them and `install.ps1` on Windows; the six packages, `alpine`'s in its container. |
 
 The jobs of `ci.yml`. `test` is the one check the rulesets require:
 
@@ -73,8 +74,8 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 
 - **Example.** A pull request changes `rust/read/src/near.rs`. It runs `cargo test -p code-graph-read` and `tests/unit/near-names.test.ts`.
 - **Edge case.** Only prose changed. No test is picked, and the link check still runs.
-- **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the rc's `test` job fails. Fix it on `dev`, and add the test to the row if the change should have reached it.
-- **Edge case.** clippy, macOS and all that runs on Windows run on a tag alone, so what they find shows first there.
+- **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the `test` job of `release.yml` fails, in the run by hand before the tag. Fix it on `dev`, and add the test to the row if the change should have reached it.
+- **Edge case.** clippy, the tests on macOS and all the tests on Windows run in `release.yml` alone, so what they find shows first in the run by hand before the tag (section 4).
 
 ## 2. Every push to `dev` makes a dev build
 
@@ -93,12 +94,14 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 
 ## 3. Tags: `vX.Y.Z-rc.N` and `vX.Y.Z`
 
-**`release.yml` runs on every pushed tag. The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had.**
+**`release.yml` runs on every pushed tag. The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had. Started by hand on a branch, it runs the same checks and builds and releases nothing.**
+
+A pushed tag alone releases: in a run by hand, `version` skips the steps that read the tag, `publish` and `move-main` are skipped, and every other job runs as on a tag.
 
 | Job | What it does |
 |---|---|
 | `version` | `bun scripts/release-rules.ts channel <tag>` reads the version and the channel, and fails on any other tag. For a stable tag, `check-stable` (section 5) runs before anything else. |
-| `test` | The whole suite on the tagged commit: typecheck, boundary lint, `bun test`, link check. A failure stops the release. |
+| `test` | The whole suite on the run's commit: typecheck, boundary lint, `bun test`, link check. A failure stops the release. |
 | `native` | The Rust core's tests on `ubuntu-latest` (`native-tests.yml`): formatting, clippy, every crate's tests, and the addon's. A failure stops the release. |
 | `native-macos` | The same tests on `macos-latest`. Their result shows on the run and does not hold the release: no job needs this one, because GitHub often has no Apple Silicon machine free. |
 | `install-windows` | The tests of `install.ps1` on `windows-latest` (section 3b). A failure stops the release. |
@@ -111,6 +114,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 - **Example 2.** A tag is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`, such as `v0.2` or `release-1`. The `version` job fails and nothing is released.
 - **Example 3.** The same tag is pushed again. Its release already exists, so the run fails at `gh release create` and the release keeps its assets.
 - **Edge case.** `native-macos` gets no machine, or fails. The release is made all the same, and a stable tag still moves `main`; the run stays open, or ends red, for the maintainer to read.
+- **Edge case.** A run is started by hand on a tag's ref instead of a branch. It releases nothing and moves nothing either.
 
 ## 3a. The platform packages
 
@@ -118,7 +122,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 
 **Every channel builds all six packages, and runs only some of them.** To run a package is to run its binary's `--help`, then `bun scripts/smoke-package.ts <target>`.
 
-| Package | Built on | Run on a dev release | Run on an rc or stable tag |
+| Package | Built on | Run on a dev release | Run by `release.yml` |
 |---|---|---|---|
 | `darwin-arm64` | `macos-15-intel`, compiled for `aarch64-apple-darwin` | no | no |
 | `darwin-x64` | `macos-15-intel` | no | yes |
@@ -208,15 +212,24 @@ Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseU
 
 **There is no rc branch: an rc is the tag `vX.Y.Z-rc.N` on a `dev` commit, and stable is the tag `vX.Y.Z` on the commit an rc passed.** Before the first rc of a version, set `package.json`'s `version` to `X.Y.Z` on `dev` through a pull request, so dev builds carry the version being prepared.
 
+**Before an rc tag, run the release checks by hand on `dev`, wait for them to pass, and tag the commit they ran on, not a later one.** The tag's own run does every check and build again, and nothing checks that a run by hand passed: the maintainer does.
+
 ```sh
+gh workflow run release.yml --ref dev   # every check and build, no release
+# the new run's id and commit, once GitHub lists it:
+gh run list --workflow release.yml --event workflow_dispatch --limit 1 --json databaseId,headSha
+gh run watch <databaseId>            # wait for it to pass
 git fetch origin
-git tag v0.2.0-rc.1 origin/dev       # the dev commit to ship
+git tag v0.2.0-rc.1 <headSha>        # the commit the checks passed on
 git push origin v0.2.0-rc.1          # release.yml makes the prerelease v0.2.0-rc.1
 # after the rc passed and was tried:
 git tag v0.2.0 v0.2.0-rc.1^{commit}  # the same commit
 git push origin v0.2.0               # release.yml makes the release v0.2.0
 ```
 
+- **Edge case.** `native-macos` is the only job of the run by hand that failed or was cancelled. The run counts as passed: no job of a release needs that one, because GitHub often has no Apple Silicon machine free (section 3).
+- **Edge case.** The run by hand fails in any other job. Fix it on `dev` and start a new run; no tag is spent.
+- **Edge case.** `dev` moves on while the checks run. Tag the run's commit all the same; to ship the later one, run the checks on it first.
 - **Edge case.** The rc is broken. Fix on `dev` and cut `v0.2.0-rc.2`; a released version is never replaced.
 - **Edge case.** A stable release is broken. It is already public, so ship a fix in a new release.
 

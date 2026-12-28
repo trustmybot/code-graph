@@ -46,7 +46,7 @@ pub const SEP: &str = if cfg!(windows) { "\\" } else { "/" };
 
 /// The start of an absolute path that no `..` takes back, ending in a separator, and the rest: `/`;
 /// on Windows a drive, a network share, or one separator alone. Nothing for a relative path.
-fn root_of(style: PathStyle, path: &str) -> (String, &str) {
+pub(crate) fn root_of(style: PathStyle, path: &str) -> (String, &str) {
     let separates = |at: usize| path[at..].starts_with(|c| style.separates(c));
     if style == PathStyle::Windows {
         let bytes = path.as_bytes();
