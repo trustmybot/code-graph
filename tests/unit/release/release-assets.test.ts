@@ -214,11 +214,13 @@ describe("packArchives", () => {
       const dir = path.join(root, "npm", target.target);
       mkdirSync(path.join(dir, "wasm"), { recursive: true });
       const files = platformFiles(target);
-      writeFileSync(path.join(dir, "package.json"), "{}\n");
+      cpSync(path.join(REPO_ROOT, "npm", target.target, "package.json"), path.join(dir, "package.json"));
       for (const file of [files.addon, files.script, ...WASM]) writeFileSync(path.join(dir, file), file);
       writeFileSync(path.join(dir, files.binary), "#!/bin/sh\necho code-graph\n");
       chmodSync(path.join(dir, files.binary), 0o755);
     }
+    cpSync(path.join(REPO_ROOT, "package.json"), path.join(root, "package.json"));
+    setVersion("9.8.7-rc.2", root);
   });
   afterEach(() => {
     for (const dir of [root, assets, unpacked]) rmSync(dir, { recursive: true, force: true });
@@ -239,13 +241,14 @@ describe("packArchives", () => {
   });
 
   for (const target of PLATFORM_TARGETS) {
-    test(`${archiveName(target.target)} holds one top folder with the binary, the addon, the script and the wasm files, and no package.json`, () => {
+    test(`${archiveName(target.target)} holds one top folder with the binary, the addon, the script, the wasm files and package.json at the set version`, () => {
       packArchives(assets, root);
       unpack(path.join(assets, archiveName(target.target)));
       expect(readdirSync(unpacked)).toEqual([`code-graph-${target.target}`]);
       const top = path.join(unpacked, `code-graph-${target.target}`);
       const files = platformFiles(target);
-      expect(filesUnder(top)).toEqual([files.addon, files.binary, files.script, ...WASM].sort());
+      expect(filesUnder(top)).toEqual([files.addon, files.binary, files.script, "package.json", ...WASM].sort());
+      expect(JSON.parse(readFileSync(path.join(top, "package.json"), "utf8"))).toMatchObject({ name: `@trustmybot/code-graph-${target.target}`, version: "9.8.7-rc.2" });
       expect(readFileSync(path.join(top, files.addon), "utf8")).toBe(files.addon);
       if (target.os !== "win32") {
         expect(statSync(path.join(top, files.binary)).mode & 0o111).toBe(0o111);

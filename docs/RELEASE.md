@@ -160,7 +160,7 @@ https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot
 
 The checked-in `package.json` keeps npm-style versions (`"@trustmybot/code-graph-darwin-arm64": "0.1.0"`); only the release job rewrites it.
 
-The archives install the `code-graph` command without npm or Node. Their names carry no version, so each release's archive of a target is at `https://github.com/trustmybot/code-graph/releases/download/<tag>/code-graph-<target>.tar.gz` (`.zip` for Windows). Each holds one top folder, `code-graph-<target>/`, with every file of the platform package `npm/<target>/` but its `package.json`:
+The archives install the `code-graph` command without npm or Node. Their names carry no version, so each release's archive of a target is at `https://github.com/trustmybot/code-graph/releases/download/<tag>/code-graph-<target>.tar.gz` (`.zip` for Windows). Each holds one top folder, `code-graph-<target>/`, with every file of the platform package `npm/<target>/`:
 
 ```
 code-graph-<target>/
@@ -168,7 +168,10 @@ code-graph-<target>/
   code-graph.<target>.node    the native addon, which tmb loads by path through CODE_GRAPH_ADDON
   typescript-process.js       the TypeScript compiler's process
   *.wasm                      the wasm files typescript-process.js loads
+  package.json                the platform package's, at the release's version
 ```
+
+The binary holds no release version, so that one build serves an rc and the stable release. `code-graph --version` reads it from the `package.json` in the binary's own folder, which `scripts/set-version.ts` sets, so the archives hold that file as the npm packages do. Without it, the binary prints its crate's version, marked `(local build)`.
 
 After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode, and `install/install.sh` and `install/install.ps1` are copied in beside them. Then `sha256sum` writes `SHA256SUMS` over the tarballs, the archives and both installers, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the sixteen assets, and `gh release create` attaches them all.
 

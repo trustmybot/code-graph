@@ -6,7 +6,7 @@ mod build_commands;
 
 use code_graph_cli::commands::{COMMANDS, Fail};
 use code_graph_cli::repo::Here;
-use code_graph_cli::{args, mcp, repo, usage};
+use code_graph_cli::{args, mcp, repo, usage, version};
 use code_graph_read::GraphError;
 use std::io::Write;
 use std::process::ExitCode;
@@ -162,6 +162,7 @@ fn main() -> ExitCode {
     };
     let run = match name.as_str() {
         "--help" | "-h" | "help" => Run::out(usage::USAGE, 0),
+        "--version" | "-V" => Run::out(version::version_line(), 0),
         "mcp" => match mcp_repo(rest, &here) {
             Ok(None) => Run::out(usage::MCP_USAGE, 0),
             Ok(Some(repo)) => match mcp::serve(repo, here.env) {
