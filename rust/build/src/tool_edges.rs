@@ -785,7 +785,7 @@ pub(crate) fn tool_edges(
                         pos: pos as u32,
                         name: edge.dst_name.clone(),
                         in_macro: false,
-                        read: edge.kind == FIELD_EDGES[0],
+                        read: edge.kind == FIELD_EDGES[0] && edge.no_value.is_none(),
                     });
                     access_rows.push((edge_offset + i, &edge.kind));
                 }

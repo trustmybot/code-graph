@@ -1598,7 +1598,10 @@ impl Resolver {
     /// proof a call of it needs: a method that is no accessor, of the first class in the lookup order
     /// that has the name.
     pub fn method_read(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
-        if !self.is_python(from) || edge.bound.as_deref() == Some("value") {
+        if !self.is_python(from)
+            || edge.bound.as_deref() == Some("value")
+            || edge.no_value.is_some()
+        {
             return None;
         }
         let name = edge.dst_name.as_str();
@@ -3678,17 +3681,21 @@ mod tests {
             ],
             &[],
         );
-        let read = |name: &str, class: &str, bound: Option<&str>| {
-            let edge = ExtractedEdge {
+        let access =
+            |name: &str, class: &str, bound: Option<&str>, no_value: Option<u32>| ExtractedEdge {
                 kind: FIELD_EDGES[0].to_string(),
                 dst_name: name.to_string(),
                 line: 9,
                 hint: Some(class.to_string()),
                 bound: bound.map(str::to_string),
+                no_value,
                 ..ExtractedEdge::default()
             };
-            of.method_read("a.py", &edge)
+        let read = |name: &str, class: &str, bound: Option<&str>| {
+            of.method_read("a.py", &access(name, class, bound, None))
         };
+        let target = access("run", "A", None, Some(1));
+        assert_eq!(of.method_read("a.py", &target), None);
         assert_eq!(read("run", "A", Some("self")), Some(1));
         assert_eq!(read("run", "B", Some("self")), Some(1));
         assert_eq!(read("run", "A", None), Some(1));

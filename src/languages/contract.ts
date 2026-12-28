@@ -239,6 +239,10 @@ export interface ExtractedEdge {
   // code: `import type` in TypeScript, an import under `if TYPE_CHECKING:` in Python. It is read
   // from the syntax, never from how the name is used.
   typeOnly?: 1;
+  // 1 on a 'reads_field' edge in Python whose attribute gives no value: a loop's, a comprehension's
+  // or a `with`'s target, a callee in parentheses, or a name in an annotation. It is an access of a
+  // field all the same, and no use of a method.
+  noValue?: 1;
 }
 
 // Where a call's lookup ends outside the file's own definitions (trustmybot/tmb#252):
@@ -570,9 +574,10 @@ export interface ToolField {
 
 // The tool's answer for one access of ToolInput.accesses (CODE_GRAPH.md, "Edges on proof"): the
 // fields it proves the access reaches, by index in ToolInput.fields, and the accessors it proves the
-// access runs instead, a property's methods, by index in ToolInput.nodes. Both empty when the tool
-// proves neither: the access makes no edge.
-export type AccessAnswer = { fields: readonly number[]; accessors: readonly number[] };
+// access runs instead, a property's methods, by index in ToolInput.nodes. `methods`, absent when there
+// are none, lists the methods, no accessors, it proves a read in Python gives as a value, by index in
+// ToolInput.nodes. All empty when the tool proves none: the access makes no edge.
+export type AccessAnswer = { fields: readonly number[]; accessors: readonly number[]; methods?: readonly number[] };
 
 // The tool's answer for one call (CODE_GRAPH.md, "Name-based and type-based resolution"): resolved to each node, by
 // its index in ToolInput.nodes, of the declarations the language proves the call can go to, one or

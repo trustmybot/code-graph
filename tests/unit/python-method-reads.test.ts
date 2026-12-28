@@ -21,6 +21,19 @@ setDefaultTimeout(300_000);
 
 const lines = (...l: string[]): string => `${l.join("\n")}\n`;
 
+/** The methods of `App` that `targets` writes, each by its own form of target. */
+const WRITTEN = ["looped", "entered", "packed", "listed", "entered_packed", "comp", "comp_packed"];
+
+const targets = (receiver: string): string[] => [
+  `    for ${receiver}.looped in xs: pass`,
+  `    with cm as ${receiver}.entered: pass`,
+  `    for (${receiver}.packed, other) in xs: pass`,
+  `    for [other, ${receiver}.listed] in xs: pass`,
+  `    with cm as (${receiver}.entered_packed, other): pass`,
+  `    [1 for ${receiver}.comp in xs]`,
+  `    {1 for (${receiver}.comp_packed, other) in xs}`,
+];
+
 const FILES: Record<string, string> = {
   ".gitignore": RECORD_IGNORE,
   "app/base.py": lines(
@@ -96,6 +109,43 @@ const FILES: Record<string, string> = {
     "",
     "def unproven(app):",
     "    register(app.nobody)",
+  ),
+  "app/targets.py": lines(
+    "class App:",
+    "    slot = 0",
+    ...WRITTEN.map((name) => `    def ${name}(self): pass`),
+    "    def noted(self): pass",
+    "    def looped_over(self): pass",
+    "    def opened(self): pass",
+    "    def drawn_from(self): pass",
+    "    def keyed(self): pass",
+    "",
+    "def on_object(app: App, xs, cm):",
+    ...targets("app"),
+    "",
+    "def on_class(xs, cm):",
+    ...targets("App"),
+    "",
+    "def reads_beside(xs):",
+    "    for x in App.looped_over: pass",
+    "    with App.opened as y: pass",
+    "    [z for z in App.drawn_from]",
+    "    for xs[App.keyed] in xs: pass",
+    "",
+    "def annotates():",
+    "    x: App.noted = 1",
+    "",
+    "def field_looped(xs):",
+    "    for App.slot in xs: pass",
+    "",
+    "def field_entered(cm):",
+    "    with cm as App.slot: pass",
+    "",
+    "def field_packed(xs):",
+    "    for (App.slot, other) in xs: pass",
+    "",
+    "def field_comp(xs):",
+    "    [1 for App.slot in xs]",
   ),
 };
 
@@ -176,6 +226,27 @@ for (const layer of ["name-based", ...PYTHON_TOOLS] as const) {
 
     test("a field that holds another class's method of its name is no read of that method", () => {
       expect(members("by_field")).toEqual([]);
+    });
+
+    test("a loop's, a comprehension's and a `with`'s target is no read of the method, which stays unused", () => {
+      expect(members("on_object")).toEqual([]);
+      expect(members("on_class")).toEqual([]);
+      const unused = deadCode(db, layer, { limit: 200 }).rows.filter((row) => row.category === "unused").map((row) => row.qualifiedName);
+      expect(unused).toEqual(expect.arrayContaining(WRITTEN.map((name) => `App.${name}`)));
+    });
+
+    test("what a loop, a comprehension or a `with` reads beside its target is an edge", () => {
+      expect(members("reads_beside")).toEqual(["drawn_from", "keyed", "looped_over", "opened"].map((name) => `references App.${name} ${strategy}`));
+    });
+
+    test("a method named in an annotation is no read of it", () => {
+      expect(members("annotates")).toEqual([]);
+    });
+
+    test("a field that is a loop's, a comprehension's or a `with`'s target keeps its edge", () => {
+      for (const reader of ["field_looped", "field_entered", "field_packed", "field_comp"]) {
+        expect(members(reader)).toEqual(["reads_field App.slot name-based"]);
+      }
     });
 
     test("an unproven read leaves no edge and no unresolved row, and the method stays unused", () => {

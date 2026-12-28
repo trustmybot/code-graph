@@ -34,7 +34,7 @@ use crate::tree16::{
 use builtins::BUILTINS;
 use flow::{Several, Use};
 use holders::{AttributeDefaults, Defaults, attribute_defaults, parameter_defaults};
-use reads::{dotted_pattern, is_read, is_target};
+use reads::{dotted_pattern, gives_value, is_read, is_target};
 use scopes::{
     Binding, BodyNames, body_names, defined_more_than_once, field_text, global_names,
     has_type_parameter, import_names, is_scope, module_bindings_once, param_name, rebound_globals,
@@ -1014,6 +1014,15 @@ impl<'t> Py<'t> {
         self.out.push_edge(ExtractedEdge {
             type_only: type_only.then_some(1),
             ..written(0, e)
+        });
+    }
+
+    /// `edge` of an attribute read or written as a field.
+    fn field_edge(&mut self, attribute: Node<'_>, src: usize, e: Edge<'_>) {
+        let no_value = e.kind == "reads_field" && !gives_value(attribute);
+        self.out.push_edge(ExtractedEdge {
+            no_value: no_value.then_some(1),
+            ..written(src, e)
         });
     }
 
@@ -2254,7 +2263,8 @@ impl<'t> Py<'t> {
                         let pos = Some(start(attribute));
                         let cls = at.cls.clone().filter(|c| !c.is_empty());
                         match cls.filter(|_| is_name && is_receiver_of_class(&object_text)) {
-                            Some(cls) => self.edge(
+                            Some(cls) => self.field_edge(
+                                node,
                                 at.scope,
                                 Edge {
                                     kind,
@@ -2284,7 +2294,8 @@ impl<'t> Py<'t> {
                                         && s.kind() == "function_definition")
                                 }) || is_name
                                     && self.is_unproven_object(object, &object_text);
-                                self.edge(
+                                self.field_edge(
+                                    node,
                                     at.scope,
                                     Edge {
                                         kind,
@@ -2698,6 +2709,22 @@ mod tests {
             .map(|e| e.dst_name.as_str())
             .collect();
         assert_eq!(marked, ["one", "two", "three", "four"]);
+    }
+
+    #[test]
+    fn an_attribute_that_is_a_target_a_callee_or_in_an_annotation_gives_no_value() {
+        let src = "for a.t1 in a.r1: pass\nwith a.r2 as a.t2, cm as (a.t3, x): pass\n[1 for [a.t4, *a.t5] in a.r3]\n(a.t6)()\nv: a.t7 = a.r4\nfor a.r5.t8 in xs: pass\nfor xs[a.r6] in xs: pass\n@a.r7.hook\ndef f(p: a.t9 = a.r8): pass\n";
+        let x = extract_python("a.py", src).expect("python reads");
+        let reads = x.edges.iter().filter(|e| e.kind == "reads_field");
+        let (none, value): (Vec<_>, Vec<_>) = reads.partition(|e| e.no_value == Some(1));
+        let names = |edges: Vec<&crate::contract::ExtractedEdge>| {
+            let mut names: Vec<String> = edges.iter().map(|e| e.dst_name.clone()).collect();
+            names.sort();
+            names
+        };
+        let numbered = |c: char, n: usize| (1..=n).map(|i| format!("{c}{i}")).collect::<Vec<_>>();
+        assert_eq!(names(none), numbered('t', 9));
+        assert_eq!(names(value), numbered('r', 8));
     }
 
     #[test]

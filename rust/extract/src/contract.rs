@@ -314,6 +314,11 @@ pub struct ExtractedEdge {
     /// Python. It is read from the syntax, never from how the name is used.
     #[serde(rename = "typeOnly", skip_serializing_if = "Option::is_none")]
     pub type_only: Option<u32>,
+    /// 1 on a `reads_field` edge in Python whose attribute gives no value: a loop's, a
+    /// comprehension's or a `with`'s target, a callee in parentheses, or a name in an annotation
+    /// (`noValue`). It is an access of a field all the same, and no use of a method.
+    #[serde(rename = "noValue", skip_serializing_if = "Option::is_none")]
+    pub no_value: Option<u32>,
     /// On an edge to a data source: the call whose argument its SQL is, without which it is none
     /// (`passed`).
     #[serde(skip_serializing_if = "Option::is_none")]

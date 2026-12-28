@@ -38,6 +38,12 @@ pub fn is_read(node: Node<'_>) -> bool {
     read && !in_annotation(node)
 }
 
+/// Whether an attribute gives what it names as a value: it is no callee, no target and in no
+/// annotation.
+pub fn gives_value(attribute: Node<'_>) -> bool {
+    !is_callee(attribute) && !is_target(attribute) && !in_annotation(attribute)
+}
+
 /// Whether a dotted name is one a `case` reads, `conf.RATE` or the class of `Point()`, and no
 /// capture.
 pub fn dotted_pattern(name: Node<'_>) -> bool {
