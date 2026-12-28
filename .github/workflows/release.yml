@@ -169,7 +169,8 @@ jobs:
       ((needs.version.outputs.packages-run != '' && needs.build.result == 'skipped') ||
       (needs.version.outputs.packages-run == '' && needs.build.result == 'success'))
     runs-on: ubuntu-latest
-    # contents for the GitHub release and the generate-notes API, actions for another run's packages.
+    # contents for the GitHub release and the generate-notes API, actions for the runs `inherit` reads and
+    # another run's packages.
     permissions:
       contents: write
       actions: read
@@ -235,6 +236,18 @@ jobs:
         env:
           BYPASS: ${{ needs.version.outputs.bypass }}
         run: bun scripts/release-rules.ts notes "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+      # The version job's two rules again: a re-run of the failed jobs keeps that job's answer, whatever
+      # the tag has become and whoever started it. Nothing may come between them and the release.
+      - name: Check again that the stable tag has a released rc
+        run: bun scripts/release-rules.ts check-stable "$GITHUB_REF_NAME" "$GITHUB_SHA"
+      # Also refuses the tag when the answer is no longer the one this release was made from.
+      - name: Check again what the tag inherits
+        env:
+          PUSHED_OBJECT: ${{ github.event.after }}
+          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
+          PACKAGES_RUN: ${{ needs.version.outputs.packages-run }}
+          BYPASS: ${{ needs.version.outputs.bypass }}
+        run: bun scripts/release-rules.ts inherit "$GITHUB_REF_NAME" "$GITHUB_SHA" "$PACKAGES_RUN" "$BYPASS"
       - name: Create the GitHub release
         run: |
           # A stable release is marked latest only when it is the highest, so a fix tagged on an

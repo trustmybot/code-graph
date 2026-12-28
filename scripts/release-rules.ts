@@ -16,6 +16,9 @@
 //       object this push delivered, $PUSHED_OBJECT, and when both $GITHUB_ACTOR, who pushed it, and
 //       $TRIGGERING_ACTOR, who started this attempt, are admins. A stable tag is refused without a
 //       passed run by hand or an rc's own run that published on <sha>
+//   bun scripts/release-rules.ts inherit <tag> <sha> <packages-run> <bypass>
+//       asks the same again before publishing, and also refuses the tag when the answer is no longer
+//       the one given, which the release was made from; that run's packages may have expired since
 //   bun scripts/release-rules.ts notes <tag>
 //       prints GitHub's generated release notes for trustmybot/code-graph since the newest earlier
 //       tag of the same kind (stable or rc), or the one-line note when the API fails, below $BYPASS
@@ -327,8 +330,11 @@ function bypassOf(run: Runner, tag: { object: string; message: string }, push: T
   return `Release checks bypassed by ${actor}: ${reason}`;
 }
 
-/** What a tag's release takes from an earlier run: `packagesRun` is null when the packages are to be built. */
-export type Inheritance = { ok: true; message: string; packagesRun: number | null; bypass: string | null } | { ok: false; message: string };
+/**
+ * What a tag's release takes from an earlier run: `passedRun` is the run by hand that passed, null when
+ * the tag needed none; `packagesRun` is that run while it holds its packages, null when they are to be built.
+ */
+export type Inheritance = { ok: true; message: string; passedRun: number | null; packagesRun: number | null; bypass: string | null } | { ok: false; message: string };
 
 /**
  * An rc tag needs a run by hand that passed on its commit, or an admin's bypass. A stable tag needs
@@ -342,13 +348,13 @@ export function inheritChecks(tag: string, commit: string, push: TagPush, run: R
   const isRc = parsed.rc !== null;
   try {
     const bypass = isRc ? bypassOf(run, readTag(run, parsed.tag, sha), push) : null;
-    if (bypass) return { ok: true, message: bypass, packagesRun: null, bypass };
+    if (bypass) return { ok: true, message: bypass, passedRun: null, packagesRun: null, bypass };
     const passed = newestPassedRun(run, sha);
     if (passed.id === null) {
       const found = passed.faults.join("; ") || "there is none";
       if (!isRc) {
         const rc = publishedRc(run, parsed, sha);
-        if (rc) return { ok: true, message: `${rc} was released from ${sha}, and no run by hand passed there: the packages are built again`, packagesRun: null, bypass: null };
+        if (rc) return { ok: true, message: `${rc} was released from ${sha}, and no run by hand passed there: the packages are built again`, passedRun: null, packagesRun: null, bypass: null };
         const rcTags = rcTagsOf(run, parsed).filter((t) => tagCommit(run, t.tag) === sha);
         const names = rcTags.map((t) => t.tag).join(", ") || "none";
         return {
@@ -361,11 +367,27 @@ export function inheritChecks(tag: string, commit: string, push: TagPush, run: R
         message: `${tag} is refused: no run by hand of the release checks passed on ${sha}: ${found}. Run them with \`gh workflow run release.yml --ref ${tag}\`, and once they pass, re-run this run.`,
       };
     }
-    if (hasPackages(run, passed.id)) return { ok: true, message: `the checks passed on ${sha} in run ${passed.id}, whose packages are released`, packagesRun: passed.id, bypass: null };
-    return { ok: true, message: `the checks passed on ${sha} in run ${passed.id}, whose packages are gone: they are built again`, packagesRun: null, bypass: null };
+    if (hasPackages(run, passed.id)) return { ok: true, message: `the checks passed on ${sha} in run ${passed.id}, whose packages are released`, passedRun: passed.id, packagesRun: passed.id, bypass: null };
+    return { ok: true, message: `the checks passed on ${sha} in run ${passed.id}, whose packages are gone: they are built again`, passedRun: passed.id, packagesRun: null, bypass: null };
   } catch (error) {
     return { ok: false, message: `${tag} is refused: ${(error as Error).message}` };
   }
+}
+
+/** An earlier answer of `inherit`, as its outputs: empty for no run to take packages from and for no bypass. */
+export type ActedOn = { packagesRun: string; bypass: string };
+
+/** `now`, refused when a release made from the earlier answer `before` is not the one it allows. */
+export function sameInheritance(tag: string, now: Inheritance, before: ActedOn): Inheritance {
+  if (!now.ok) return now;
+  const refuse = (change: string): Inheritance => ({ ok: false, message: `${tag} is refused: ${change} since this run's version job. Re-run all jobs of this run, not the failed ones alone.` });
+  const bypass = now.bypass ?? "";
+  if (bypass !== before.bypass) return refuse(`its bypass changed from "${before.bypass}" to "${bypass}"`);
+  const packagesRun = String(now.packagesRun ?? "");
+  if (packagesRun === before.packagesRun) return now;
+  const expiredSince = packagesRun === "" && String(now.passedRun ?? "") === before.packagesRun;
+  if (expiredSince) return { ...now, message: `the checks passed in run ${before.packagesRun}, whose packages were downloaded before they expired` };
+  return refuse(`the run whose packages it releases changed from ${before.packagesRun || "none"} to ${packagesRun || "none"}`);
 }
 
 /** GitHub's generated notes since the previous tag of the same kind, or the one-line note when the API fails. */
@@ -413,7 +435,7 @@ function pushFailureMessage(target: string, stderr: string): string {
   return `pushing ${target} to main failed: ${stderr.trim()}`;
 }
 
-const USAGE = "usage: release-rules.ts channel <tag> | check-stable <tag> <sha> | inherit <tag> <sha> | notes <tag> | move-main <sha>";
+const USAGE = "usage: release-rules.ts channel <tag> | check-stable <tag> <sha> | inherit <tag> <sha> [<packages-run> <bypass>] | notes <tag> | move-main <sha>";
 
 export function main(argv: readonly string[], run: Runner = spawnRunner, env: NodeJS.ProcessEnv = process.env): number {
   const [command, ...rest] = argv;
@@ -427,11 +449,13 @@ export function main(argv: readonly string[], run: Runner = spawnRunner, env: No
     return 0;
   }
   if (command === "check-stable" && rest.length === 2) return report(checkStable(rest[0]!, rest[1]!, run));
-  if (command === "inherit" && rest.length === 2) {
-    const result = inheritChecks(rest[0]!, rest[1]!, { object: env.PUSHED_OBJECT ?? "", actor: env.GITHUB_ACTOR ?? "", triggeringActor: env.TRIGGERING_ACTOR ?? "" }, run);
+  if (command === "inherit" && (rest.length === 2 || rest.length === 4)) {
+    const before = rest.length === 4 ? { packagesRun: rest[2]!, bypass: rest[3]! } : undefined;
+    const answer = inheritChecks(rest[0]!, rest[1]!, { object: env.PUSHED_OBJECT ?? "", actor: env.GITHUB_ACTOR ?? "", triggeringActor: env.TRIGGERING_ACTOR ?? "" }, run);
+    const result = before ? sameInheritance(rest[0]!, answer, before) : answer;
     console.error(result.message);
     if (!result.ok) return 1;
-    if (result.bypass && env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `**${result.bypass}**\n`);
+    if (result.bypass && !before && env.GITHUB_STEP_SUMMARY) appendFileSync(env.GITHUB_STEP_SUMMARY, `**${result.bypass}**\n`);
     console.log(`packages-run=${result.packagesRun ?? ""}\nbypass=${result.bypass ?? ""}`);
     return 0;
   }

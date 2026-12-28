@@ -107,7 +107,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 | `install-windows` | a run by hand | The tests of `install.ps1` on `windows-latest` (section 3b). |
 | `windows` | a run by hand | The language tools on `windows-latest` (`windows-tests.yml`): each one of type-based resolution (the TypeScript compiler, Pyrefly, ty, Go, javac, rust-analyzer, and clangd for C and C++) indexes a small repo and must resolve a call into another file (`tests/unit/native/language-tools.test.ts`); then the cargo tests of `rust/tools`. A step that fails stops no other, so one run shows every tool's result, with the layer's notes. The rest of the suite does not run on Windows. |
 | `build` | a run by hand; a tag only when no passed run's packages are left | The six platform packages, one job per target, every one but `darwin-arm64` smoke-tested (section 3a). They are kept 90 days, the repo's maximum. A failure on a tag stops the release. |
-| `publish` | a tag | Takes the packages of the run `inherit` found, or `build`'s when it ran. Sets the tag's version on all seven packages and packs the assets (section 3b), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
+| `publish` | a tag | Takes the packages of the run `inherit` found, or `build`'s when it ran. Sets the tag's version on all seven packages and packs the assets (section 3b), asks `check-stable` and `inherit` again (section 4), then creates the tag's GitHub release on this repo holding them, with notes made by `release-rules.ts notes` (section 5): a prerelease for an rc. |
 | `move-main` | a stable tag | Fast-forwards `main` to the tag's commit, once `publish` succeeded. |
 
 **What a tag inherits.** `inherit` looks for the newest run by hand of `release.yml` that passed on exactly the tag's commit.
@@ -252,6 +252,10 @@ A bypass needs all of these, and without one the tag is refused, even if a run p
 - **A reason** after `Bypass-checks:`.
 - **The tag as it was pushed.** The tag object GitHub holds is the very one the push that started the run delivered (`github.event.after`). When the tag was replaced since, push it again under a new rc number, or delete it and push it again.
 - **An admin on both sides.** The account that pushed the tag and the account that started this attempt of the run (`github.triggering_actor`) are both admins, so a re-run by anyone else is refused.
+
+**`publish` asks `check-stable` and `inherit` again right before it creates the release, for every tag**, because a re-run of the failed jobs alone keeps the `version` job's answer. It creates none when either refuses, or when the bypass or the run whose packages it took is no longer the one the `version` job named; re-run all jobs then. Packages that only expired after the download refuse nothing.
+
+The rule keeps an untested commit from being released by mistake or by a re-run. It is no barrier against an account with write access that means to go around it: a tag's run uses the `release.yml` of the tag's own commit, and such an account can also make a GitHub release by hand. Restricting who may push `v*` tags is the job of the repo's rulesets, not of this workflow.
 
 - **Edge case.** `native-macos` is the only job of the run by hand that failed, was cancelled or still waits. The run counts as passed (section 3).
 - **Edge case.** An rc tag was pushed before its checks passed, and is refused. Run them on the tag, `gh workflow run release.yml --ref v0.2.0-rc.1`, and once they pass, re-run the tag's run; no new tag is needed. The re-run does not wait for a `native-macos` still queued: a run by hand and a tag's own run never hold each other up, while two pushes of one tag run one after the other.

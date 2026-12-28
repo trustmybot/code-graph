@@ -1035,6 +1035,25 @@ describe("release.yml", () => {
     expect(version.permissions).toEqual({ contents: "read", actions: "read" });
   });
 
+  test("publish asks both rules again right before it creates the release, on every tag, with the version job's values and answer", () => {
+    const { steps, permissions, env } = release.jobs.publish!;
+    const version = release.jobs.version!;
+    const create = createsRelease(release.jobs.publish!);
+    const [stable, inherit] = steps.slice(create - 2, create) as [Step, Step];
+    const before = (command: string) => version.steps.find((step) => step.run?.includes(`release-rules.ts ${command} `))!;
+    expect(stable.run).toBe(before("check-stable").run!);
+    expect(inherit.run).toBe(before("inherit").run!.replace(' >> "$GITHUB_OUTPUT"', ' "$PACKAGES_RUN" "$BYPASS"'));
+    expect<Record<string, string | undefined>>({ GH_TOKEN: env!.GH_TOKEN, ...stable.env }).toEqual(before("check-stable").env!);
+    expect<Record<string, string | undefined>>({ GH_TOKEN: env!.GH_TOKEN, ...inherit.env }).toEqual({ ...before("inherit").env!, PACKAGES_RUN: "${{ needs.version.outputs.packages-run }}", BYPASS: "${{ needs.version.outputs.bypass }}" });
+    // A step without a condition runs only when every step before it succeeded.
+    for (const step of [stable, inherit, steps[create]!]) {
+      expect(step.if).toBeUndefined();
+      expect(step).not.toHaveProperty("continue-on-error");
+    }
+    for (const scope of Object.keys(version.permissions!)) expect(["read", "write"]).toContain(permissions![scope]!);
+    expect(raw).not.toContain("continue-on-error");
+  });
+
   test("publish downloads the packages of the inherited run, or of its own when there is none", () => {
     const downloads = release.jobs.publish!.steps.filter((step) => step.uses === "actions/download-artifact@v4");
     const taken = (packagesRun: string) => downloads.filter((step) => evaluate(step.if!, { "needs.version.outputs.packages-run": packagesRun })).map((step) => step.with);

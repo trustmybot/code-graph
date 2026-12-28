@@ -506,14 +506,14 @@ describe("the inherit command", () => {
   });
   afterEach(() => rmSync(folder, { recursive: true, force: true }));
 
-  function command(state: GitHub, env: NodeJS.ProcessEnv = {}): { code: number; out: string; error: string } {
+  function command(state: GitHub, env: NodeJS.ProcessEnv = {}, tag = RC, actedOn: readonly string[] = []): { code: number; out: string; error: string } {
     const { log, error } = console;
     const out: string[] = [];
     const errors: string[] = [];
     console.log = (line: string) => out.push(line);
     console.error = (line: string) => errors.push(line);
     try {
-      const code = main(["inherit", RC, SHA], github(state).run, { PUSHED_OBJECT: TAG_OBJECT, GITHUB_ACTOR: "octo-admin", TRIGGERING_ACTOR: "octo-admin", GITHUB_STEP_SUMMARY: path.join(folder, "summary.md"), ...env });
+      const code = main(["inherit", tag, SHA, ...actedOn], github(state).run, { PUSHED_OBJECT: TAG_OBJECT, GITHUB_ACTOR: "octo-admin", TRIGGERING_ACTOR: "octo-admin", GITHUB_STEP_SUMMARY: path.join(folder, "summary.md"), ...env });
       return { code, out: out.join("\n"), error: errors.join("\n") };
     } finally {
       Object.assign(console, { log, error });
@@ -537,6 +537,57 @@ describe("the inherit command", () => {
     const line = "Release checks bypassed by octo-admin: urgent";
     expect(command({ message: "Bypass-checks: urgent" })).toMatchObject({ code: 0, out: `packages-run=\nbypass=${line}` });
     expect(readFileSync(path.join(folder, "summary.md"), "utf8")).toContain(line);
+  });
+
+  describe("asked again with the answer the release was made from", () => {
+    const message = "Bypass-checks: urgent";
+    const bypass = "Release checks bypassed by octo-admin: urgent";
+    const again = (state: GitHub, packagesRun: string, bypassed = "", tag = RC, env: NodeJS.ProcessEnv = {}) => command(state, env, tag, [packagesRun, bypassed]);
+    const passed = { id: 7, jobs: PASSED };
+    const expired = { ...passed, packages: PACKAGES.map((p) => ({ ...p, expired: true })) };
+    const publishedRcRun = { id: 20, event: "push", head_branch: RC, jobs: [done("publish")] };
+
+    test("passes on the same answer, for an rc, a bypassed rc and a stable tag", () => {
+      expect(again({ runs: [passed] }, "7").code).toBe(0);
+      expect(again({ runs: [expired] }, "").code).toBe(0);
+      expect(again({ message }, "", bypass).code).toBe(0);
+      expect(again({ runs: [passed] }, "7", "", "v1.2.0").code).toBe(0);
+      expect(again({ runs: [publishedRcRun] }, "", "", "v1.2.0").code).toBe(0);
+    });
+
+    test("passes when the packages expired after the download", () => {
+      for (const tag of [RC, "v1.2.0"]) expect(again({ runs: [expired] }, "7", "", tag).code).toBe(0);
+    });
+
+    test("is refused when the tag is", () => {
+      expect(again({ runs: [] }, "7").code).toBe(1);
+      expect(again({ message }, "", bypass, RC, { TRIGGERING_ACTOR: "octo-writer" }).code).toBe(0);
+      expect(again({ message, permissions: { "octo-writer": "write" } }, "", bypass, RC, { TRIGGERING_ACTOR: "octo-writer" }).code).toBe(1);
+      expect(again({ message, tagObject: OTHER }, "", bypass).code).toBe(1);
+    });
+
+    test("is refused when the bypass is another, new or gone", () => {
+      for (const [state, before] of [[{ message }, `${bypass} fix`], [{ message }, ""], [{ runs: [expired] }, bypass]] as const) {
+        const verdict = again({ ...state, runs: "runs" in state ? [...state.runs] : [] }, "", before);
+        expect(verdict).toMatchObject({ code: 1, out: "" });
+        expect(verdict.error).toContain("bypass");
+        expect(verdict.error).toContain("Re-run all jobs");
+      }
+    });
+
+    test("is refused when the packages are another run's, or their run no longer passes", () => {
+      const failed = { id: 7, jobs: withJob(done("test", "failure")) };
+      for (const [runs, before] of [[[passed, { id: 9, jobs: PASSED }], "7"], [[passed], ""], [[failed, { ...expired, id: 6 }], "7"]] as const) {
+        const verdict = again({ runs: [...runs] }, before);
+        expect(verdict).toMatchObject({ code: 1, out: "" });
+        expect(verdict.error).toContain("Re-run all jobs");
+      }
+      expect(again({ runs: [failed, publishedRcRun] }, "7", "", "v1.2.0").code).toBe(1);
+    });
+
+    test("needs both parts of the answer", () => {
+      expect(command({ runs: [passed] }, {}, RC, ["7"]).code).toBe(2);
+    });
   });
 });
 
