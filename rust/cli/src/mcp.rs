@@ -545,6 +545,9 @@ fn named_refs(form: &DiffForm) -> Vec<&str> {
 pub struct Session {
     pub repo: String,
     pub source: Source,
+    /// The version `initialize` reports: a host's own, given by `reporting`, or the one
+    /// `--version` prints.
+    version: Option<String>,
     graphs: Mutex<GraphCache>,
     /// What the session's diffs start, stopped when the client is gone (`serve_on`).
     diffs: Arc<ToolRun>,
@@ -570,9 +573,18 @@ impl Session {
         Session {
             repo,
             source,
+            version: None,
             graphs: Mutex::new(GraphCache::new(1)),
             diffs: Arc::default(),
         }
+    }
+
+    /// The session reporting `version` as the server's. A host that runs the server in its own
+    /// process gives it, as the program there is not the binary; with none, the session reports
+    /// `version::version()`.
+    pub fn reporting(mut self, version: Option<String>) -> Self {
+        self.version = version;
+        self
     }
 
     fn graphs(&self) -> std::sync::MutexGuard<'_, GraphCache> {
@@ -854,7 +866,7 @@ fn respond(
             Ok(json!({
                 "protocolVersion": asked,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": SERVER_NAME, "version": version::version() },
+                "serverInfo": { "name": SERVER_NAME, "version": session.version.clone().unwrap_or_else(version::version) },
             }))
         }
         "ping" => Ok(json!({})),
@@ -943,9 +955,10 @@ pub fn serve_on(
     }
 }
 
-/// Serves the repo's tools on stdin and stdout until stdin ends, every call with the environment `env`.
-pub fn serve(repo: String, env: ProcessEnv) -> std::io::Result<()> {
-    let session = Session::new(repo, Source::default());
+/// Serves the repo's tools on stdin and stdout until stdin ends, every call with the environment `env`,
+/// reporting `version` (`Session::reporting`).
+pub fn serve(repo: String, env: ProcessEnv, version: Option<String>) -> std::io::Result<()> {
+    let session = Session::new(repo, Source::default()).reporting(version);
     serve_on(
         &session,
         &env,

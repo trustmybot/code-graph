@@ -176,7 +176,7 @@ code-graph-<target>/
   package.json                the platform package's, at the release's version
 ```
 
-The binary holds no release version, so that one build serves an rc and the stable release. `code-graph --version` and the binary's MCP server (`serverInfo.version`) read it from the `package.json` in the binary's own folder, which `scripts/set-version.ts` sets, so the archives hold that file as the npm packages do. Without it, the binary prints its crate's version, marked `(local build)`, and its MCP server reports that version without the mark.
+The binary holds no release version, so that one build serves an rc and the stable release. `code-graph --version` and the binary's MCP server (`serverInfo.version`) read it from the `package.json` in the binary's own folder, which `scripts/set-version.ts` sets, so the archives hold that file as the npm packages do. Without it, the binary prints its crate's version, marked `(local build)`, and its MCP server reports that version without the mark. The package's own server (`createServer`, `serveTools`) runs in the host's process and reports the version of the package's `package.json`.
 
 After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode, and `install/install.sh` and `install/install.ps1` are copied in beside them. Then `sha256sum` writes `SHA256SUMS` over the tarballs, the archives and both installers, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the sixteen assets, and `gh release create` attaches them all.
 

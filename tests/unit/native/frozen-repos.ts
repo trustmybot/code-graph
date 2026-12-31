@@ -21,9 +21,9 @@ function commitsOf(repo: string): string[] {
   return done.exitCode === 0 ? done.stdout.toString().split("\n").filter((line) => line !== "") : [];
 }
 
-/** Returns `text` with each repo's path set to `<name>`, each commit, whole or cut to 7 or more characters, to `<commit>`, each ISO time to `<time>`, each ULID to `<id>` and the version in SERVER_INFO to `<version>`. */
+/** Returns `text` with each repo's path set to `<name>`, each commit, whole or cut to 7 or more characters, to `<commit>`, each ISO time to `<time>`, each ULID to `<id>` and the version an MCP server names to `<version>`. */
 export function neutral(text: string, repos: Repos): string {
-  let out = text.replace(SERVER_INFO, SERVER_INFO.replace(CRATE_VERSION, "<version>"));
+  let out = text.replace(/("serverInfo":\{"name":"code-graph","version":)"[^"]+"/, '$1"<version>"');
   // A repo's path, then the same path from the working folder, longest first so no path is cut by another.
   const paths = REPO_NAMES.flatMap((name) => [
     [repos[name], `<${name}>`],

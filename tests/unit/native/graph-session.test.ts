@@ -203,6 +203,7 @@ describe("createServerNative and serveToolsNative serve MCP as createServer and 
     const rust = run(["bun", "-e", `const { serveToolsNative } = await import(${JSON.stringify(native)}); await serveToolsNative(process.cwd());`]);
     expect(rust.stderr.toString()).toBe("");
     expect(rust.exitCode).toBe(0);
+    expect(rust.stdout.toString()).toContain(`"serverInfo":{"name":"code-graph","version":"${pkg.version}"}`);
     frozen.expect("serveTools over stdio", neutral(rust.stdout.toString(), repos));
     expect(rust.stdout.toString()).toContain("src/shop.ts");
   });

@@ -34,10 +34,13 @@ pub fn new_option_names(given: Vec<String>) -> Result<Vec<String>> {
 
 /// The tools of `repo`, from its own graph at the checkout's layer or `base`, chosen on each
 /// call, unless `source` names another. An empty path names no file, so it is refused.
+/// `version` is the one the server reports, the package's; left out, it is the version of a platform
+/// package whose folder holds the running program, else the crate's.
 #[napi(js_name = "openGraphSession")]
 pub fn open_graph_session(
     repo: String,
     source: Option<GraphSource>,
+    version: Option<String>,
 ) -> Result<External<Arc<Session>>> {
     let source = source.map_or_else(Source::default, |source| Source {
         db: source.db,
@@ -49,9 +52,9 @@ pub fn open_graph_session(
             "the path of the graph database is empty".to_string(),
         ));
     }
-    Ok(GraphSessionHandle::external(Arc::new(Session::new(
-        repo, source,
-    ))))
+    Ok(GraphSessionHandle::external(Arc::new(
+        Session::new(repo, source).reporting(version),
+    )))
 }
 
 /// `listTools()` of `session` as the JSON text of the tools listed now, ordered by group.
@@ -105,6 +108,7 @@ pub fn tools_json() -> String {
 pub struct ServeStdio {
     repo: String,
     env: ProcessEnv,
+    version: Option<String>,
 }
 
 impl Task for ServeStdio {
@@ -112,7 +116,7 @@ impl Task for ServeStdio {
     type JsValue = ();
 
     fn compute(&mut self) -> Result<()> {
-        mcp::serve(self.repo.clone(), self.env.clone())
+        mcp::serve(self.repo.clone(), self.env.clone(), self.version.clone())
             .map_err(|error| Error::new(Status::GenericFailure, format!("mcp: {error}")))
     }
 
@@ -123,10 +127,12 @@ impl Task for ServeStdio {
 
 /// `serveTools(repo)` over stdio: serves the repo's tools on stdin and stdout until stdin ends,
 /// resolving then. Every request is answered with the environment as it is now.
+/// `version` is as `openGraphSession` takes it.
 #[napi(js_name = "serveStdio")]
-pub fn serve_stdio(repo: String) -> AsyncTask<ServeStdio> {
+pub fn serve_stdio(repo: String, version: Option<String>) -> AsyncTask<ServeStdio> {
     AsyncTask::new(ServeStdio {
         repo,
         env: ProcessEnv::now(),
+        version,
     })
 }

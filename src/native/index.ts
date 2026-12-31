@@ -19,7 +19,7 @@ import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../typ
 import type { statsLines, statsOf } from "../types.ts";
 import type { Area, Concept } from "../types.ts";
 import type * as format from "../types.ts";
-import { ADDON_ENV, TOOL_ANSWER_CAP } from "./constants.ts";
+import { ADDON_ENV, SERVER_VERSION, TOOL_ANSWER_CAP } from "./constants.ts";
 import { AddonMissingError } from "./errors.ts";
 import type { notReadLines, notReadSummary } from "../types.ts";
 import { platformPackage, platformTarget, type PlatformTarget } from "./platform.ts";
@@ -859,12 +859,12 @@ export function languageNamedNative(name: string): { name: string; linguist: str
 
 /** The addon's exports for the MCP library and the reads of this section, their answers JSON text or plain objects. */
 type McpAddon = {
-  openGraphSession(repo: string, source?: { db?: string; layer?: string }): NativeGraphSession;
+  openGraphSession(repo: string, source?: { db?: string; layer?: string }, version?: string): NativeGraphSession;
   graphSessionListTools(session: NativeGraphSession): string;
   graphSessionCall(session: NativeGraphSession, name: string, args?: string, freshness?: boolean): string;
   graphSessionHandle(session: NativeGraphSession, line: string): string | null;
   toolsJson(): string;
-  serveStdio(repo: string): Promise<void>;
+  serveStdio(repo: string, version?: string): Promise<void>;
   unresolvedCallsOf(db: GraphArg, layer: string): import("../types.ts").UnresolvedCallCount[];
   callerFilesOf(db: GraphArg, layer: string, ids: number[], excluded: string[]): [number, import("../types.ts").CallerFile[]][];
   symbolCard(db: GraphArg, layer: string, row: string): import("../types.ts").SymbolCard;
@@ -921,7 +921,7 @@ export class GraphSessionNative {
     readonly repo: string,
     readonly source: GraphSource = {},
   ) {
-    this.session = mcpAddon().openGraphSession(repo, { db: databaseFileOf(source.db), layer: source.layer });
+    this.session = mcpAddon().openGraphSession(repo, { db: databaseFileOf(source.db), layer: source.layer }, SERVER_VERSION);
   }
 
   /** The tools to list now, ordered by group, as `GraphSession.listTools` lists them. */
@@ -982,7 +982,7 @@ export function createServerNative(repo: string): NativeServer {
 
 /** `serveTools(repo, transport)` in Rust: serves the repo's tools on `transport`, on stdin and stdout from Rust unless given, until it closes. */
 export async function serveToolsNative(repo: string, transport?: Transport): Promise<void> {
-  if (transport === undefined) return mcpAddon().serveStdio(repo);
+  if (transport === undefined) return mcpAddon().serveStdio(repo, SERVER_VERSION);
   const server = createServerNative(repo);
   const closed = new Promise<void>((resolve) => {
     server.onclose = resolve;
