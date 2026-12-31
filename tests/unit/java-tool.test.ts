@@ -279,6 +279,86 @@ jdkDescribe("type-based resolution for Java", () => {
     }
   });
 
+  test("a construction reaches the very constructor javac names too, as a further end of the one call, and an array's or a class's with none written does not", async () => {
+    const at = (name: string) => `src/pick/${name}.java`;
+    const sha = commit({
+      [at("Pick")]: lines(
+        "package pick;", //                                          1
+        "class Pick {", //                                           2
+        "  Pick() { this(1); }", //                                  3
+        "  Pick(int n) {}", //                                       4
+        "  Pick(String s) {}", //                                    5
+        "  Pick(long idle) {}", //                                   6
+        "}", //                                                      7
+      ),
+      [at("Use")]: lines(
+        "package pick;", //                                          1
+        "import java.util.function.*;", //                           2
+        "class Kid extends Pick {}", //                              3
+        "class Son extends Pick {", //                               4
+        "  Son() { int n = 1; }", //                                 5
+        "  Son(int n) { super(n); }", //                             6
+        "}", //                                                      7
+        "enum Hue {", //                                             8
+        "  RED, BLUE(1) { void f() {} };", //                        9
+        "  Hue() {}", //                                             10
+        "  Hue(int n) {}", //                                        11
+        "}", //                                                      12
+        "record Pair(int a) {", //                                   13
+        "  Pair() { this(1); }", //                                  14
+        "}", //                                                      15
+        "class Use {", //                                            16
+        '  Object text() { return new Pick("s"); }', //              17
+        '  Object unnamed() { return new Pick("s") { }; }', //       18
+        "  Object kid() { return new Kid(); }", //                   19
+        "  Object pair() { return new Pair(2); }", //                20
+        "  Function<String, Pick> made() { return Pick::new; }", //  21
+        "  IntFunction<Pick[]> row() { return Pick[]::new; }", //    22
+        "  Object missing(Gone g) { return new Pick(g); }", //       23
+        "}", //                                                      24
+      ),
+    });
+    const db = openGraphDb(project, null);
+    try {
+      const ends = async (strategy: "type-based" | "name-based") => {
+        await buildLayer(db, project, sha, strategy, { force: true, strategy });
+        const rows = db
+          .query(
+            `SELECT s.qualified_name AS src, e.kind, coalesce(d.qualified_name || iif(d.constructs, '@' || d.start_line, ''), '?' || e.dst_name) AS dst, e.call_state AS state
+             FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+             WHERE e.layer = ? AND e.kind IN ('calls', 'instantiates', 'references') ORDER BY s.path, e.pos, e.rowid`,
+          )
+          .all(strategy) as { src: string; kind: string; dst: string; state: string | null }[];
+        return rows.map((r) => `${r.src} ${r.kind} ${r.dst}${r.state === null ? "" : ` ${r.state}`}`);
+      };
+      expect(await ends("type-based")).toEqual([
+        "Pick.Pick calls Pick resolved",
+        "Pick.Pick calls Pick.Pick@4",
+        "Kid references Pick.Pick@3",
+        "Son.Son references Pick.Pick@3",
+        "Son.Son calls Pick resolved",
+        "Son.Son calls Pick.Pick@4",
+        "Hue references Hue.Hue@10",
+        "Hue references Hue.Hue@11",
+        "Pair.Pair calls Pair resolved",
+        "Use.text calls Pick resolved",
+        "Use.text calls Pick.Pick@5",
+        "Use.unnamed calls Pick resolved",
+        "Use.unnamed calls Pick.Pick@5",
+        "Use.kid calls Kid resolved",
+        "Use.pair calls Pair resolved",
+        "Use.made references Pick",
+        "Use.made references Pick.Pick@5",
+        // The argument's type is missing, so another constructor may be the one: the class alone.
+        "Use.missing calls Pick resolved",
+      ]);
+      // By name nothing says which constructor runs: no edge ends at one.
+      expect((await ends("name-based")).filter((row) => row.includes("@") || row.includes(" references "))).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
   test("a call javac answers with a declaration outside the repo, the JDK's, is external", async () => {
     const { db } = await built();
     try {

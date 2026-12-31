@@ -2,7 +2,7 @@
 // callers are its class's constructions"): symbol, impact, path and tests-for go through a
 // constructor to the code that constructs its class, or a class below it with no constructor of its
 // own. A use as a type and an extends clause are no caller, and one of several constructors is only
-// possible. Java's super(…) needs javac and C++ constructions across files need clangd: without them
+// possible, but where javac names the one that runs. Java's super(…) needs javac and C++ constructions across files need clangd: without them
 // those tests are skipped.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -120,6 +120,8 @@ const JAVA = {
     "  Kid makeKid() { return new Kid(); }",
     "  ManyKid makeMany() { return new ManyKid(); }",
     "  Own typed(Own own) { return own; }",
+    "  Many makeNone() { return new Many(); }",
+    "  Many makeOne() { return new Many(1); }",
     "  Object makeLocal() {",
     "    class Local {",
     "      Local() { Own.helper(); }",
@@ -131,8 +133,8 @@ const JAVA = {
 };
 
 over("Java", () => JAVA, "type-based", (db) => {
-  test("impact goes through a constructor, a super(…) and an inherited one", () => {
-    expect(callers(db(), "Own.Own")).toEqual({ "Grown.Grown": [1, "Own.Own"], "Use.makeOwn": [1, "Own.Own"], "Use.makeKid": [2, "Grown.Grown"] });
+  test("impact goes through a constructor, a super(…), one a class leaves out and an inherited one", () => {
+    expect(callers(db(), "Own.Own")).toEqual({ "Grown.Grown": [1, "Own.Own"], "Use.makeOwn": [1, "Own.Own"], Kid: [2, "Grown.Grown"], "Use.makeKid": [2, "Grown.Grown"] });
   });
 
   test("a local class's constructor has the creation in its method as its caller", () => {
@@ -140,17 +142,80 @@ over("Java", () => JAVA, "type-based", (db) => {
     expect(steps(db(), "Use.makeLocal", "Own.helper")).toEqual([["Use.makeLocal", "Local.Local", "Own.helper"]]);
   });
 
+  test("a construction of a class with several constructors is a caller of the one javac names, and of no other", () => {
+    const [none, one] = lookupSymbol(db(), LAYER, "Many.Many").cards.map((c) => [c.callers.map((r) => r.qualifiedName), c.possibleCallers.map((r) => r.qualifiedName)]);
+    expect(none).toEqual([["ManyKid", "Use.makeMany", "Use.makeNone"], []]);
+    expect(one).toEqual([["Use.makeOne"], []]);
+    expect(callers(db(), "Own.helper")).toMatchObject({ "Use.makeMany": [2, "Many.Many"], "Use.makeNone": [2, "Many.Many"] });
+    expect(callers(db(), "Own.helper")).not.toHaveProperty(["Use.makeOne"]);
+    expect(possible(db(), "Own.helper")).toEqual({});
+  });
+
+  test("the class's own count of constructions stays one a call", () => {
+    const many = card(db(), "Many");
+    expect(many.callers.map((c) => [c.qualifiedName, c.lines.length])).toEqual([["Use.makeNone", 1], ["Use.makeOne", 1]]);
+    const makes = card(db(), "Use.makeOne");
+    expect(makes.callees.map((c) => c.target?.qualifiedName)).toEqual(["Many", "Many.Many"]);
+    expect([makes.possibleCallees, makes.calls]).toEqual([[], { resolved: 1, external: 0, unresolved: 0 }]);
+  });
+}, jdkDescribe);
+
+over("Java by name", () => JAVA, "name-based", (db) => {
   test("a construction of a class with several constructors is a possible caller of each, never a proven one", () => {
     expect(callers(db(), "Own.helper")).not.toHaveProperty(["Use.makeMany"]);
-    expect(possible(db(), "Own.helper")).toEqual({ "Use.makeMany": "possible, 1 of 2" });
+    expect(possible(db(), "Own.helper")).toMatchObject({ "Use.makeMany": "possible, 1 of 2" });
     expect(steps(db(), "Use.makeMany", "Own.helper")).toEqual([]);
     for (const one of lookupSymbol(db(), LAYER, "Many.Many").cards) {
       expect(one.callers).toEqual([]);
-      expect(one.possibleCallers.map((c) => [c.qualifiedName, c.label, c.rule])).toEqual([["Use.makeMany", "possible, 1 of 2", "several-constructors"]]);
+      expect(one.possibleCallers.map((c) => [c.qualifiedName, c.label, c.rule])).toContainEqual(["Use.makeMany", "possible, 1 of 2", "several-constructors"]);
     }
     expect(card(db(), "Use.makeMany").possibleCallees.map((c) => c.qualifiedName)).toEqual(["Many.Many", "Many.Many"]);
   });
+});
+
+// Each overload is judged by its own uses where javac names the constructor of every construction.
+const OVERLOADS = {
+  "a/Over.java": lines("package a;", "class Over {", "  Over() { this(1); }", "  Over(int n) {}", "  Over(String idle) {}", "}"),
+  "a/Base.java": lines("package a;", "class Base {", "  Base() {}", "  Base(int idle) {}", "}"),
+  "a/Hue.java": lines("package a;", "enum Hue {", "  RED, BLUE(1);", "  Hue() {}", "  Hue(int n) {}", "  Hue(String idle) {}", "}"),
+  "a/Ref.java": lines("package a;", "class Ref {", "  Ref() {}", "  Ref(int n) {}", "  Ref(String idle) {}", "}"),
+  // One argument's type is missing, so nothing says which constructor runs.
+  "a/Unsure.java": lines("package a;", "class Unsure {", "  Unsure(int n) {}", "  Unsure(Object o) {}", "  Unsure(int n, int idle) {}", "}"),
+  // `super(gone)` may run either.
+  "a/Above.java": lines("package a;", "class Above {", "  Above(int n) {}", "  Above(Object o) {}", "}", "class Under extends Above {", "  Under(Gone gone) { super(gone); }", "  Under() { super(1); }", "}"),
+  // A class nothing constructs, used by its static method.
+  "a/Tool.java": lines("package a;", "class Tool {", "  private Tool() {}", "  static void run() {}", "}"),
+  "a/Main.java": lines(
+    "package a;",
+    "import java.util.function.*;",
+    "class Kid extends Base {}",
+    "class Main {",
+    "  public static void main(String[] args) {",
+    "    new Over(); new Kid(); new Ref(); new Unsure(1); new Under(); Tool.run();",
+    "    IntFunction<Ref> made = Ref::new;",
+    "    Hue hue = Hue.RED;",
+    "  }",
+    "  static void gone(Gone g) { new Unsure(g); }",
+    "}",
+  ),
+};
+const unusedOverloads = (db: Database) =>
+  deadCode(db, LAYER, { category: "unused", limit: 200 })
+    .rows.filter((r) => /^(\w+)\.\1$/.test(r.qualifiedName))
+    .map((r) => `${r.qualifiedName}@${r.line}`)
+    .sort();
+
+over("Java overloads", () => OVERLOADS, "type-based", (db) => {
+  test("one nobody calls is unused, and one that a this(…), an implicit super(), an enum constant or a reference runs is not, nor one an unproven construction may run", () => {
+    expect(unusedOverloads(db())).toEqual(["Base.Base@4", "Hue.Hue@6", "Over.Over@5", "Ref.Ref@5", "Tool.Tool@3", "Under.Under@7"]);
+  });
 }, jdkDescribe);
+
+over("Java overloads by name", () => OVERLOADS, "name-based", (db) => {
+  test("a constructor goes with its class", () => {
+    expect(unusedOverloads(db())).toEqual(["Tool.Tool@3"]);
+  });
+});
 
 const CPP = (project: string) => ({
   "own.h": lines(

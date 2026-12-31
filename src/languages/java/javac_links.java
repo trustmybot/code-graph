@@ -31,14 +31,20 @@
 //   error names no file.
 //
 // "callee" is how the call is written: "name" (`m()`), "qualified" (`x.m()`, `T.m()`), "creation"
-// (`new C()`), "this" or "super" (`this(…)`, `super(…)`), or "reference" (`x::m`). "answer" is one of:
+// (`new C()`), "this" or "super" (`this(…)`, `super(…)`), "reference" (`x::m`, `C::new`) or
+// "implicit" (below). "answer" is one of:
 //   {"repo": {"file", "name", "start", "end"}}  a declaration in the repo: its file, its simple name,
 //                                               and its first and last lines; a construction's is
-//                                               the class
+//                                               the class, with "constructor" beside it, in the
+//                                               same form, when a file writes the one it runs
 //   {"external": "java.lang.Math.max"}           a declaration javac reads from outside the repo
 //   {"unresolved": "why"}                         no answer; "reason": "tool-error" beside it when
 //                                               the adapter failed at the call
-// and a call answered "repo" or "external" may add "may": [{"file", "name", "start", "end"}, ...],
+// A constructor's run that no call is written for has an answer too, "implicit", the constructor
+// itself: the super() a constructor leaves out (JLS 8.8.7) or that a class with no constructor has
+// (8.8.9), at the start of that constructor or class, and an enum constant's (8.9.1), at the start of
+// the constant. Its "name" is the constructor's class.
+// A call answered "repo" or "external" may add "may": [{"file", "name", "start", "end"}, ...],
 // the repo's methods that may run instead of the one javac names (below).
 //
 // "names" are the names in the file that mean a type or a constant of the repo, a static final field
@@ -121,6 +127,7 @@ import com.sun.source.tree.NewClassTree;
 import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.ParenthesizedTree;
 import com.sun.source.tree.PrimitiveTypeTree;
+import com.sun.source.tree.StatementTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.TypeCastTree;
 import com.sun.source.tree.VariableTree;
@@ -1206,12 +1213,23 @@ public final class javac_links {
       List<String> out = new ArrayList<>();
       String text = cu.getSourceFile().getCharContent(true).toString();
       new TreePathScanner<Void, Void>() {
+        /** Emits the constructor that `run`, which javac makes of the declaration `decl`, runs: no call is written for it. */
+        void emitImplicit(Tree decl, TreePath run) {
+          ExecutableElement constructor = constructorOf(run);
+          long at = sp.getStartPosition(cu, decl);
+          if (constructor == null || at < 0) return;
+          emitAt(at, constructor.getEnclosingElement().getSimpleName().toString(), "implicit", () -> wholeFile != null ? unresolved(wholeFile) : implicitRun(run, constructor));
+        }
+
         void emit(Tree call, Tree name, String callee, Supplier<String> asked) {
           String called = name instanceof IdentifierTree ? ((IdentifierTree) name).getName().toString() : name instanceof MemberSelectTree ? ((MemberSelectTree) name).getIdentifier().toString() : name instanceof MemberReferenceTree ? ((MemberReferenceTree) name).getName().toString() : "";
           if (called.isEmpty()) return;
           long at = name instanceof MemberSelectTree || name instanceof MemberReferenceTree ? sp.getEndPosition(cu, name) - called.length() : sp.getStartPosition(cu, name);
           // A call javac makes up, such as a default constructor's `super()`, is written nowhere.
-          if (!writtenAt(text, at, called)) return;
+          if (writtenAt(text, at, called)) emitAt(at, called, callee, asked);
+        }
+
+        void emitAt(long at, String called, String callee, Supplier<String> asked) {
           String answer;
           String failed = "";
           try {
@@ -1247,6 +1265,8 @@ public final class javac_links {
           String simple = select instanceof IdentifierTree ? ((IdentifierTree) select).getName().toString() : "";
           String callee = simple.equals("this") || simple.equals("super") ? simple : select instanceof IdentifierTree ? "name" : "qualified";
           TreePath path = getCurrentPath();
+          TreePath leavesOut = simple.equals("super") && !writtenAt(text, sp.getStartPosition(cu, select), simple) ? leavesOutSuper(path) : null;
+          if (leavesOut != null) emitImplicit(leavesOut.getLeaf(), path);
           emit(t, select, callee, () -> {
             String answer = wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : invocation(path, t, callee, staticImportFailed);
             return answer.startsWith("{\"unresolved\"") ? answer : answer + may(t, path, callee);
@@ -1256,9 +1276,7 @@ public final class javac_links {
 
         @Override
         public Void visitNewClass(NewClassTree t, Void v) {
-          Tree type = t.getIdentifier();
-          while (type instanceof ParameterizedTypeTree || type instanceof AnnotatedTypeTree)
-            type = type instanceof ParameterizedTypeTree ? ((ParameterizedTypeTree) type).getType() : ((AnnotatedTypeTree) type).getUnderlyingType();
+          Tree type = typeName(t.getIdentifier());
           TreePath path = getCurrentPath();
           Tree created = type;
           emit(t, type, "creation", () -> wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the call") : creation(path, t, created));
@@ -1266,9 +1284,18 @@ public final class javac_links {
         }
 
         @Override
+        public Void visitVariable(VariableTree t, Void v) {
+          Element e = trees.getElement(getCurrentPath());
+          if (e != null && e.getKind() == ElementKind.ENUM_CONSTANT && t.getInitializer() instanceof NewClassTree) emitImplicit(t, new TreePath(getCurrentPath(), t.getInitializer()));
+          return super.visitVariable(t, v);
+        }
+
+        @Override
         public Void visitMemberReference(MemberReferenceTree t, Void v) {
           TreePath path = getCurrentPath();
-          if (t.getMode() == MemberReferenceTree.ReferenceMode.INVOKE)
+          if (t.getMode() == MemberReferenceTree.ReferenceMode.NEW)
+            emit(t, typeName(t.getQualifierExpression()), "reference", () -> wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the reference") : constructorReference(path, t));
+          else
             emit(t, t, "reference", () -> wholeFile != null ? unresolved(wholeFile) : errorAt(t) ? unresolved("javac reports an error at the reference") : reference(path, t));
           return super.visitMemberReference(t, v);
         }
@@ -1416,7 +1443,7 @@ public final class javac_links {
         if (why != null) return why;
         if (!memberOfEnclosing(path, method.getEnclosingElement()) && staticImportFailed) return unresolved("a static import javac cannot find may name an overload");
       }
-      if (method.getKind() == ElementKind.CONSTRUCTOR) return callee.equals("super") && extendsMistaken(path) ? unresolved(LEFT_OUT) : target(method.getEnclosingElement());
+      if (method.getKind() == ElementKind.CONSTRUCTOR) return callee.equals("super") && extendsMistaken(path) ? unresolved(LEFT_OUT) : withConstructor(target(method.getEnclosingElement()), path);
       return mayChooseLeftOut(path, t) ? unresolved(LEFT_OUT) : target(method);
     }
 
@@ -1451,7 +1478,82 @@ public final class javac_links {
         Element qualifier = trees.getElement(new TreePath(new TreePath(path, type), ((MemberSelectTree) type).getExpression()));
         if (qualifier instanceof TypeElement && restsOnError(qualifier.asType())) return unresolved("the type the class is looked up in has a type javac cannot find");
       }
-      return isMistaken(type) ? unresolved(LEFT_OUT) : target(cls);
+      return isMistaken(type) ? unresolved(LEFT_OUT) : withConstructor(target(cls), path);
+    }
+
+    /**
+     * The declaration that leaves out the `super()` javac makes at `path`: the constructor it is in
+     * (JLS 8.8.7), or the class, when that has no constructor (8.8.9); null for an anonymous class, and for one that names no superclass.
+     */
+    TreePath leavesOutSuper(TreePath path) {
+      TreePath constructor = path;
+      while (!(constructor.getLeaf() instanceof MethodTree)) constructor = constructor.getParentPath();
+      Element e = trees.getElement(constructor);
+      TreePath type = constructor.getParentPath();
+      if (e == null || e.getEnclosingElement().getSimpleName().length() == 0 || ((ClassTree) type.getLeaf()).getExtendsClause() == null) return null;
+      return elements.getOrigin(e) == Elements.Origin.EXPLICIT ? constructor : type;
+    }
+
+    /** The answer for a reference to a constructor, `C::new` (JLS 15.13.1): the class, with the constructor javac finds for it. */
+    String constructorReference(TreePath path, MemberReferenceTree t) {
+      ExecutableElement constructor = constructorOf(path);
+      if (constructor == null) return unresolved("javac names no constructor");
+      Element cls = constructor.getEnclosingElement();
+      Tree type = typeName(t.getQualifierExpression());
+      if (type instanceof IdentifierTree) {
+        String why = scopeError(path, cls.getEnclosingElement());
+        if (why != null) return why;
+      }
+      return isMistaken(type) ? unresolved(LEFT_OUT) : withConstructor(target(cls), path);
+    }
+
+    /** The answer for a run of a constructor that no call is written for: the constructor, when a file writes it. */
+    String implicitRun(TreePath run, ExecutableElement constructor) {
+      if (elements.getOrigin(constructor) != Elements.Origin.EXPLICIT) return "{\"external\":" + quote(qualified(constructor)) + "}";
+      if (run.getLeaf() instanceof MethodInvocationTree && extendsMistaken(run)) return unresolved(LEFT_OUT);
+      return provenConstructor(run, constructor) ? target(constructor) : unresolved("a type javac cannot find may choose another constructor");
+    }
+
+    /** A construction's answer, a class, with the constructor it runs beside it, when javac proves it and a file writes it. */
+    String withConstructor(String answer, TreePath run) {
+      if (!answer.startsWith("{\"repo\"")) return answer;
+      ExecutableElement constructor = constructorOf(run);
+      if (constructor == null || elements.getOrigin(constructor) != Elements.Origin.EXPLICIT || !provenConstructor(run, constructor)) return answer;
+      String decl = repoDeclaration(constructor);
+      return decl == null ? answer : answer.substring(0, answer.length() - 1) + ",\"constructor\":" + decl + "}";
+    }
+
+    /**
+     * The constructor that a creation, a `this(…)`, a `super(…)` or a reference to one runs; for an
+     * anonymous class, which has a constructor nobody writes, the one of the class above that it
+     * passes its arguments to (JLS 15.9.5.1). Null when javac names none.
+     */
+    ExecutableElement constructorOf(TreePath run) {
+      Element el = trees.getElement(run);
+      if (!(el instanceof ExecutableElement) || el.getKind() != ElementKind.CONSTRUCTOR) return null;
+      if (!(run.getLeaf() instanceof NewClassTree) || ((NewClassTree) run.getLeaf()).getClassBody() == null) return (ExecutableElement) el;
+      TreePath body = new TreePath(run, ((NewClassTree) run.getLeaf()).getClassBody());
+      for (Tree member : ((ClassTree) body.getLeaf()).getMembers()) {
+        if (!(member instanceof MethodTree) || !((MethodTree) member).getName().contentEquals("<init>")) continue;
+        TreePath block = new TreePath(new TreePath(body, member), ((MethodTree) member).getBody());
+        for (StatementTree s : ((MethodTree) member).getBody().getStatements())
+          if (s instanceof ExpressionStatementTree && ((ExpressionStatementTree) s).getExpression() instanceof MethodInvocationTree)
+            return constructorOf(new TreePath(new TreePath(block, s), ((ExpressionStatementTree) s).getExpression()));
+      }
+      return null;
+    }
+
+    /** Whether nothing javac cannot find, and no file left out, may choose another constructor (JLS 15.12.2). */
+    boolean provenConstructor(TreePath run, ExecutableElement constructor) {
+      Tree t = run.getLeaf();
+      List<? extends ExpressionTree> args = t instanceof NewClassTree ? ((NewClassTree) t).getArguments() : t instanceof MethodInvocationTree ? ((MethodInvocationTree) t).getArguments() : List.of();
+      for (ExpressionTree arg : args) {
+        TypeMirror type = trees.getTypeMirror(new TreePath(run, arg));
+        if (type == null || hasError(type)) return false;
+      }
+      for (VariableElement p : constructor.getParameters()) if (hasError(p.asType())) return false;
+      // With a file left out, only a class with no other constructor is sure to run this one.
+      return leftOut == null || constructor.getEnclosingElement().getEnclosedElements().stream().filter(e -> e.getKind() == ElementKind.CONSTRUCTOR).count() == 1;
     }
 
     /** The class an anonymous class extends, or for one of an interface, that interface; null when javac names neither. */
@@ -1517,7 +1619,8 @@ public final class javac_links {
       CompilationUnitTree cu = at.getCompilationUnit();
       long start = sp.getStartPosition(cu, at.getLeaf()), end = sp.getEndPosition(cu, at.getLeaf());
       if (start < 0 || end < 0) return null;
-      String name = target.getSimpleName().toString();
+      // A constructor has its class's name in the graph, as in the code.
+      String name = (target.getKind() == ElementKind.CONSTRUCTOR ? target.getEnclosingElement() : target).getSimpleName().toString();
       return "{\"file\":" + quote(relative(root, cu.getSourceFile())) + ",\"name\":" + quote(name) + ",\"start\":" + cu.getLineMap().getLineNumber(start) + ",\"end\":" + cu.getLineMap().getLineNumber(Math.max(start, end - 1)) + "}";
     }
 
@@ -1587,6 +1690,13 @@ public final class javac_links {
       default:
         return false;
     }
+  }
+
+  /** The name a type is written with, less its annotations and type arguments. */
+  static Tree typeName(Tree type) {
+    while (type instanceof ParameterizedTypeTree || type instanceof AnnotatedTypeTree)
+      type = type instanceof ParameterizedTypeTree ? ((ParameterizedTypeTree) type).getType() : ((AnnotatedTypeTree) type).getUnderlyingType();
+    return type;
   }
 
   /** Whether `name` is the whole identifier written at `at`. */

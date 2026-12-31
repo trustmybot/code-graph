@@ -122,6 +122,11 @@ const NO_VALUE_HOLDERS: &[&str] = &[
 /// type a type declaration names above its own (`uses_type`, marked as a heritage clause's).
 const FIELD_READ: &str = "reads_field";
 const VALUE_REFERENCE: &str = "references";
+/// The hint of a constructor's run that no call is written for: an enum constant's, or the `super()` a
+/// constructor or a class leaves out. The build keeps one only where the language's tool answers it.
+pub const IMPLICIT_RUN: &str = "<implicit>";
+/// The hint of `Type::new`, a reference to a constructor of the type.
+pub const CONSTRUCTOR_REFERENCE: &str = "<new>";
 
 /// The extraction of a Java file, as `extractFile` gives it for the `java` module.
 pub fn extract_java(rel_path: &str, text: &str) -> Result<Extraction, String> {
@@ -139,6 +144,7 @@ pub fn extract_java(rel_path: &str, text: &str) -> Result<Extraction, String> {
         fields: HashMap::new(),
         field_nodes: HashMap::new(),
         pending: Vec::new(),
+        implicit_runs: Vec::new(),
         uses: Vec::new(),
         type_uses: Vec::new(),
     };
@@ -277,6 +283,22 @@ fn qualified_type_name(t: Node<'_>, src: &Source16) -> Option<Vec<String>> {
 fn superclass_of(decl: Node<'_>) -> Option<Node<'_>> {
     decl.child_by_field_name("superclass")
         .and_then(|s| named(s).first().copied())
+}
+
+/// Whether a class writes a constructor.
+fn writes_a_constructor(class: Node<'_>) -> bool {
+    body_members(class)
+        .iter()
+        .any(|m| CONSTRUCTORS.contains(&m.kind()))
+}
+
+/// Whether a constructor writes the `this(…)` or `super(…)` it runs first (8.8.7).
+fn writes_its_first_run(constructor: Node<'_>) -> bool {
+    constructor.child_by_field_name("body").is_some_and(|body| {
+        named(body)
+            .iter()
+            .any(|c| c.kind() == "explicit_constructor_invocation")
+    })
 }
 
 /// The simple names an expression or a type before a `.` or a `::` is written by, `Outer` and `Inner`
@@ -623,6 +645,8 @@ struct Java<'a, 't> {
     field_nodes: HashMap<usize, Node<'t>>,
     /// The calls, each with the node it belongs to and the innermost type around it.
     pending: Vec<(Node<'t>, usize, Option<usize>)>,
+    /// The runs of a constructor that no call is written for.
+    implicit_runs: Vec<ExtractedEdge>,
     /// The names read as values, the member accesses and the method references, each as a call is.
     uses: Vec<(Node<'t>, usize, Option<usize>)>,
     /// The uses of a type, each as a call is.
@@ -793,6 +817,10 @@ impl<'a, 't> Java<'a, 't> {
                 if CLASS_KINDS.contains(&decl_kind) {
                     self.out.symbol_mut(symbol).makes_objects = Some(1);
                 }
+                // A class with no constructor has one that runs its superclass's (8.8.9).
+                if decl_kind == "class" && !writes_a_constructor(node) {
+                    self.runs_its_superclass(node, node, symbol);
+                }
                 self.decls.push(TypeDecl {
                     node,
                     kind: Some(decl_kind),
@@ -855,6 +883,11 @@ impl<'a, 't> Java<'a, 't> {
                 // A constructor and a record's compact constructor are what a creation of their class runs (15.9.4).
                 if holder.is_some() && CONSTRUCTORS.contains(&node.kind()) {
                     self.out.symbol_mut(symbol).constructs = Some(1);
+                    if let Place::Member(class) = place
+                        && !writes_its_first_run(node)
+                    {
+                        self.runs_its_superclass(class, node, symbol);
+                    }
                 }
                 self.callables.insert(node.id(), symbol);
                 (inner, inner_container, inner_owner) = (symbol, symbol, symbol);
@@ -897,6 +930,13 @@ impl<'a, 't> Java<'a, 't> {
                 .filter(|e| e.kind() == "enum_declaration");
             if let (Some(name), Some(enum_decl)) = (name, enum_decl) {
                 self.field_of(&name, node, Some(enum_decl), container, true, true);
+                // It is made by a constructor of its enum (8.9.1).
+                if let Some(own) = enum_decl
+                    .child_by_field_name("name")
+                    .filter(|_| writes_a_constructor(enum_decl))
+                {
+                    self.implicit_run(self.text(own), node, scope);
+                }
             }
         } else if node.kind() == "lambda_expression" {
             // A lambda (15.27) is a function with no name, owned by the nearest named node.
@@ -941,6 +981,31 @@ impl<'a, 't> Java<'a, 't> {
             let in_type = if around { type_decl } else { inner_type };
             self.visit(c, inner, inner_container, inner_owner, in_type);
         }
+    }
+
+    /// Keeps that `decl`, the class `class` or a constructor of it, runs a constructor of the
+    /// superclass that `class` names, with no `super(…)` written (8.8.7, 8.8.9).
+    fn runs_its_superclass(&mut self, class: Node<'t>, decl: Node<'t>, symbol: usize) {
+        let name = superclass_of(class).and_then(|s| qualified_type_name(s, self.src));
+        if let Some(name) = name.and_then(|mut names| names.pop()) {
+            self.implicit_run(name, decl, symbol);
+        }
+    }
+
+    /// Keeps that the declaration `decl`, in `symbol`, runs a constructor of the class named `class`
+    /// that no call is written for: which one, the language's tool alone says, asked by the
+    /// declaration's start.
+    fn implicit_run(&mut self, class: String, decl: Node<'t>, symbol: usize) {
+        self.implicit_runs.push(ExtractedEdge {
+            src: symbol,
+            kind: VALUE_REFERENCE.to_string(),
+            dst_name: class,
+            line: start_line(decl.child_by_field_name("name").unwrap_or(decl)),
+            hint: Some(IMPLICIT_RUN.to_string()),
+            bound: Some("value".to_string()),
+            pos: Some(start(decl)),
+            ..Default::default()
+        });
     }
 
     /// The edges of the calls the first pass found, each with what the rules prove of it.
@@ -1047,6 +1112,9 @@ impl<'a, 't> Java<'a, 't> {
         let named = lookup.type_uses();
         let facts = lookup.facts(root);
         for edge in edges.into_iter().chain(reads).chain(above).chain(named) {
+            self.out.push_edge(edge);
+        }
+        for edge in std::mem::take(&mut self.implicit_runs) {
             self.out.push_edge(edge);
         }
         for (symbol, facts) in facts {
@@ -1951,11 +2019,13 @@ impl<'t> Lookup<'_, '_, 't> {
                 })
             }
             _ => {
-                // `Type::new` names a constructor: its last child is no identifier.
                 let object = node.child(0)?;
-                let name = node
-                    .child(node.child_count().checked_sub(1)?)
-                    .filter(|n| n.kind() == "identifier" && n.id() != object.id())?;
+                let last = node.child(node.child_count().checked_sub(1)?)?;
+                if last.kind() == "new" {
+                    return self.constructor_named(object);
+                }
+                let name =
+                    Some(last).filter(|n| n.kind() == "identifier" && n.id() != object.id())?;
                 let method = self.text(name);
                 let (mark, elsewhere) = if object.kind() == "this" {
                     (self.method_named(&method, from, true), None)
@@ -1974,6 +2044,29 @@ impl<'t> Lookup<'_, '_, 't> {
                 })
             }
         }
+    }
+
+    /// What `Type::new` reads (15.13): a constructor of the class it names, which the language's tool
+    /// alone tells apart from its overloads. An array's, `int[]::new`, is none.
+    fn constructor_named(&self, object: Node<'t>) -> Option<ValueUse<'t>> {
+        let written = if object.kind() == "generic_type" {
+            named(object).first().copied()?
+        } else {
+            object
+        };
+        names_written(written, self.java.src)?;
+        let name = match written.kind() {
+            "field_access" => written.child_by_field_name("field")?,
+            "scoped_type_identifier" => named(written).last().copied()?,
+            _ => written,
+        };
+        Some(ValueUse {
+            kind: VALUE_REFERENCE,
+            name,
+            hint: Some(CONSTRUCTOR_REFERENCE.to_string()),
+            target: None,
+            elsewhere: None,
+        })
     }
 
     /// A found type with its declaration's index read as its symbol, for a call's target.
@@ -2127,10 +2220,28 @@ mod tests {
                 "A.f references A.run",
                 "A.f references B.made",
                 "A.f references ?get",
+                "A.f references ?A",
                 "A.f references ?twice",
                 "A.f references ?get",
             ]
         );
+    }
+
+    #[test]
+    fn a_constructors_run_no_call_is_written_for_is_kept_for_the_tool() {
+        let text = "class A extends far.B<String> {\n  A() {}\n  A(int n) { this(); }\n  A(long n) { super(n); }\n}\n@Deprecated class C extends A {}\nclass D { D() {} }\nenum E { ONE, TWO(2); E(int... n) {} }\nenum F { ONE }\n";
+        let found = extract_java("A.java", text).expect("an extraction");
+        let runs: Vec<String> = found
+            .edges
+            .iter()
+            .filter(|e| e.hint.as_deref() == Some(IMPLICIT_RUN))
+            .map(|e| {
+                let from = &found.symbols[e.src].qualified_name;
+                let at = &text[e.pos.expect("a position")..];
+                format!("{from} {} {}", e.dst_name, &at[..3])
+            })
+            .collect();
+        assert_eq!(runs, ["A.A B A()", "C A @De", "E E ONE", "E E TWO"]);
     }
 
     #[test]

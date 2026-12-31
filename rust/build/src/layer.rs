@@ -23,6 +23,7 @@ use code_graph_extract::contract::{
     ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem, UnfinishedPath,
     WHOLE_READ, labels,
 };
+use code_graph_extract::java::{CONSTRUCTOR_REFERENCE, IMPLICIT_RUN};
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
@@ -1207,6 +1208,14 @@ fn apply_layer(
             };
             let unproven = match answer {
                 Some(answer) => matches!(answer, ToolAnswer::Unresolved { .. }),
+                // By name nothing says which constructor runs.
+                None if matches!(
+                    edge.hint.as_deref(),
+                    Some(IMPLICIT_RUN | CONSTRUCTOR_REFERENCE)
+                ) =>
+                {
+                    false
+                }
                 None => {
                     let called = ExtractedEdge {
                         kind: "calls".to_string(),
