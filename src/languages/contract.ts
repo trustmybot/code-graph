@@ -744,7 +744,7 @@ export type MadeNode =
 
 // A tool that runs may still tell the reader something its answers rest on, such as a setting of
 // the repo it could not follow: `note` adds it to the answer's freshness, as a part of the layer's
-// note the user can act on (NoteKind "actionable" in build.ts), which `code-graph doctor` warns of.
+// note the user can act on (NoteKind "actionable" in build.ts).
 // `readFrom` names the places it read the repo's installed packages from, which
 // LanguageTool.builtWith reads again.
 // `made` gives the nodes it found that the parser cannot (MadeNode), which the type-based layer holds.

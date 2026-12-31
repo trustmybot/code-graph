@@ -1,7 +1,7 @@
 // The release rules release.yml enforces (docs/RELEASE.md, "What a stable release must hold").
 // Ported from trustmybot/tmb's scripts/release-rules.ts; code-graph ships its builds as assets of
 // GitHub releases on its own repo, not on a separate releases repo, and publishes nothing to npm.
-// A dev prerelease's tag vX.Y.Z-dev.<n>[.gh<PR>] is neither shape below, so every rule ignores it.
+// A dev prerelease's tag, vX.Y.Z-dev.<n>[.gh<PR>] or vX.Y.Z-rc.N.dev.<n>[.gh<PR>], is neither shape below, so every rule ignores it.
 //   bun scripts/release-rules.ts channel <tag>
 //       prints `version=X.Y.Z[-rc.N]` and `channel=rc|stable` for $GITHUB_OUTPUT, and fails on a
 //       tag that is neither vX.Y.Z nor vX.Y.Z-rc.N

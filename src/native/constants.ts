@@ -7,9 +7,9 @@ import packageJson from "../../package.json" with { type: "json" };
 export const TESTS_AREA = "tests";
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
 export const EXTRACTOR_VERSION = 165;
-/** Why a minified bundle has no symbols: by design, so the doctor does not count it as a problem. */
+/** Why a minified bundle has no symbols: by design, so it is no problem to report. */
 export const MINIFIED = "minified; not parsed";
-/** Why a file over MAX_PARSE_BYTES has no symbols: by design, so the doctor does not count it as a problem. */
+/** Why a file over MAX_PARSE_BYTES has no symbols: by design, so it is no problem to report. */
 export const TOO_LARGE = "larger than 1000000 bytes; not parsed";
 /** Why a file nested deeper than MAX_DEPTH (rust/extract/src/depth.rs) has no symbols: it is left out on purpose, and the layer's note says why. */
 export const TOO_DEEP = "nested deeper than 1000 levels; not parsed";

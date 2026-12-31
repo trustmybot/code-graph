@@ -66,13 +66,17 @@ A class's lines start at its first decorator, as a function's do. Its place is t
 written in (PLACES): the file, directly or in a block such as an `if` or a `try`; a class body; or
 a function's body.
 
-Run with `python3 -I`, so nothing from the current folder is imported.
+Run with `python3 -I`, so nothing from the current folder is imported. It refuses to run below Python
+3.12, whose parser is the first to place a call inside an f-string where it is written (PEP 701).
 """
 
 import ast
 import json
 import re
 import sys
+
+if sys.version_info < (3, 12):
+    sys.exit("the Python benchmark needs Python 3.12 or later, but this is Python %d.%d: put a newer python3 first on PATH" % sys.version_info[:2])
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = FUNCTIONS + (ast.ClassDef, ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)

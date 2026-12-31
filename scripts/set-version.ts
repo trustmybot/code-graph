@@ -10,7 +10,7 @@ import { PLATFORM_PACKAGE_PREFIX, PLATFORM_TARGETS } from "../src/native/platfor
 /** This repo's root folder. */
 const ROOT = path.resolve(import.meta.dir, "..");
 
-/** A SemVer 2.0.0 version, with an optional prerelease and build: 1.2.3, 1.2.3-dev.4.gh5, 1.2.3-rc.1. */
+/** A SemVer 2.0.0 version, with an optional prerelease and build: 1.2.3, 1.2.3-dev.4.gh5, 1.2.3-rc.1, 1.2.3-rc.1.dev.4.gh5. */
 export const SEMVER = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
 type Manifest = { name: string; version: string; optionalDependencies?: Record<string, string> };

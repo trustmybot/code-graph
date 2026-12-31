@@ -23,7 +23,7 @@ flowchart TD
 
 | Channel | Version | Made by | On GitHub | Install |
 |---|---|---|---|---|
-| dev | `X.Y.Z-dev.<n>.gh<PR>` | a push to `dev` (`dev-release.yml`) | a prerelease tagged `vX.Y.Z-dev.<n>.gh<PR>`, never marked latest | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0-dev.7.gh41/trustmybot-code-graph-0.2.0-dev.7.gh41.tgz` |
+| dev | `X.Y.Z-dev.<n>.gh<PR>`; after an rc of `X.Y.Z`, `X.Y.Z-rc.N.dev.<n>.gh<PR>` | a push to `dev` (`dev-release.yml`) | a prerelease tagged `v<version>`, never marked latest | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0-dev.7.gh41/trustmybot-code-graph-0.2.0-dev.7.gh41.tgz` |
 | rc | `X.Y.Z-rc.N` | a pushed tag `vX.Y.Z-rc.N` (`release.yml`) | a prerelease, never marked latest | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0-rc.1/trustmybot-code-graph-0.2.0-rc.1.tgz` |
 | stable | `X.Y.Z` | a pushed tag `vX.Y.Z` (`release.yml`) | a release, marked latest only when it is the highest version | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0/trustmybot-code-graph-0.2.0.tgz` |
 
@@ -86,17 +86,22 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 | Part | Means |
 |---|---|
 | `X.Y.Z` | The version in `package.json`. |
-| `<n>` | The count of first-parent commits on `dev` since the highest stable `vX.Y.Z` tag: one per merged pull request. rc and dev tags do not count. `n` orders builds. |
+| `rc.N` | The highest rc of `X.Y.Z` in the commit's history. Before the first one the version is `X.Y.Z-dev.<n>.gh<PR>`. |
+| `<n>` | The count of first-parent commits on `dev` since the highest stable `vX.Y.Z` tag in the commit's history: one per merged pull request. rc and dev tags do not restart it. When a stable tag set on an earlier commit would count a build lower than the last one of the same `X.Y.Z` or `X.Y.Z-rc.N`, `n` is one more than that build's. `n` orders builds. |
 | `gh<PR>` | The pull request whose merge produced the build, read from the commit subject. It is a label, not an order. |
 
-- **Example.** `0.2.0-dev.7.gh41` is the seventh merge to `dev` since the last stable tag, and pull request 41 produced it. It is valid SemVer and sorts below `0.2.0`. Its prerelease is tagged `v0.2.0-dev.7.gh41`.
+**By SemVer, a dev build sorts above every release in its commit's history and below the next one.** Only tags in that history count, not every tag of the repo.
+
+- **Example 1.** `0.2.0-dev.7.gh41` is the seventh merge to `dev` since the last stable tag, and pull request 41 produced it. No rc of `0.2.0` exists yet. Its prerelease is tagged `v0.2.0-dev.7.gh41`.
+- **Example 2.** `v0.2.0-rc.1` is tagged on that commit, and pull request 42 is merged next. Its build is `0.2.0-rc.1.dev.8.gh42`. The order is `0.2.0-dev.7.gh41`, `0.2.0-rc.1`, `0.2.0-rc.1.dev.8.gh42`, `0.2.0-rc.2`, `0.2.0`.
+- **Edge case.** `v0.2.0` is released and `package.json` still says `0.2.0`, or the history holds any release of a higher version. No build of `0.2.0` could sort above it, so the run fails and releases nothing: `package.json is at 0.2.0 but v0.2.0 is already released: move package.json to the next version`. Do that through a pull request.
 - **Edge case.** A commit subject names no pull request. The build omits `.gh<PR>`.
-- **Edge case.** The workflow's own token creates the dev tag, through `gh release create --target`, and GitHub starts no workflow from an event that token made, so a dev tag starts no `release.yml` run. Were one started, `release-rules.ts channel` would refuse the tag, which is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`; `release-rules.ts` and `dev-version.ts` ignore dev tags everywhere else too.
+- **Edge case.** The workflow's own token creates the dev tag, through `gh release create --target`, and GitHub starts no workflow from an event that token made, so a dev tag starts no `release.yml` run. `release.yml` leaves out tags of both dev forms too, so one pushed by hand starts none either. In a run, `release-rules.ts channel` would refuse the tag, which is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`; `release-rules.ts` and `dev-version.ts` ignore dev tags everywhere else too.
 - **Edge case.** A run for a version whose prerelease already exists fails at `gh release create`: a released version is never replaced.
 
 ## 3. Tags: `vX.Y.Z-rc.N` and `vX.Y.Z`
 
-**`release.yml` runs on every pushed tag. The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had. A tag runs no check: it inherits the result and the packages of the run by hand that passed on its commit. Started by hand, `release.yml` runs every check and build and releases nothing.**
+**`release.yml` runs on every pushed tag but a dev build's (section 2). The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had. A tag runs no check: it inherits the result and the packages of the run by hand that passed on its commit. Started by hand, `release.yml` runs every check and build and releases nothing.**
 
 | Job | Runs on | What it does |
 |---|---|---|
@@ -220,7 +225,7 @@ Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseU
 
 ## 4. Cut an rc, then stable
 
-**There is no rc branch: an rc is the tag `vX.Y.Z-rc.N` on a `dev` commit, and stable is the tag `vX.Y.Z` on a released rc's commit.** Before the first rc of a version, set `package.json`'s `version` to `X.Y.Z` on `dev` through a pull request, so dev builds carry the version being prepared.
+**There is no rc branch: an rc is the tag `vX.Y.Z-rc.N` on a `dev` commit, and stable is the tag `vX.Y.Z` on a released rc's commit.** Before the first rc of a version, set `package.json`'s `version` to `X.Y.Z` on `dev` through a pull request, so dev builds carry the version being prepared. After a stable release, dev builds fail until it names a later version (section 2).
 
 **Before an rc tag, run the release checks by hand on `dev`, wait for them to pass, and tag the commit they ran on, not a later one.** The tag is refused when no run passed on its commit (section 3).
 

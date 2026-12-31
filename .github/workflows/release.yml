@@ -5,7 +5,7 @@ name: release
 # only when an rc of the same version was released from the same commit. Either holds the `npm pack`
 # tarballs of the six platform packages and of the main package, an archive of each platform
 # package, install.sh, install.ps1, and SHA256SUMS over them.
-# Any other tag fails. Nothing is released on a merge; only a pushed tag releases. The version
+# A dev build's tag, vX.Y.Z-dev.<n> or vX.Y.Z-rc.N.dev.<n>, starts nothing; any other tag fails. Nothing is released on a merge; only a pushed tag releases. The version
 # comes from the tag alone. Nothing goes to npm, so no npm account or token is needed. Ported from
 # trustmybot/tmb's release.yml.
 #
@@ -18,7 +18,8 @@ name: release
 
 on:
   push:
-    tags: ["**"]
+    # The last pattern that matches a tag decides.
+    tags: ["**", "!v*-dev.*", "!v*-rc.*.dev.*"]
   workflow_dispatch:
 
 # Two pushes of one tag wait for each other. A run by hand on the tag's ref releases nothing, so it has

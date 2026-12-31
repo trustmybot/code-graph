@@ -67,12 +67,13 @@ describe("the table", () => {
   });
 
   test("a new extractor version picks each test whose saved answers hold it", () => {
-    // Held under the version's own name, or as the column of a stored row.
-    const holds = new RegExp(`"EXTRACTOR_VERSION": |\\|${EXTRACTOR_VERSION}\\|`);
-    const folder = path.join(ROOT, "tests", "fixtures", "expected", "unit", "native");
-    const saved = readdirSync(folder).filter((file) => holds.test(readFileSync(path.join(folder, file), "utf8")));
-    const holders = saved.map((file) => unit(`native/${path.basename(file, ".json")}`));
-    expect(holders).toContain(unit("native/cli-parity"));
+    // Held under the version's own name, or as the column of a stored row, written in either form.
+    const holds = new RegExp(`"EXTRACTOR_VERSION": |\\|${EXTRACTOR_VERSION}\\||"extractor": ?${EXTRACTOR_VERSION}\\b`);
+    const folder = path.join(ROOT, "tests", "fixtures", "expected");
+    const saved = readdirSync(folder, { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".json") && holds.test(readFileSync(path.join(folder, file), "utf8")));
+    const holders = saved.map((file) => `tests/${file.split(path.sep).join("/").replace(/\.json$/, ".test.ts")}`);
+    // The holders known today, so a form this no longer reads shows.
+    expect(holders).toEqual(expect.arrayContaining(["native/build", "native/build-types", "native/cli-parity"].map(unit)));
     for (const file of ["rust/read/src/layer.rs", "src/native/constants.ts"]) {
       expect(readFileSync(path.join(ROOT, file), "utf8")).toMatch(new RegExp(`const EXTRACTOR_VERSION.* = ${EXTRACTOR_VERSION};`));
       expect([...select([file], ROOT).tests.keys()], file).toEqual(expect.arrayContaining(holders));
@@ -100,6 +101,17 @@ describe("the table", () => {
     expect(needs("code-graph-build")).toEqual(["python"]);
     expect(needs("code-graph-read")).toEqual([]);
   });
+});
+
+test("the Python benchmark's ground truth refuses a Python below 3.12, by a plain message", () => {
+  const script = path.join(ROOT, "tests", "benchmark", "python_ground_truth.py");
+  const as = (minor: number) => {
+    const code = `import runpy, sys; sys.version_info = (3, ${minor}, 0, "final", 0); runpy.run_path(sys.argv[1])`;
+    const run = spawnSync("python3", ["-I", "-c", code, script], { input: '{"files": {}}', encoding: "utf8" });
+    return { status: run.status, out: run.stdout, err: run.stderr };
+  };
+  expect(as(11)).toEqual({ status: 1, out: "", err: "the Python benchmark needs Python 3.12 or later, but this is Python 3.11: put a newer python3 first on PATH\n" });
+  expect(as(12)).toEqual({ status: 0, out: '{"version": "3.12.0", "files": {}}', err: "" });
 });
 
 describe("the shards", () => {
