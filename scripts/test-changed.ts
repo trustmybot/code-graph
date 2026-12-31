@@ -59,6 +59,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity", "cli/diff-interrupt"],
   "rust/cli/src/old_names": ["old-names"],
   "rust/cli/src/repo": ["cli/cli", "native/cli-parity", "cli/checkout-layers"],
+  "rust/cli/src/version": ["native/packaging", "native/mcp-parity"],
   "rust/cli/src/tools.json": ["mcp/server", ...SAVED_TOOL_LIST],
 
   "rust/core": ["package-switch", "native/graph-session", "native/host-database", "native/layer-reads", "native/rest-tooling"],

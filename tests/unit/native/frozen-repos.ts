@@ -2,14 +2,18 @@
 // placeholders, so an answer frozen from the deleted TypeScript (tests/lib/frozen.ts) compares on any
 // run: each repo's path, the commits of its history, the times a graph was built and the ids (ULIDs)
 // of its areas and concepts; and the version an MCP server names, which moves with each release.
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import pkg from "../../../package.json" with { type: "json" };
 import type { Repos } from "./cli-binary.ts";
+import { ROOT } from "./parity.ts";
 
 const REPO_NAMES = ["shop", "plain", "bare", "behind"] as const;
 
-/** The MCP server's name and version as `initialize` answers them; the version is package.json's. */
-export const SERVER_INFO = `"serverInfo":{"name":"code-graph","version":"${pkg.version}"}`;
+/** The version of the binary's crate, which a local build reports: no platform package.json is beside it. */
+export const CRATE_VERSION = /^version = "(.+)"$/m.exec(readFileSync(path.join(ROOT, "rust", "cli", "Cargo.toml"), "utf8"))![1]!;
+
+/** The name and version a local build's MCP server answers `initialize` with. */
+export const SERVER_INFO = `"serverInfo":{"name":"code-graph","version":"${CRATE_VERSION}"}`;
 
 /** Every commit of the repo's history, newest first; none in a repo with no commit. */
 function commitsOf(repo: string): string[] {
@@ -19,7 +23,7 @@ function commitsOf(repo: string): string[] {
 
 /** Returns `text` with each repo's path set to `<name>`, each commit, whole or cut to 7 or more characters, to `<commit>`, each ISO time to `<time>`, each ULID to `<id>` and the version in SERVER_INFO to `<version>`. */
 export function neutral(text: string, repos: Repos): string {
-  let out = text.replace(SERVER_INFO, SERVER_INFO.replace(pkg.version, "<version>"));
+  let out = text.replace(SERVER_INFO, SERVER_INFO.replace(CRATE_VERSION, "<version>"));
   // A repo's path, then the same path from the working folder, longest first so no path is cut by another.
   const paths = REPO_NAMES.flatMap((name) => [
     [repos[name], `<${name}>`],

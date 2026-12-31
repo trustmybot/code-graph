@@ -141,7 +141,7 @@ elif [ "$dev" -eq 1 ]; then
   [ -n "$tag" ] || die "$REPO has no dev prerelease yet; give a version with --version X"
 else
   if ! fetch "$api_url/releases/latest" "$tmp/latest.json"; then
-    die "found no stable release of code-graph at $api_url/releases/latest; until the first one, install the newest dev build with --dev, or a release with --version X"
+    die "found no stable release of code-graph at $api_url/releases/latest; install the newest dev build with --dev, or a release with --version X"
   fi
   tag="$(tag_of "$tmp/latest.json")"
   [ -n "$tag" ] || die "the latest release at $api_url/releases/latest names no tag; install with --dev or --version X instead"

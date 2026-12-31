@@ -19,6 +19,7 @@ use crate::concept_list;
 use crate::diff::{DIFF_FORMS, DiffForm, Revision, diff_form, diff_json};
 use crate::old_names::with_new_names;
 use crate::repo::{self, GraphRead, OnDamage, Source};
+use crate::version;
 use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
 use code_graph_read::{
@@ -33,9 +34,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, LazyLock, Mutex};
 
-/// The server's name and version: the package's.
+/// The server's name: the package's.
 pub const SERVER_NAME: &str = "code-graph";
-pub const SERVER_VERSION: &str = "0.2.0";
 
 /// The protocol versions the TypeScript SDK speaks, newest first: an `initialize` asking for
 /// another is answered with the newest.
@@ -854,7 +854,7 @@ fn respond(
             Ok(json!({
                 "protocolVersion": asked,
                 "capabilities": { "tools": { "listChanged": false } },
-                "serverInfo": { "name": SERVER_NAME, "version": SERVER_VERSION },
+                "serverInfo": { "name": SERVER_NAME, "version": version::version() },
             }))
         }
         "ping" => Ok(json!({})),
