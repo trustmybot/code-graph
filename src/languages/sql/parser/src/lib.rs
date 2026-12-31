@@ -30,6 +30,10 @@
 //!   make the node. The same head is the one thing that makes a statement a routine for the split.
 //! - A line holding only `/` (Oracle's) or `GO` (SQL Server's batch separator) ends a statement and
 //!   is none itself; in a text that has such lines, code that runs in the store runs to the next one.
+//! - A line `DELIMITER //` is a command of MySQL's client, no statement: from there to the next one,
+//!   each `//` ends a statement, and code that runs in the store runs to it.
+//! - A procedure no dialect parses is read again with a `;` after its body, and without SQL Server's
+//!   parameters and options, which may stand without parentheses and name no table.
 //! - A read statement that states a table's shape says it (`shape`), from the parsed statement alone:
 //!   a `CREATE TABLE` with a column list gives the table's columns, in order, each with its type as
 //!   the dialect prints it, its NOT NULL and its part in the primary key, and its foreign keys; an
@@ -39,7 +43,7 @@
 //!   that parses the statement gives the same one; a disagreement drops the shape alone.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::{ControlFlow, Range};
 
 use sqlparser::ast::{
@@ -842,15 +846,44 @@ fn line_starts(text: &str) -> Vec<usize> {
     starts
 }
 
-fn offset(text: &str, starts: &[usize], line: u64, column: u64) -> usize {
-    let Some(&start) = starts.get((line as usize).saturating_sub(1)) else {
-        return text.len();
-    };
-    text[start..]
-        .char_indices()
-        .nth((column as usize).saturating_sub(1))
-        .map(|(i, _)| start + i)
-        .unwrap_or(text.len())
+/// Turns the tokenizer's lines and columns, which count characters, into byte offsets. It goes on
+/// from the last place asked for, so the places of a line asked for in order take one walk of it.
+struct ByteOffsets<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+    line: u64,
+    column: u64,
+    byte: usize,
+}
+
+impl<'a> ByteOffsets<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            starts: line_starts(text),
+            line: 1,
+            column: 1,
+            byte: 0,
+        }
+    }
+
+    fn at(&mut self, place: Location) -> usize {
+        if place.line != self.line || place.column < self.column {
+            let Some(&start) = self.starts.get((place.line as usize).saturating_sub(1)) else {
+                return self.text.len();
+            };
+            (self.line, self.column, self.byte) = (place.line, 1, start);
+        }
+        let ahead = place.column.saturating_sub(self.column) as usize;
+        let walked: usize = self.text[self.byte..]
+            .chars()
+            .take(ahead)
+            .map(char::len_utf8)
+            .sum();
+        self.byte += walked;
+        self.column = self.column.max(place.column);
+        self.byte
+    }
 }
 
 /// The words after `BEGIN` that start a transaction, not a block.
@@ -885,7 +918,12 @@ fn closes_uncounted(tokens: &[&TokenWithSpan], i: usize) -> bool {
 /// The words after an `IS` or `AS` in a routine's head that start no declaration: a body of one
 /// statement (SQL Server's `AS SELECT ...`), a body in another language, `EXECUTE AS`'s principal,
 /// and an `IS NULL` test.
-const NO_DECLARATION: [&str; 26] = [
+const NO_DECLARATION: [&str; 31] = [
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "GRANT",
+    "REVOKE",
     "SELECT",
     "INSERT",
     "UPDATE",
@@ -915,12 +953,17 @@ const NO_DECLARATION: [&str; 26] = [
 ];
 
 /// Whether the `IS` or `AS` before `i` opens a declaration section, as Oracle's PL/SQL writes a
-/// routine (`IS v NUMBER; BEGIN ... END;`): a name and a type, two words, whose first starts no
-/// statement. Its `;` ends no statement; the `BEGIN` after it continues the same block.
+/// function or a procedure (`IS v NUMBER; BEGIN ... END;`): a name and a type, two words that start
+/// no statement, as `ROLLBACK TRANSACTION` does. A trigger has none: Oracle's opens with `DECLARE`. Its `;` ends no statement; the `BEGIN` after it continues the same block.
 fn opens_declarations(tokens: &[&TokenWithSpan], i: usize) -> bool {
     let at = |j: usize| tokens.get(j).map(|t| &t.token);
     let named = matches!(at(i), Some(Token::Word(w)) if w.quote_style.is_none() && w.keyword != Keyword::BEGIN && w.keyword != Keyword::NULL);
-    named && !is_text(at(i), &NO_DECLARATION) && matches!(at(i + 1), Some(Token::Word(_)))
+    let transaction =
+        is_text(at(i), &["COMMIT", "ROLLBACK", "SAVE"]) && is_word(at(i + 1), &TRANSACTION_WORDS);
+    named
+        && !transaction
+        && !is_text(at(i), &NO_DECLARATION)
+        && matches!(at(i + 1), Some(Token::Word(_)))
 }
 
 /// Whether the token at `i` is a line of its own that separates statements: Oracle's `/` or SQL
@@ -948,10 +991,149 @@ fn blank_data(text: &mut Cow<'_, str>, data: Range<usize>) {
     text.to_mut().replace_range(data, &blank);
 }
 
+/// The command of MySQL's client that names what ends each statement after it.
+const DELIMITER: &str = "DELIMITER";
+
+/// A text as MySQL's client reads its `DELIMITER` commands.
+struct Delimited {
+    /// The text with each command blanked, and each delimiter it names written as a `;` and spaces,
+    /// so no offset moves.
+    text: String,
+    /// Where those delimiters are.
+    ends: HashSet<usize>,
+    /// The parts of the text a delimiter other than `;` holds in, in order.
+    parts: Vec<Range<usize>>,
+}
+
+impl Delimited {
+    fn holds(&self, at: usize) -> bool {
+        let i = self.parts.partition_point(|part| part.end <= at);
+        self.parts.get(i).is_some_and(|part| part.contains(&at))
+    }
+}
+
+/// The delimiter the line `line` sets, when it is a `DELIMITER` command: its first word.
+fn delimiter_command(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    let word = line.get(..DELIMITER.len())?;
+    let rest = &line[DELIMITER.len()..];
+    if !word.eq_ignore_ascii_case(DELIMITER) || !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    rest.split_whitespace()
+        .next()
+        .filter(|d| d.is_ascii() && !d.contains(['\\', '\'', '"', '`']))
+}
+
+/// Where the string, quoted name or comment that starts at `at` ends, as MySQL writes them; None
+/// when none starts there. The flag says whether it is part of a statement, as a comment is not.
+fn mysql_quoted(bytes: &[u8], at: usize) -> Option<(usize, bool)> {
+    let find = |from: usize, end: &[u8]| {
+        bytes[from..]
+            .windows(end.len())
+            .position(|w| w == end)
+            .map_or(bytes.len(), |i| from + i + end.len())
+    };
+    let rest = &bytes[at..];
+    match rest[0] {
+        quote @ (b'\'' | b'"' | b'`') => {
+            let mut i = at + 1;
+            while i < bytes.len() && bytes[i] != quote {
+                i += 1 + usize::from(bytes[i] == b'\\' && quote != b'`');
+            }
+            Some(((i + 1).min(bytes.len()), true))
+        }
+        b'#' => Some((find(at, b"\n"), false)),
+        b'-' if rest.starts_with(b"--") && rest.get(2).is_none_or(u8::is_ascii_whitespace) => {
+            Some((find(at, b"\n"), false))
+        }
+        b'/' if rest.starts_with(b"/*") => Some((find(at + 2, b"*/"), false)),
+        _ => None,
+    }
+}
+
+/// `text` as MySQL's client reads its `DELIMITER` commands, each a line of its own where no
+/// statement is open; None for a text with none.
+fn delimited(text: &str) -> Option<Delimited> {
+    if !text.lines().any(|line| delimiter_command(line).is_some()) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = bytes.to_vec();
+    let mut ends = HashSet::new();
+    let mut parts: Vec<Range<usize>> = Vec::new();
+    let mut found = false;
+    let mut delimiter = ";";
+    // Where the part `delimiter` holds in starts, whether a statement is open, and whether a line starts.
+    let mut from = 0;
+    let mut open = false;
+    let mut line_start = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        if line_start && !open {
+            let end = text[i..].find('\n').map_or(text.len(), |n| i + n);
+            if let Some(next) = delimiter_command(&text[i..end]) {
+                if delimiter != ";" {
+                    parts.push(from..i);
+                }
+                found = true;
+                delimiter = next;
+                for b in out[i..end].iter_mut().filter(|b| **b != b'\r') {
+                    *b = b' ';
+                }
+                (from, i) = (end, end);
+                continue;
+            }
+        }
+        line_start = bytes[i] == b'\n';
+        if bytes[i..].starts_with(delimiter.as_bytes()) {
+            if delimiter != ";" {
+                out[i..i + delimiter.len()].fill(b' ');
+                out[i] = b';';
+                ends.insert(i);
+            }
+            open = false;
+            i += delimiter.len();
+        } else if let Some((end, quoted)) = mysql_quoted(bytes, i) {
+            open |= quoted;
+            line_start = bytes[end - 1] == b'\n';
+            i = end;
+        } else {
+            open |= !bytes[i].is_ascii_whitespace();
+            i += 1;
+            while !text.is_char_boundary(i) {
+                i += 1;
+            }
+        }
+    }
+    if delimiter != ";" {
+        parts.push(from..text.len());
+    }
+    found.then(|| Delimited {
+        text: String::from_utf8(out).expect("whole characters are written over"),
+        ends,
+        parts,
+    })
+}
+
 /// The text's statements, split at each `;` that ends one and at each separator line, whether
 /// the text is separated by such lines, `separated` when the caller gives it, else from the text,
-/// and the text the statements are read from, with each COPY's data blanked and no offset moved.
+/// and the text the statements are read from, with each COPY's data and `DELIMITER` command blanked and no offset
+/// moved.
 fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>) {
+    let Some(delimited) = delimited(text) else {
+        return split_by(text, separated, None);
+    };
+    let (pieces, separated, read) = split_by(&delimited.text, separated, Some(&delimited));
+    (pieces, separated, Cow::Owned(read.into_owned()))
+}
+
+/// `split`, `delimited` saying which delimiters MySQL's client reads in the text, when it has any.
+fn split_by<'a>(
+    text: &'a str,
+    separated: Option<bool>,
+    delimited: Option<&Delimited>,
+) -> (Vec<Piece>, bool, Cow<'a, str>) {
     let dialect = GenericDialect {};
     let tokens: Vec<TokenWithSpan> = match Tokenizer::new(&dialect, text).tokenize_with_location() {
         Ok(tokens) => tokens,
@@ -970,7 +1152,7 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
             );
         }
     };
-    let starts = line_starts(text);
+    let mut offsets = ByteOffsets::new(text);
     let mut read = Cow::Borrowed(text);
     // The tokenizer gives a COPY's data before the `;` and the rest of its line, which stand before
     // it in the text. The data is no part of a statement, and the tokens left are in the text's order.
@@ -978,8 +1160,8 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
         .iter()
         .filter(|t| matches!(t.token, Token::CopyData { .. }))
     {
-        let at = |l: Location| offset(text, &starts, l.line, l.column);
-        blank_data(&mut read, at(data.span.start)..at(data.span.end));
+        let start = offsets.at(data.span.start);
+        blank_data(&mut read, start..offsets.at(data.span.end));
     }
     let tokens: Vec<&TokenWithSpan> = tokens
         .iter()
@@ -999,18 +1181,21 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
     let mut current: Option<Piece> = None;
     // Inside code that runs in the store: whether its body has begun, how many blocks are open, how
     // many parentheses, and whether a declaration section waits for its `BEGIN`.
-    let mut routine = false;
+    let mut routine: Option<Kind> = None;
     let mut body = false;
     let mut depth = 0usize;
     let mut parens = 0usize;
     let mut declaring = false;
     for (i, t) in tokens.iter().enumerate() {
-        let at = offset(text, &starts, t.span.start.line, t.span.start.column);
-        let to = offset(text, &starts, t.span.end.line, t.span.end.column);
+        let at = offsets.at(t.span.start);
+        let to = offsets.at(t.span.end);
         let separator = separates(&tokens, i);
-        if separator
-            || (t.token == Token::SemiColon && (!routine || (!separated && (!body || depth == 0))))
-        {
+        // A delimiter that MySQL's client reads ends a statement whatever holds it, and code that runs
+        // in the store runs to it, as to a separator line.
+        let delimiter = delimited.is_some_and(|d| d.ends.contains(&at));
+        let whole = separated || delimited.is_some_and(|d| d.holds(at));
+        let ends = routine.is_none() || (!whole && (!body || depth == 0));
+        if separator || delimiter || (t.token == Token::SemiColon && ends) {
             if let Some(mut piece) = current.take() {
                 if !separator {
                     piece.end = to;
@@ -1018,7 +1203,7 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
                 }
                 pieces.push(piece);
             }
-            routine = false;
+            routine = None;
             body = false;
             depth = 0;
             parens = 0;
@@ -1027,8 +1212,8 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
         }
         // The head alone says whether a statement is code that runs in the store: a table or a
         // column named like a routine's kind makes no routine.
-        if current.is_none() && head_at(&plain[i..]).is_some() {
-            routine = true;
+        if current.is_none() {
+            routine = head_at(&plain[i..]).map(|(kind, _)| kind);
         }
         let piece = current.get_or_insert(Piece {
             start: at,
@@ -1046,7 +1231,7 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
             _ => {}
         }
         let Some(k) = word(&t.token) else { continue };
-        if routine {
+        if let Some(kind) = routine {
             let after_end = i > 0 && is_word(Some(&tokens[i - 1].token), &[Keyword::END]);
             match k {
                 Keyword::BEGIN if !begins_transaction(&tokens, i + 1) => {
@@ -1058,7 +1243,10 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
                     }
                 }
                 Keyword::IS | Keyword::AS
-                    if !body && parens == 0 && opens_declarations(&tokens, i + 1) =>
+                    if !body
+                        && parens == 0
+                        && kind != Kind::Trigger
+                        && opens_declarations(&tokens, i + 1) =>
                 {
                     body = true;
                     depth = 1;
@@ -1079,8 +1267,9 @@ fn split(text: &str, separated: Option<bool>) -> (Vec<Piece>, bool, Cow<'_, str>
 
 /// The words that may stand between `CREATE` and the kind of code a statement creates, as the
 /// dialects write them: `OR REPLACE`, `OR ALTER`, `TEMP`, `TEMPORARY`, Oracle's `EDITIONABLE` and
-/// `NONEDITIONABLE`. MySQL's `DEFINER = user` is read apart.
-const HEAD_MODIFIERS: [&str; 7] = [
+/// `NONEDITIONABLE`, PostgreSQL's `CONSTRAINT` of a trigger. MySQL's `DEFINER = user` is read apart.
+const HEAD_MODIFIERS: [&str; 8] = [
+    "CONSTRAINT",
     "OR",
     "REPLACE",
     "ALTER",
@@ -1159,8 +1348,8 @@ fn head_at(tokens: &[&Token]) -> Option<(Kind, usize)> {
 }
 
 /// The last part of the name that starts at `i`, as written: parts are words, quoted or not, or a
-/// word in `[ ]`, joined by `.`.
-fn head_name(tokens: &[&Token], mut i: usize) -> Option<String> {
+/// word in `[ ]`, joined by `.`; and where the name ends.
+fn head_name(tokens: &[&Token], mut i: usize) -> Option<(String, usize)> {
     loop {
         let part = match (tokens.get(i), tokens.get(i + 1), tokens.get(i + 2)) {
             (Some(Token::Word(w)), _, _) => {
@@ -1176,9 +1365,54 @@ fn head_name(tokens: &[&Token], mut i: usize) -> Option<String> {
         if tokens.get(i) == Some(&&Token::Period) {
             i += 1;
         } else {
-            return Some(part);
+            return Some((part, i));
         }
     }
+}
+
+/// A statement that creates a procedure as the parser wants one: with the `;` after the last
+/// statement of its body, which may be left out, and without the parameters and options SQL Server
+/// writes between its name and its body's `AS`, which the parser reads only in part (it wants the
+/// parameters in parentheses) and which name no table. SQL Server's parameters start with `@`, and
+/// no other dialect writes `WITH` there. None for any other statement.
+fn plain_procedure(text: &str) -> Option<String> {
+    let tokens = Tokenizer::new(&GenericDialect {}, text)
+        .tokenize_with_location()
+        .ok()?;
+    let tokens: Vec<&TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let plain: Vec<&Token> = tokens.iter().map(|t| &t.token).collect();
+    let (Kind::Procedure, name) = head_at(&plain)? else {
+        return None;
+    };
+    let (_, from) = head_name(&plain, name)?;
+    let parameter = |i: usize| matches!(plain.get(i), Some(Token::Word(w)) if w.quote_style.is_none() && w.value.starts_with('@'));
+    let bracketed = plain.get(from) == Some(&&Token::LParen) && parameter(from + 1);
+    let closed = plain.last() == Some(&&Token::SemiColon);
+    // On a line of its own, as the text may end in a comment.
+    let end = if closed { "" } else { "\n;" };
+    if !bracketed && !parameter(from) && !is_word(plain.get(from).copied(), &[Keyword::WITH]) {
+        return (!closed).then(|| format!("{text}{end}"));
+    }
+    let mut parens = 0usize;
+    let body = (from..plain.len()).find(|&i| {
+        match plain[i] {
+            Token::LParen => parens += 1,
+            Token::RParen => parens = parens.saturating_sub(1),
+            _ => {}
+        }
+        // `@a AS INT` declares a parameter, and `EXECUTE AS OWNER` is an option.
+        parens == 0
+            && is_word(Some(plain[i]), &[Keyword::AS])
+            && !parameter(i - 1)
+            && !is_word(Some(plain[i - 1]), &[Keyword::EXECUTE, Keyword::EXEC])
+    })?;
+    let mut offsets = ByteOffsets::new(text);
+    let from = offsets.at(tokens[from].span.start);
+    let body = offsets.at(tokens[body].span.start);
+    Some(format!("{} {}{end}", &text[..from], &text[body..]))
 }
 
 /// The code that runs in the store a statement creates, from its head alone: its kind and name, no
@@ -1190,7 +1424,7 @@ fn head(text: &str, names: &Names) -> Option<Routine> {
         .filter(|t| !matches!(t, Token::Whitespace(_) | Token::EOF))
         .collect();
     let (kind, at) = head_at(&tokens)?;
-    let name = head_name(&tokens, at)?;
+    let (name, _) = head_name(&tokens, at)?;
     if !names.hole.is_empty() && name.to_lowercase().contains(names.hole) {
         return None;
     }
@@ -1354,7 +1588,9 @@ pub fn analyze(text: &str, hole: &str, separated: Option<bool>) -> String {
     };
     let (pieces, separated, text) = split(text, separated);
     for piece in pieces {
-        let tables = agreed(&text[piece.start..piece.end], &names, &dialects);
+        let statement = &text[piece.start..piece.end];
+        let tables = agreed(statement, &names, &dialects)
+            .or_else(|| agreed(&plain_procedure(statement)?, &names, &dialects));
         if !first {
             out.push(',');
         }
@@ -1389,7 +1625,7 @@ pub fn analyze(text: &str, hole: &str, separated: Option<bool>) -> String {
                 out.push_str(",\"shape\":");
                 json_shape(&mut out, shape);
             }
-        } else if let Some(routine) = head(&text[piece.start..piece.end], &names) {
+        } else if let Some(routine) = head(statement, &names) {
             out.push_str(",\"head\":");
             json_routine(&mut out, &routine);
         }

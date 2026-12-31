@@ -10,7 +10,7 @@ use super::load::Unfinished;
 use super::{
     CLASS_DECLARATIONS, DECLARATIONS, FUNCTION_NODES, FUNCTION_VALUES, METHOD_SIGNATURES,
     declaration_of, declares_type, field, innermost_declaration, is_constructor, key_text,
-    member_key, named, static_modifier, symbol_start, text, unwrapped,
+    member_key, named, static_modifiers, symbol_start, text, unwrapped,
 };
 use crate::tree16::{Source16, ancestors, descendants_of_type};
 
@@ -237,8 +237,10 @@ pub fn this_class(node: Node<'_>) -> Option<Node<'_>> {
 /// How a class's own body declares a member named `name` (`memberOf`).
 pub fn member_of(src: &Source16, cls: Node<'_>, name: &str) -> Option<Member> {
     let mut bound = None;
-    for m in named(field(cls, "body").unwrap_or(cls)) {
-        if static_modifier(src, m) || member_key(m).is_none_or(|k| key_text(src, k) != name) {
+    let body = field(cls, "body").unwrap_or(cls);
+    let modifiers = static_modifiers(src, body);
+    for m in named(body) {
+        if modifiers.contains(&m.id()) || member_key(m).is_none_or(|k| key_text(src, k) != name) {
             continue;
         }
         if m.kind() == "method_definition" || METHOD_SIGNATURES.contains(&m.kind()) {
