@@ -10,7 +10,7 @@ use super::parse::{Blank, ConditionalReading, kind_of};
 use super::type_uses::{Made, Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
 use crate::contract::{Declares, ExtractedSymbol, labels};
-use crate::cpp::constructions::{self, Construction, Initialized};
+use crate::cpp::constructions::{self, Construction, Initialized, Names};
 use crate::js::{is_space, trim};
 use crate::kit::member_hint;
 use crate::tree16::{
@@ -391,6 +391,7 @@ struct Family<'t, 's> {
     /// The constructions C++ writes with no call expression, and the types' names they hold.
     made: Vec<Written<'t>>,
     made_names: HashSet<usize>,
+    names: Names<'t>,
 }
 
 /// A construction written with no call expression, waiting for the rules.
@@ -427,6 +428,7 @@ pub fn extract_family(
         type_uses: Vec::new(),
         made: Vec::new(),
         made_names: HashSet::new(),
+        names: Names::default(),
     };
     let ctx = Ctx {
         prefix: Vec::new(),
@@ -1098,7 +1100,8 @@ impl<'t> Family<'t, '_> {
         let found: Option<Construction<'t>> = match node.kind() {
             "declaration" if ctx.cls.is_some() => constructions::of_member(node, self.src),
             "declaration" => {
-                constructions::of_declaration(node, is_extern(node, self.src), self.src)
+                let is_extern = is_extern(node, self.src);
+                constructions::of_declaration(node, is_extern, &mut self.names, self.src)
             }
             "field_declaration" => constructions::of_member(node, self.src),
             "compound_literal_expression" => constructions::of_literal(node),
@@ -1109,16 +1112,21 @@ impl<'t> Family<'t, '_> {
                 let Some(within) = ctx.fn_.map(|f| &self.fns[f]) else {
                     return;
                 };
+                // What a template's code constructs is known only for its arguments, but for its own class.
+                let is_dependent = constructions::in_template(node);
                 if let Some(class) = within.cls.map(|c| &self.class_infos[c]) {
-                    match constructions::initialized(class.node, written, self.src) {
+                    match self.names.initialized(class.node, written, self.src) {
+                        Initialized::Own => target = Some(class.symbol),
+                        _ if is_dependent => return,
                         Initialized::Nothing => return,
                         Initialized::Member(_) if made.may_be_given(self.src) => {}
                         Initialized::Member(name) | Initialized::Base(name) => {
                             looked_up = Some(name);
                         }
-                        Initialized::Own => target = Some(class.symbol),
                         Initialized::Unknown => {}
                     }
+                } else if is_dependent {
+                    return;
                 } else if written == made.name {
                     // No member has the name of its class when that has a constructor ([class.mem] p20).
                     let name = declared(within.node.child_by_field_name("declarator"));

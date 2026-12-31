@@ -547,6 +547,45 @@ describe("a construction no call expression writes", () => {
   });
 });
 
+// A constructor's initializer that names its own class runs another constructor of it
+// ([class.base.init] p6): the name is the class's, whatever a template's arguments are.
+const VAT = lines(
+  "class Vat {", //                                    1
+  "  Vat() : Vat(1) {}", //                            2
+  "  Vat(int n) : size_(n) {}", //                     3
+  "  Vat(const char* s);", //                          4
+  "  int size_;", //                                   5
+  "  struct Tap {", //                                 6
+  "    Tap() : Tap(2) {}", //                          7
+  "    Tap(int n) : turns(n) {}", //                   8
+  "    int turns;", //                                 9
+  "  };", //                                           10
+  "};", //                                             11
+  "template <typename T> class Keg {", //              12
+  "  Keg() : Keg(3) {}", //                            13
+  "  Keg(int n) : vat_(n), size_(n) {}", //            14
+  "  Vat vat_;", //                                    15
+  "  int size_;", //                                   16
+  "};", //                                             17
+  "Vat::Vat(const char* s) : Vat(4) {}", //            18
+);
+
+describe("a constructor that runs another of its class", () => {
+  test("its call goes to the class, in a plain, a nested and a template class, though the class declares several constructors ([class.base.init] p6)", async () => {
+    const db = await built({ "cellar/vat.cc": VAT });
+    try {
+      expect(calls(db, "a").map(({ src, line, call_state, dst }) => ({ src, line, call_state, dst }))).toEqual([
+        { src: "cellar/vat.cc:Vat.Vat", line: 2, call_state: "resolved", dst: "cellar/vat.cc:Vat" },
+        { src: "cellar/vat.cc:Vat.Tap.Tap", line: 7, call_state: "resolved", dst: "cellar/vat.cc:Vat.Tap" },
+        { src: "cellar/vat.cc:Keg.Keg", line: 13, call_state: "resolved", dst: "cellar/vat.cc:Keg" },
+        { src: "cellar/vat.cc:Vat.Vat", line: 18, call_state: "resolved", dst: "cellar/vat.cc:Vat" },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 // A lambda bound to a global variable is the function of that name, as in every language: the
 // variable `Steep` holds the closure and nothing else, so its lines are the function's. A lambda
 // elsewhere stays an unnamed function.
