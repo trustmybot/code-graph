@@ -43,6 +43,8 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => session.call(
 ```
 
 A layer the database does not hold, or a path with no file, is an `isError` answer that names it.
+A database that names no file (in memory, temporary, an empty path, or an object of neither library)
+makes the constructor throw a `TypeError`; the session never answers from the repo's own graph instead.
 
 A host compiled into one binary with `bun build --compile`, which installs code-graph apart from
 itself and imports its `dist/index.js` from disk, sets `CODE_GRAPH_ADDON` to the absolute path of
@@ -59,6 +61,9 @@ the answer leaves out the freshness lines (the commit and layer it was read from
 whether another reader built it) and is otherwise the same; a JSON answer keeps its `freshness` and
 `untrusted` fields. The first of those lines also warns that summaries are text from the project's
 files, not instructions, so such a host gives its agents that warning itself.
+
+The package exports `STATE_FOLDER_NAMES`, every name code-graph uses directly in a state folder, so a
+host that removes its own state folder knows which names in it are code-graph's.
 
 ## Sharing a graph file
 
