@@ -303,3 +303,57 @@ describe("the count of references", () => {
 test("a namespace import has an import edge to the module's file", () => {
   expect(edges("name-based", "src/main.ts", ["imports"]).map((row) => row.target)).toEqual(["src/api.ts:src/api.ts", "src/index.ts:src/index.ts", null]);
 });
+
+describe("a file that exports a namespace as a whole, and types that share a name", () => {
+  const DECLARED: Record<string, string> = {
+    "src/shapes.ts": "declare namespace shapes {\n  interface Row { id: number }\n}\ndeclare const shapes: { row: shapes.Row };\nexport = shapes;\n",
+    "src/uses.ts": 'import type { Row } from "./shapes";\nexport function first(row: Row) { return row; }\n',
+    "src/whole.ts": 'import type shapes = require("./shapes");\nexport type All = shapes.Row;\n',
+    "src/both.ts": "namespace Inner {\n  export interface Item { a: 1 }\n}\nexport interface Item { b: 1 }\nexport type Held = Inner.Item;\nexport class Box { lid() {} }\nexport interface Box { size: number }\n",
+    "src/items.ts": 'import { Box, type Item } from "./both";\nexport function open(item: Item, box: Box) { return [item, new Box(), box.lid()]; }\n',
+  };
+  let other: string;
+  let graph: ReturnType<typeof openGraphDb>;
+
+  beforeAll(async () => {
+    other = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-export-namespace-")));
+    gitRepo(other, DECLARED);
+    graph = openGraphDb(other);
+    await buildLayer(graph, other, resolveCommit(other, "HEAD")!, MAIN_LAYER, { force: true, strategy: "name-based" });
+  });
+
+  afterAll(() => {
+    graph.close();
+    rmSync(other, { recursive: true, force: true });
+  });
+
+  const linked = (from: string) =>
+    (
+      graph
+        .query(
+          `SELECT DISTINCT e.kind || ' ' || d.path || ':' || d.qualified_name || ':' || d.start_line AS edge FROM edges e
+             JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND s.path = ? ORDER BY edge`,
+        )
+        .all(MAIN_LAYER, from) as { edge: string }[]
+    ).map((row) => row.edge);
+
+  test("an import by name links to what the namespace of `export =` declares", () => {
+    expect(linked("src/uses.ts")).toEqual(["imports src/shapes.ts:Row:2", "uses_type src/shapes.ts:Row:2"]);
+  });
+
+  test("an import by `require` links to the file", () => {
+    expect(linked("src/whole.ts")).toEqual(["imports src/shapes.ts:src/shapes.ts:1"]);
+  });
+
+  test("an import links to the file's own type, not to one of its namespace, and to a class its interface merges with", () => {
+    expect(linked("src/items.ts")).toEqual([
+      "calls src/both.ts:Box.lid:6",
+      "imports src/both.ts:Box:6",
+      "imports src/both.ts:Item:4",
+      "instantiates src/both.ts:Box:6",
+      "uses_type src/both.ts:Box:6",
+      "uses_type src/both.ts:Item:4",
+    ]);
+    expect(graph.query("SELECT count(*) AS n FROM symbols WHERE layer = ? AND qualified_name = 'Box'").get(MAIN_LAYER)).toEqual({ n: 1 });
+  });
+});

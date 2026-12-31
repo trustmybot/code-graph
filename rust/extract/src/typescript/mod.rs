@@ -2159,6 +2159,23 @@ impl<'t> Walk<'t, '_> {
                     ..Default::default()
                 });
             }
+            // `import X = require("./m")` takes the module as a whole.
+            for clause in named(node)
+                .into_iter()
+                .filter(|c| c.kind() == "import_require_clause")
+            {
+                let module = field(clause, "source").map(|s| inner_text(src, s));
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: "imports".to_string(),
+                    dst_name: WHOLE_MODULE.to_string(),
+                    line: line(node),
+                    hint: module,
+                    local: clause.named_child(0).map(|n| text(src, n)),
+                    type_only: types_alone.then_some(1),
+                    ..Default::default()
+                });
+            }
             for s in descendants_of_type(node, &["import_specifier"]) {
                 let Some(n) = field(s, "name")
                     .map(|n| text(src, n))

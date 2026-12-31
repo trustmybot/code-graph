@@ -1,5 +1,5 @@
 use super::extract_typescript;
-use crate::contract::{ExtractedEdge, ExtractedExport, WHOLE_EXPORT};
+use crate::contract::{ExtractedEdge, ExtractedExport, WHOLE_EXPORT, WHOLE_MODULE};
 
 fn symbols(language: &str, src: &str) -> Vec<String> {
     let out = extract_typescript(language, "src/a.ts", src).expect("an extraction");
@@ -1803,6 +1803,29 @@ fn an_exported_name_is_the_files_own_and_no_type_of_a_namespace() {
     assert_eq!(exported_rows(src), ["Row@2"]);
     let src = "namespace N { interface Row {} }\ninterface Row {}\nexport { Row as R };\n";
     assert_eq!(exported_rows(src), ["R@2"]);
+}
+
+#[test]
+fn an_import_by_require_takes_the_module_as_a_whole() {
+    for (src, type_only) in [
+        ("import X = require('./m');\n", None),
+        ("import type X = require('./m');\n", Some(1)),
+    ] {
+        let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+        let [import] = out.edges.as_slice() else {
+            panic!("{src}: {:?}", out.edges);
+        };
+        assert_eq!(
+            (
+                import.kind.as_str(),
+                import.dst_name.as_str(),
+                import.type_only
+            ),
+            ("imports", WHOLE_MODULE, type_only)
+        );
+        assert_eq!(import.hint.as_deref(), Some("./m"));
+        assert_eq!(import.local.as_deref(), Some("X"));
+    }
 }
 
 /// The members the type `name` of a file declares as data, and the types it extends.
