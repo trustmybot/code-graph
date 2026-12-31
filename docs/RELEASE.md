@@ -163,7 +163,7 @@ The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` a
 https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<target>-<version>.tgz
 ```
 
-The checked-in `package.json` keeps npm-style versions (`"@trustmybot/code-graph-darwin-arm64": "0.1.0"`); only the release job rewrites it.
+The checked-in `package.json` keeps npm-style versions (`"@trustmybot/code-graph-darwin-arm64": "0.2.0"`); only the release job rewrites it.
 
 The archives install the `code-graph` command without npm or Node. Their names carry no version, so each release's archive of a target is at `https://github.com/trustmybot/code-graph/releases/download/<tag>/code-graph-<target>.tar.gz` (`.zip` for Windows). Each holds one top folder, `code-graph-<target>/`, with every file of the platform package `npm/<target>/`:
 

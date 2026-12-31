@@ -13,7 +13,7 @@ import { toolsNative } from "../../../src/native/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
 import { ensureCliBinary, makeRepos } from "./cli-binary.ts";
 import type { Repos } from "./cli-binary.ts";
-import { neutral } from "./frozen-repos.ts";
+import { neutral, SERVER_INFO } from "./frozen-repos.ts";
 import { CALLS, type RepoName } from "./mcp-calls.ts";
 
 // Every test file sets this: bun's 5s fails slow tests on a busy machine (tests/README.md).
@@ -109,7 +109,7 @@ async function same(repo: RepoName, method: string, params?: unknown): Promise<s
 describe("the binary's MCP server answers the protocol as the TypeScript server did", () => {
   test("initialize, for a version both speak and for one neither does", async () => {
     expect(await same("bare", "initialize", { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "c", version: "1" } })).toContain('"protocolVersion":"2025-03-26"');
-    expect(await same("bare", "initialize", { protocolVersion: "1999-01-01", capabilities: {}, clientInfo: { name: "c", version: "1" } })).toContain('"serverInfo":{"name":"code-graph","version":"0.1.0"}');
+    expect(await same("bare", "initialize", { protocolVersion: "1999-01-01", capabilities: {}, clientInfo: { name: "c", version: "1" } })).toContain(SERVER_INFO);
   });
 
   test("ping, an unknown method, and a line that is no request", async () => {

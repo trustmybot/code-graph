@@ -35,7 +35,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 /// The server's name and version: the package's.
 pub const SERVER_NAME: &str = "code-graph";
-pub const SERVER_VERSION: &str = "0.1.0";
+pub const SERVER_VERSION: &str = "0.2.0";
 
 /// The protocol versions the TypeScript SDK speaks, newest first: an `initialize` asking for
 /// another is answered with the newest.

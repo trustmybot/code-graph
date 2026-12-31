@@ -1,6 +1,6 @@
 {
-  "bare: initialize {\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}": "{\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-graph\",\"version\":\"0.1.0\"}},\"jsonrpc\":\"2.0\",\"id\":3}",
-  "bare: initialize {\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}": "{\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-graph\",\"version\":\"0.1.0\"}},\"jsonrpc\":\"2.0\",\"id\":2}",
+  "bare: initialize {\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}": "{\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-graph\",\"version\":\"<version>\"}},\"jsonrpc\":\"2.0\",\"id\":3}",
+  "bare: initialize {\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}": "{\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"code-graph\",\"version\":\"<version>\"}},\"jsonrpc\":\"2.0\",\"id\":2}",
   "bare: ping null": "{\"result\":{},\"jsonrpc\":\"2.0\",\"id\":4}",
   "bare: ping null (2)": "{\"result\":{},\"jsonrpc\":\"2.0\",\"id\":6}",
   "bare: resources/list null": "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}",
