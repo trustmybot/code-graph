@@ -21,7 +21,7 @@ use code_graph_extract::c::family::MAY_COPY;
 use code_graph_extract::contract::{
     ArgumentPlace, CNameIs, Declares, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS,
     JavaFacts, ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem,
-    UnfinishedPath, WHOLE_READ, labels,
+    UNKNOWN_PATH, UnfinishedPath, WHOLE_READ, labels,
 };
 use code_graph_extract::java::{CONSTRUCTOR_REFERENCE, IMPLICIT_RUN};
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
@@ -1388,8 +1388,11 @@ fn apply_layer(
                         ..edge_row(*symbol_index, edge)
                     },
                 )?;
-            } else if kind == IMPLEMENTS {
-                // That the method is some trait's is known, so it is told apart from one of none.
+            } else if kind == IMPLEMENTS
+                || kind == RUNS && edge.hint.as_deref() == Some(UNKNOWN_PATH)
+            {
+                // That the method is some trait's is known, so it is told apart from one of none; and a
+                // process whose arguments are not known may run a script, which `tests_for` tells.
                 write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
             } else {
                 let may = resolver.possible(file, edge);

@@ -214,3 +214,87 @@ describe("a card with no test", () => {
     expect(out.join("\n")).toContain("so they may test it:\n    tests/a.test.ts:3");
   });
 });
+
+describe("a process whose arguments a constant array holds", () => {
+  const PLACE = 'const SCRIPT = join(import.meta.dir, "../scripts/draw.ts");';
+  const started = (...l: string[]) => lines(CHILD, PLACE, ...l);
+  const PROVEN: Record<string, string> = {
+    "spread.test.ts": started('const args = [SCRIPT, "--dry"];', 'Bun.spawn(["bun", ...args], { stdout: "pipe" });'),
+    "whole.test.ts": started("const args = [SCRIPT] as const;", 'spawnSync("node", args, { stdio: "pipe" });'),
+    "command.test.ts": started('const cmd = ["bun", SCRIPT];', "Bun.spawnSync({ cmd });"),
+    "nested.test.ts": started("const last = [SCRIPT];", 'const args = ["--smol", ...last];', "function draw() {", '  return spawnSync("bun", [...["run"], ...args]);', "}", "draw();"),
+    // What stands beside the script may be unknown.
+    "unread.test.ts": started("const args = [SCRIPT, JSON.stringify({}), String(process.pid)];", 'spawnSync("bun", [...args, ...process.argv]);'),
+    // The array is read, and another of its name is written to.
+    "read.test.ts": started(
+      'const args = [SCRIPT, "a"];',
+      'console.log(args.join(" "), args.length, args[1], [...args]);',
+      "for (const a of args) console.log(a);",
+      "export const other = (args: string[]) => args.push(SCRIPT);",
+      'spawnSync("bun", args);',
+    ),
+  };
+  const UNPROVEN: Record<string, string> = {
+    "push.test.ts": started("const args = [SCRIPT];", 'args.push("--dry");', 'spawnSync("bun", args);'),
+    "index.test.ts": started("const args = [SCRIPT];", 'args[0] = "other.ts";', 'spawnSync("bun", [...args]);'),
+    "length.test.ts": started("const args = [SCRIPT];", "args.length = 0;", 'spawnSync("bun", [...args]);'),
+    "key.test.ts": started("const args = [SCRIPT];", 'args["pop"]();', 'spawnSync("bun", args);'),
+    "handed.test.ts": started('import { change } from "./change.ts";', "const args = [SCRIPT];", "change(args);", 'spawnSync("bun", args);'),
+    "alias.test.ts": started("const args = [SCRIPT];", "const same = args;", "same.pop();", 'spawnSync("bun", args);'),
+    "exported.test.ts": started("export const args = [SCRIPT];", 'spawnSync("bun", args);'),
+    "let.test.ts": started("let args = [SCRIPT];", "args = [];", 'spawnSync("bun", args);'),
+    "inner.test.ts": started("const last = [SCRIPT];", "last.pop();", "const args = [...last];", 'spawnSync("bun", args);'),
+    "parameter.test.ts": started('export const run = (args: string[]) => spawnSync("bun", args);'),
+    "cycle.test.ts": started('const a = ["x", ...b];', "const b = [...a, ...a];", 'spawnSync("bun", a);'),
+  };
+  // No list, or one that is known and names no script.
+  const SETTLED: Record<string, string> = {
+    "options.test.ts": started('const options = { cwd: "/" };', 'spawnSync("ls", { cwd: "/" });', 'spawnSync("ls", options);', 'spawnSync("ls");'),
+    "words.test.ts": started('const args = ["status", String(process.pid)];', 'spawnSync("git", args);'),
+  };
+  const inTests = (files: Record<string, string>) => Object.fromEntries(Object.entries(files).map(([name, text]) => [`tests/${name}`, text]));
+  const paths = (files: Record<string, string>) => Object.keys(inTests(files)).sort();
+  let other: string;
+  let graph: Database;
+
+  beforeAll(async () => {
+    other = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-run-arrays-")));
+    git(other, "init", "-q", "-b", "main");
+    const sha = commitFiles(other, {
+      ".gitignore": RECORD_IGNORE,
+      "src/page.ts": lines("export function drawn() { return 1; }", "export function lonely() { return 2; }"),
+      "scripts/draw.ts": lines('import { drawn } from "../src/page.ts";', "drawn();"),
+      ...inTests({ ...PROVEN, ...UNPROVEN, ...SETTLED }),
+    });
+    graph = openGraphDb(other, null);
+    await buildLayer(graph, other, sha, LAYER, { force: true, strategy: "name-based" });
+  });
+
+  afterAll(() => {
+    graph?.close();
+    if (other !== undefined) rmSync(other, { recursive: true, force: true });
+  });
+
+  test("runs the script when the array stays as it is written, spread, whole or nested", () => {
+    expect(testsFor(graph, LAYER, ["drawn"]).tests.map((t) => t.test).sort()).toEqual(paths(PROVEN));
+    const spread = testsFor(graph, LAYER, ["scripts/draw.ts"]).tests.find((t) => t.test === "tests/spread.test.ts");
+    expect(spread).toMatchObject({ depth: 1, through: "tests/spread.test.ts runs scripts/draw.ts" });
+    // The run is told at the call, not where the array is written.
+    const run = lookupSymbol(graph, LAYER, "tests/spread.test.ts").cards[0]!.callees.find((c) => c.edge === "runs");
+    expect(run).toMatchObject({ lines: [5], target: { path: "scripts/draw.ts" } });
+  });
+
+  test("names the test as one not followed when the array's content is not proven", async () => {
+    const { tests, notFollowed } = testsFor(graph, LAYER, ["lonely"]);
+    expect(tests).toEqual([]);
+    expect(notFollowed!.files.map((f) => f.path)).toEqual(paths(UNPROVEN));
+    expect(notFollowed!.files.find((f) => f.path === "tests/push.test.ts")).toEqual({ path: "tests/push.test.ts", line: 6 });
+    const out: string[] = [];
+    expect(await runCli(["tests-for", "lonely"], { out: (t) => out.push(t), err: () => {}, cwd: other })).toBe(0);
+    expect(out.join("\n")).toContain("load a module or start a process by a path the graph could not follow");
+  });
+
+  test("counts no such process as an unresolved reference or a call of the array's name", () => {
+    expect(lookupSymbol(graph, LAYER, "args")).not.toHaveProperty("callsTo");
+  });
+});

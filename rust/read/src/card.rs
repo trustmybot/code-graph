@@ -1307,8 +1307,9 @@ pub(crate) fn listed_callers_and_importers(
 
 /// Whether an edge `e` is an unresolved reference to its name, as SQL: an unresolved import is not one,
 /// nor is the trait of a method's implementation block that nothing proves (`IMPLEMENTS_EDGE`), and
-/// neither is a call whose target is known, one proven external or resolved to code that has no node.
-pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind NOT IN ('imports', 'implements') AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
+/// neither is a call whose target is known, one proven external or resolved to code that has no node,
+/// or a run whose script cannot be known, which is no reference to a name.
+pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind NOT IN ('imports', 'implements') AND e.hint IS NOT '<unknown path>' AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
 
 /// The unresolved references on `layer` to the short name of `row`, each from the nearest named
 /// symbol around it, calls before reads, by path and line (`UNRESOLVED_REFERENCE`). A file has none, and
@@ -1502,6 +1503,7 @@ fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option
     let sql = format!(
         "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.call_state FROM edges e {NAMED_SOURCE}
           WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN ({}) AND e.kind <> 'references'
+            AND e.hint IS NOT '<unknown path>'
             AND (e.dst_name = ?{})
           ORDER BY s.path, e.line",
         placeholders(CALL_EDGES.len()),

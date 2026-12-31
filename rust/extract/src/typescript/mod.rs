@@ -25,8 +25,8 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, SELECTOR_USE, UNBOUND_IMPORT,
-    UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, RUNS, SELECTOR_USE,
+    UNBOUND_IMPORT, UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -40,8 +40,9 @@ use crate::tree16::{
     end_point, normalized_hash, signature_of, start, start_point,
 };
 use data_members::{DataMembers, interface_bases};
+use files::FilesUsed;
 use function_values::FunctionValues;
-use load::{Loads, Taken};
+use load::{Loads, Taken, UNKNOWN_TEXT_MAX};
 pub(crate) use scope::local_binding;
 use scope::{
     Local, Member, ModuleBindings, Receiver, ReceiverTypes, file_var, loop_var_of_file, member_of,
@@ -1640,9 +1641,21 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
-    /// The files a call runs in a process of their own, or reads as text.
+    /// The files a call runs in a process of their own, or reads as text; and for a process whose
+    /// arguments cannot be known, one run that names no script.
     fn files_used(&mut self, call: Node<'t>, scope: usize) {
-        for used in self.loads.files_used(call, &self.types) {
+        let FilesUsed { files, unread } = self.loads.files_used(call, &self.types);
+        if let Some(list) = unread {
+            self.push_once(ExtractedEdge {
+                src: self.module,
+                kind: RUNS.to_string(),
+                dst_name: clip(&one_line(&self.text(list)), UNKNOWN_TEXT_MAX),
+                line: line(list),
+                hint: Some(UNKNOWN_PATH.to_string()),
+                ..Default::default()
+            });
+        }
+        for used in files {
             let name = if paths::is_made(&used.path) {
                 ""
             } else {

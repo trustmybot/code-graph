@@ -17,7 +17,7 @@ use crate::js::{clip, one_line};
 use crate::tree16::{Source16, children, descendants_of_type};
 
 /// The longest the text of a path that cannot be known is kept.
-const UNKNOWN_TEXT_MAX: usize = 80;
+pub(super) const UNKNOWN_TEXT_MAX: usize = 80;
 /// What a name of the file holds of a module it loads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
@@ -165,6 +165,8 @@ pub struct Loads<'t, 's> {
     pub unfinished: Rc<Unfinished>,
     /// The value of each constant already read; none while it is being read.
     constants: RefCell<HashMap<usize, Option<Value>>>,
+    /// Whether the array each constant holds, by its declarator, stays as it is written (files.rs).
+    pub(super) unchanged: RefCell<HashMap<usize, bool>>,
 }
 
 impl<'t, 's> Loads<'t, 's> {
@@ -192,6 +194,7 @@ impl<'t, 's> Loads<'t, 's> {
                 .collect(),
             unfinished: Rc::default(),
             constants: RefCell::default(),
+            unchanged: RefCell::default(),
         };
         let calls: Vec<(Node<'t>, Node<'t>, bool)> =
             descendants_of_type(root, &["call_expression"])
@@ -660,6 +663,27 @@ impl<'t, 's> Loads<'t, 's> {
                     .borrow_mut()
                     .insert(declarator.id(), value.clone());
                 value
+            }
+            _ => None,
+        }
+    }
+
+    /// The declarator of the `const` of the file the name at `node` reads, and the value it is given.
+    pub(super) fn constant(
+        &self,
+        node: Node<'t>,
+        types: &ReceiverTypes<'t, 's>,
+    ) -> Option<(Node<'t>, Node<'t>)> {
+        if !matches!(node.kind(), "identifier" | "shorthand_property_identifier") {
+            return None;
+        }
+        let name = text(self.src, node);
+        match types.binder(node, &name) {
+            Binder::Node(declarator)
+                if is_const(self.src, declarator) && !self.modules.contains_key(&name) =>
+            {
+                field(declarator, "name").filter(|n| n.kind() == "identifier")?;
+                Some((declarator, bare(field(declarator, "value")?)))
             }
             _ => None,
         }

@@ -32,7 +32,8 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 /// (`references`). It ends at the variable, the function or the class it names.
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
-/// stored nor counted as unresolved, but for an `IMPLEMENTS` edge, which is stored with no end.
+/// stored nor counted as unresolved, but for an `IMPLEMENTS` edge and a run of an unknown script, which
+/// are stored with no end.
 pub const PROOF_ONLY_EDGES: [&str; 10] = [
     "reads_config",
     FIELD_EDGES[0],
