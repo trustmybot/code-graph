@@ -6,6 +6,7 @@ import { chmodSync, cpSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempS
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { type Actor, exportKnowledge, getConcept, getDatabase, GRAPH_SCHEMA_VERSION, importKnowledge, listAreas, listConcepts, listDatabases, openGraphDb, TESTS_AREA, upsertArea, upsertConcept, upsertDatabase } from "../../src/index.ts";
+import { GraphSession } from "../../src/mcp/index.ts";
 import { git } from "../lib/git.ts";
 import { openSqlite } from "../lib/graph-file.ts";
 import { commitFiles, gitRepo, RECORD_IGNORE } from "../lib/project.ts";
@@ -216,6 +217,49 @@ describe("export and import", () => {
   });
 });
 
+describe("the size an area had when it was written", () => {
+  const status = (name: string) => {
+    const area = onGraph((db) => listAreas(db).find((a) => a.name === name)!);
+    return [area.status, area.files, area.filesWhenWritten];
+  };
+  const pay = (count: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`src/new/f${i}.ts`, `export const v${i} = ${i};\n`]));
+  const area = (more: object) => ({ formatVersion: 1, areas: [{ name: "new", purpose: "x", include: ["src/new/**"], ...more }] });
+
+  test("an area imported while its files are absent gets it once they are there, and is then judged by it", async () => {
+    await index();
+    write(area({}));
+    await ok("knowledge", "import", "in.json");
+    expect(status("new")).toEqual(["broken", 0, 0]);
+    commitFiles(repo, { "src/other.ts": "export const other = 1;\n" }, "not its files");
+    await index();
+    expect(status("new")).toEqual(["broken", 0, 0]);
+    commitFiles(repo, pay(3), "its files");
+    await index();
+    expect(status("new")).toEqual(["ok", 3, 3]);
+    commitFiles(repo, pay(6), "twice as many");
+    await index();
+    expect(status("new")).toEqual(["review", 6, 3]);
+  });
+
+  test("an area declared empty, or whose files were deleted after a check, keeps the size it had", async () => {
+    commitFiles(repo, pay(2), "its files");
+    await index();
+    const symbols = [{ path: "src/utils.ts", qualifiedName: "slug" }];
+    const empty = { include: ["src/new/**"], exclude: ["src/new/f*"] };
+    onGraph((db) => expect(upsertArea(db, PLANNER, { name: "empty", purpose: "x", ...empty, symbols }, commit)).toHaveProperty("area"));
+    write({ formatVersion: 1, areas: [...area({}).areas, { name: "imported empty", purpose: "x", ...empty, placements: symbols }] });
+    await ok("knowledge", "import", "in.json");
+    expect(["new", "empty", "imported empty"].map(status)).toEqual([["ok", 2, 2], ["broken", 0, 0], ["broken", 0, 0]]);
+    git(repo, "rm", "-q", "-r", "src/new");
+    commitFiles(repo, {}, "deleted");
+    await index();
+    expect(["new", "empty", "imported empty"].map(status)).toEqual([["broken", 0, 2], ["broken", 0, 0], ["broken", 0, 0]]);
+    commitFiles(repo, { ...pay(4), "src/new/g.ts": "export const g = 1;\n" }, "others");
+    await index();
+    expect(["new", "empty", "imported empty"].map(status)).toEqual([["review", 5, 2], ["review", 1, 0], ["review", 1, 0]]);
+  });
+});
+
 describe("a file with anything wrong in it changes nothing", () => {
   const area = (name: string, parent?: string) => ({ name, purpose: "", include: ["src/**"], ...(parent === undefined ? {} : { parent }) });
   const cases: [string, unknown, string][] = [
@@ -371,7 +415,12 @@ describe("an export that is not written leaves the file there as it was", () => 
     writeFileSync(kept, OLD);
     chmodSync(inRepo("out"), 0o555);
     try {
-      expect(await cg("knowledge", "export", "--out", kept)).toMatchObject({ code: 1, out: "", err: expect.stringContaining(`could not write ${kept}`) });
+      const run = await cg("knowledge", "export", "--out", kept);
+      expect(run).toMatchObject({ code: 1, out: "" });
+      expect(run.err).toContain(`could not write ${kept}, which is left as it was`);
+      // It says why, as the file itself can be written, and what works.
+      expect(run.err).toContain(`the folder ${inRepo("out")} takes none`);
+      expect(run.err).toContain("leave out --out and send the output to the file");
     } finally {
       chmodSync(inRepo("out"), 0o755);
     }
@@ -567,6 +616,82 @@ describe("a damaged graph file", () => {
     expect(await ok("knowledge", "export")).toBe(text);
   });
 
+  test("each read, diff and tool gives the steps on a damaged graph, and so does each write", async () => {
+    await index();
+    declare();
+    const text = await ok("knowledge", "export");
+    const bytes = settledGraph();
+    for (const table of ["symbols", "files", "dirs"]) overwritePage(bytes, rootPage(table));
+    writeFileSync(graphFile(), bytes);
+    const at = ["--strategy", "name-based"];
+    for (const args of [["map"], ["symbol", "chargeCard"], ["find", "chargeCard"], ["diff", "HEAD", "HEAD", ...at], ["diff", "HEAD", "HEAD", "--json", ...at], ["concept", "set", "new", "--kind", "rule", "--body", "x", "--anchor", "src/pay/charge.ts#chargeCard"]]) {
+      const run = await cg(...args);
+      expect({ args, code: run.code, out: run.out }).toEqual({ args, code: 1, out: "" });
+      expectSteps(run.err);
+    }
+    for (const [name, args] of [["code_graph_map", {}], ["code_graph_symbol", { name: "chargeCard" }], ["code_graph_diff", { base: "HEAD", candidate: "HEAD", strategy: "name-based" }]] as const) {
+      const answer = await new GraphSession(repo).call(name, args);
+      expect({ name, isError: answer.isError }).toEqual({ name, isError: true });
+      expect(stepsOf((answer.content[0] as { text: string }).text).map((step) => /`code-graph (\w+(?: \w+)?)/.exec(step)?.[1])).toEqual(["knowledge export", undefined, "index", "knowledge import"]);
+      // A graph file a host names is no command's to export or build.
+      const named = path.join(repo, "host.db");
+      cpSync(graphFile(), named);
+      const hosts = await new GraphSession(repo, { db: named, layer: "checkout:main" }).call("code_graph_map", {});
+      const said = (hosts.content[0] as { text: string }).text;
+      expect(said).toContain(`The code graph file ${named} is damaged.`);
+      expect(stepsOf(said)).toHaveLength(3);
+      expect(said).not.toContain("`code-graph");
+    }
+    expect(await ok("knowledge", "export")).toBe(text);
+  });
+
+  for (const [what, byte] of [["text that is no UTF-8", 0xa5], ["text that is no JSON", 0x7a]] as const) {
+    test(`a forced index gives the steps when a cached parse holds ${what}`, async () => {
+      await index();
+      declare();
+      settledGraph();
+      const text = await ok("knowledge", "export");
+      const db = openSqlite(graphFile());
+      // The bytes of the parse alone, as a write past SQLite would change them.
+      db.run("UPDATE parsed SET extraction = CAST(? || CAST(substr(extraction, 9) AS BLOB) AS TEXT) WHERE extraction IS NOT NULL", [Buffer.alloc(8, byte)]);
+      db.close();
+      const run = await cg("index", "--strategy", "name-based", "--force");
+      expect(run).toMatchObject({ code: 1, out: "" });
+      await follow(expectSteps(run.err), "saved.json", "saved.json");
+      expect(await ok("knowledge", "export")).toBe(text);
+    });
+  }
+
+  for (const version of [1, 16, 20, 22, GRAPH_SCHEMA_VERSION - 1]) {
+    test(`one of schema ${version} is exported as it is, damaged elsewhere or not, and damage in a declared table fails whole`, async () => {
+      onGraph(() => {});
+      const file = graphFile();
+      makeOldGraph(file, version);
+      const db = openSqlite(file);
+      db.run(`INSERT INTO areas (id, name, purpose, include, exclude, builtin, status, file_count, written_count, created_by, updated_by, created_at, updated_at) VALUES ('A1', 'billing', 'Bills.', '["src/**"]', '[]', 0, 'ok', 0, 0, '"a"', '"a"', 't', 't')`);
+      if (version >= 20) db.run("INSERT INTO area_placements (area_id, ordinal, path, qualified_name, present) VALUES ('A1', 0, 'src/b.py', 'q1', 1)");
+      if (version >= 22) db.run(`INSERT INTO databases (id, name, purpose, include, exclude, created_by, updated_by, created_at, updated_at) VALUES ('D1', 'shop', 'Orders.', '["db"]', '[]', '"a"', '"a"', 't', 't')`);
+      const page = (table: string) => (db.query("SELECT rootpage FROM sqlite_master WHERE name = ?").get(table) as { rootpage: number }).rootpage;
+      const [symbols, areas] = [page("symbols"), page("areas")];
+      db.query("PRAGMA wal_checkpoint(TRUNCATE)").all();
+      db.close();
+      for (const side of ["-wal", "-shm"]) rmSync(`${file}${side}`, { force: true });
+      const text = await ok("knowledge", "export");
+      const given = JSON.parse(text);
+      expect(given.areas.find((a: { name: string }) => a.name === "billing").placements).toEqual(version >= 20 ? [{ path: "src/b.py", qualifiedName: "q1" }] : []);
+      expect(given.databases.map((d: { name: string }) => d.name)).toEqual(version >= 22 ? ["shop"] : []);
+      const whole = readFileSync(file);
+      const damaged = overwritePage(Buffer.from(whole), symbols);
+      writeFileSync(file, damaged);
+      expect(await ok("knowledge", "export")).toBe(text);
+      expect(readFileSync(file).equals(damaged)).toBe(true);
+      writeFileSync(file, overwritePage(Buffer.from(whole), areas));
+      const run = await cg("knowledge", "export");
+      expect(run).toMatchObject({ code: 1, out: "" });
+      expectExportSteps(run.err);
+    });
+  }
+
   test("--repo is in every step's command", async () => {
     writeFileSync(path.join(repo, "in.json"), JSON.stringify(EXPORTED));
     mkdirSync(path.join(repo, ".code-graph"));
@@ -704,10 +829,10 @@ describe("a damaged graph file", () => {
       }
     });
 
-    test("an older and a newer schema", async () => {
-      onGraph(() => {});
-      makeOldGraph(graphFile(), 22);
-      expectNoSteps(await cg("knowledge", "export"), "has schema 22");
+    test("a newer schema, and a file that is no graph yet", async () => {
+      mkdirSync(path.join(repo, ".code-graph"));
+      openSqlite(graphFile()).close();
+      expectNoSteps(await cg("knowledge", "export"), "has schema 0");
       await index();
       const db = openSqlite(graphFile());
       db.run(`PRAGMA user_version = ${GRAPH_SCHEMA_VERSION + 1}`);

@@ -16,6 +16,7 @@ use serde_json::{Map, Value};
 
 /// How a command fails: a usage error exits 2 and prints the command's usage; a failure it
 /// explains exits 1.
+#[derive(Debug)]
 pub enum Fail {
     Usage(String),
     Failure(String),
@@ -197,9 +198,13 @@ pub(crate) fn answer_read(
 ) -> Result<Out, Fail> {
     let name_repo = values.text("repo").is_some();
     let top = repo::repo_top(here, values.text("repo")).map_err(Fail::Failure)?;
+    let advised = |fail: Fail| {
+        let file = repo::graph_file(&here.env, &top);
+        fail.with_damage_advice(OnDamage::Export, &file, &top, name_repo)
+    };
     let read = repo::open_read(&here.env, &top, values.text("ref"), false, name_repo)
-        .map_err(Fail::Failure)?;
-    let result = read.answer(answer(&read)?);
+        .map_err(|error| advised(error.into()))?;
+    let result = read.answer(answer(&read).map_err(advised)?);
     if values.flag("json") {
         return Ok(vec![js_json::stringify_indented(&result, "  ")]);
     }

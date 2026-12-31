@@ -7,6 +7,8 @@ use crate::{PROGRAM_NAME, checked_layer, layer_words};
 use code_graph_read::AreaAnswer;
 use code_graph_read::area_list::{area_answer, area_answers, unplaced};
 use code_graph_read::areas::{Area, TESTS_AREA, glob_matcher, holds, layer_files, list_areas};
+use code_graph_read::js_json;
+use code_graph_read::js_text::js_trim;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -42,6 +44,22 @@ pub enum Written<T> {
 
 fn refused<T>(reason: String) -> rusqlite::Result<Written<T>> {
     Ok(Written::Refused { reason })
+}
+
+/// Why no new `entry`, an area or a concept, is written under `name`: it is blank, or starts or ends
+/// with white space, which no reader sees. One the graph holds already is still replaced.
+pub(crate) fn name_refusal(entry: &str, name: &str) -> Option<String> {
+    let bare = js_trim(name);
+    if bare.is_empty() {
+        return Some(format!("the name of {entry} must not be blank"));
+    }
+    (bare != name).then(|| {
+        format!(
+            "the name of {entry} must not start or end with white space, got {}; write it as {}",
+            js_json::stringify(&name.into()),
+            js_json::stringify(&bare.into())
+        )
+    })
 }
 
 /// `placementText`: `path#QualifiedName`.
@@ -97,6 +115,11 @@ pub fn upsert_area(
     let layer = checked_layer(db)?;
     let files = layer_files(db, &layer)?;
     let existing = area_answer(db, &input.name)?;
+    if existing.is_none()
+        && let Some(reason) = name_refusal("an area", &input.name)
+    {
+        return refused(reason);
+    }
     let builtin = existing.as_ref().is_some_and(|area| area.builtin);
     let placements = distinct_placements(input.symbols.as_deref().unwrap_or_default());
     let name = &input.name;

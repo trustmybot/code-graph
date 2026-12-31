@@ -927,6 +927,10 @@ export type AreaRefusal = {
  * Writes an area, replacing the one of the same name and the symbols it holds by name. Each include pattern must
  * match a file of the layer the declared rows are checked against (`Area.files` says which) and each
  * symbol be one of it; an area needs a pattern or a symbol. The parent must exist and be top-level, and "tests" keeps its built-in rule.
+ * A new name that is blank or starts or ends with white space is refused.
+ *
+ * The whole entry is replaced: without `symbols`, the symbols the area holds by name are deleted. To keep
+ * them, pass those `listAreas` gives. `code-graph area set` without `--place` keeps them.
  */
 export declare function upsertArea(db: Database, actor: Actor, input: {
   name: string;
@@ -1017,6 +1021,8 @@ export declare function upsertConcept(db: Database, actor: Actor, input: {
   concept: Concept | null;
   missing: string[];
   pageGone: string | null;
+  /** Why a new concept's name is refused: it is blank, or starts or ends with white space. */
+  reason?: string;
 };
 /** Removes a concept by name or id, with its anchors. */
 export declare function removeConcept(db: Database, name: string): {

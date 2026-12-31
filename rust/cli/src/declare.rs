@@ -5,7 +5,7 @@
 use crate::args::{self, Opt, Parsed, text, texts};
 use crate::commands::{Fail, Out, REF, answer_read};
 use crate::mcp::{area_answer, area_list_answer};
-use crate::repo::{self, GraphRead, Here, PROGRAM, js_trim};
+use crate::repo::{self, GraphRead, Here, OnDamage, PROGRAM, js_trim};
 use crate::usage;
 use code_graph_build::database::{BASE_LAYER, layer_row, open_graph_db};
 use code_graph_build::git_source::lazy_commit_reader;
@@ -15,7 +15,7 @@ use code_graph_knowledge::databases::{
 };
 use code_graph_knowledge::writes::{AreaInput, Placement, Written, remove_area, upsert_area};
 use code_graph_knowledge::{checked_layer, parse_anchor};
-use code_graph_read::{LookupError, area_list, js_json, text as lines};
+use code_graph_read::{GraphError, LookupError, area_list, js_json, text as lines};
 use rusqlite::{Connection, TransactionBehavior};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -110,7 +110,12 @@ fn failure(error: impl std::fmt::Display) -> Fail {
     Fail::Failure(error.to_string())
 }
 
-/// The options of a subcommand and the one name it takes; `None` when its help is asked.
+/// A failure of SQLite on the graph, with its result code.
+fn graph_failure(error: rusqlite::Error) -> Fail {
+    GraphError::from(error).into()
+}
+
+/// The options of a subcommand and the one name it takes, as given; `None` when its help is asked.
 fn parse(
     entry: &Entry,
     action: &str,
@@ -122,7 +127,7 @@ fn parse(
         return Ok(None);
     }
     let name = match values.positionals.as_slice() {
-        [name] if !js_trim(name).is_empty() => js_trim(name).to_string(),
+        [name] if !js_trim(name).is_empty() => name.clone(),
         given => {
             return Err(Fail::Usage(format!(
                 "{} {action} takes one name, quoted when it holds a space, got {}",
@@ -203,6 +208,17 @@ impl Checked {
     }
 }
 
+/// The name the graph holds the entry `given` names under: with the spaces around it when it has an
+/// entry of that very name, as an older program could write one, else without them.
+fn held_name(db: &Connection, entry: &Entry, given: &str) -> Result<String, Fail> {
+    let bare = js_trim(given);
+    Ok(if bare != given && holds(db, entry, given)? {
+        given.to_string()
+    } else {
+        bare.to_string()
+    })
+}
+
 /// Runs `work` on the repo's graph in one write transaction, committed only when it succeeds, and
 /// answers the row it gives as JSON with --json, else as its line. The graph is opened as `index`
 /// opens it, with the same refusals, but never made here.
@@ -223,22 +239,27 @@ fn write(
     if !Path::new(&file).exists() {
         return Err(no_graph());
     }
-    let mut db = open_graph_db(Path::new(&file), PROGRAM)?;
-    let writing = db
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(failure)?;
-    let layer = checked_layer(&writing).map_err(failure)?;
-    let commit = layer_row(&writing, &layer)
-        .map_err(failure)?
-        .ok_or_else(no_graph)?
-        .commit_sha;
-    let checked = Checked {
-        repo,
-        layer,
-        commit,
+    let written = || -> Result<(Value, String), Fail> {
+        let mut db = open_graph_db(Path::new(&file), PROGRAM)?;
+        let writing = db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(graph_failure)?;
+        let layer = checked_layer(&writing).map_err(graph_failure)?;
+        let commit = layer_row(&writing, &layer)
+            .map_err(graph_failure)?
+            .ok_or_else(no_graph)?
+            .commit_sha;
+        let checked = Checked {
+            repo: repo.clone(),
+            layer,
+            commit,
+        };
+        let written = work(&writing, &checked)?;
+        writing.commit().map_err(graph_failure)?;
+        Ok(written)
     };
-    let (row, line) = work(&writing, &checked)?;
-    writing.commit().map_err(failure)?;
+    let (row, line) = written()
+        .map_err(|fail| fail.with_damage_advice(OnDamage::Export, &file, &repo, name_repo))?;
     Ok(vec![if values.flag("json") {
         js_json::stringify_indented(&row, "  ")
     } else {
@@ -260,13 +281,13 @@ fn holds(db: &Connection, entry: &Entry, name: &str) -> Result<bool, Fail> {
         [name],
         |row| row.get(0),
     )
-    .map_err(failure)
+    .map_err(graph_failure)
 }
 
 fn names(db: &Connection, entry: &Entry) -> Result<Vec<String>, Fail> {
     db.prepare(&format!("SELECT name FROM {} ORDER BY name", entry.table))
         .and_then(|mut all| all.query_map([], |row| row.get(0))?.collect())
-        .map_err(failure)
+        .map_err(graph_failure)
 }
 
 fn to_value(row: impl Serialize) -> Result<Value, Fail> {
@@ -299,6 +320,7 @@ fn remove<T>(
         return Ok(vec![entry.usage.to_string()]);
     };
     write(&values, here, |db, _| {
+        let name = held_name(db, entry, &name)?;
         if !holds(db, entry, &name)? {
             let held = names(db, entry)?;
             let held = if held.is_empty() {
@@ -311,7 +333,7 @@ fn remove<T>(
                 entry.word
             )));
         }
-        match run(db, &name).map_err(failure)? {
+        match run(db, &name).map_err(graph_failure)? {
             Written::Removed { removed } => {
                 let line = format!("Removed {} {removed}.", entry.word);
                 Ok((json!({ "removed": removed }), line))
@@ -366,7 +388,8 @@ fn area_set(args: &[String], here: &Here) -> Result<Out, Fail> {
         name,
     };
     write(&values, here, |db, checked| {
-        let existing = area_list::area_answer(db, &input.name).map_err(failure)?;
+        input.name = held_name(db, &AREA, &input.name)?;
+        let existing = area_list::area_answer(db, &input.name).map_err(graph_failure)?;
         let existed = existing.is_some();
         // `upsert_area` replaces the symbols placed by name with those given, so the ones to keep are given again.
         if input.symbols.is_none() {
@@ -380,7 +403,7 @@ fn area_set(args: &[String], here: &Here) -> Result<Out, Fail> {
                     .collect()
             });
         }
-        match upsert_area(db, &actor(), &input, &checked.commit).map_err(failure)? {
+        match upsert_area(db, &actor(), &input, &checked.commit).map_err(graph_failure)? {
             Written::Area { area } => {
                 let files = counted(usize::try_from(area.files).unwrap_or(0), "file", "files");
                 let what = match area.symbols.len() {
@@ -433,7 +456,7 @@ pub fn concept_set(args: &[String], here: &Here) -> Result<Out, Fail> {
             "concept set needs at least one --anchor <path[#Qualified.name]>".into(),
         ));
     }
-    let input = ConceptInput {
+    let mut input = ConceptInput {
         name,
         kind,
         body,
@@ -441,12 +464,13 @@ pub fn concept_set(args: &[String], here: &Here) -> Result<Out, Fail> {
         design_page: values.text("design-page").map(str::to_string),
     };
     write(&values, here, |db, checked| {
+        input.name = held_name(db, &CONCEPT, &input.name)?;
         let existed = holds(db, &CONCEPT, &input.name)?;
         let mut read = lazy_commit_reader(&here.env, &checked.repo, &checked.commit);
-        let written =
-            upsert_concept(db, &actor(), &input, &checked.commit, &mut read).map_err(failure)?;
+        let written = upsert_concept(db, &actor(), &input, &checked.commit, &mut read)
+            .map_err(GraphError::from)?;
         let Some(concept) = written.concept else {
-            let mut reasons = Vec::new();
+            let mut reasons: Vec<String> = written.reason.into_iter().collect();
             if !written.missing.is_empty() {
                 reasons.push(format!(
                     "these anchors name no file or symbol of {}: {}",
@@ -485,11 +509,11 @@ fn database_set(args: &[String], here: &Here) -> Result<Out, Fail> {
         purpose: required(&values, &DATABASE, "purpose")?,
         include: list(&values, "include"),
         exclude: Some(list(&values, "exclude")),
-        name,
+        name: js_trim(&name).to_string(),
     };
     write(&values, here, |db, checked| {
         let existed = holds(db, &DATABASE, &input.name)?;
-        match upsert_database(db, &actor(), &input).map_err(failure)? {
+        match upsert_database(db, &actor(), &input).map_err(graph_failure)? {
             Written::Database { database } => {
                 let what = format!("the statements in {}", database.include.join(", "));
                 let line = set_line(&DATABASE, &database.name, existed, &what, checked);

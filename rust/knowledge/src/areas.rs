@@ -110,7 +110,8 @@ pub fn recheck_areas(
     ensure_tests_area(db, program.unwrap_or(PROGRAM_NAME))?;
     let files = layer_files(db, layer)?;
     let gone = recheck_placements(db, layer)?;
-    // An area imported before any layer was built (`transfer`) has no size yet: this check gives it one.
+    // An imported area (`transfer`) has no size until a check finds files its patterns include: this one
+    // gives it, unless they are still absent. A size of 0 a write or a check gave it stays.
     let unsized_yet: HashSet<String> = db
         .prepare("SELECT id FROM areas WHERE checked_sha IS NULL AND written_count = 0")?
         .query_map([], |row| row.get(0))?
@@ -123,7 +124,9 @@ pub fn recheck_areas(
     for area in list_areas(db)? {
         let count = i64::try_from(files.iter().filter(|file| holds(&area, file)).count())
             .unwrap_or(i64::MAX);
-        let when_written = if unsized_yet.contains(area.id()) && !area.builtin() {
+        let is_unsized = unsized_yet.contains(area.id()) && !area.builtin();
+        let is_absent = area.includes_any() && !files.iter().any(|file| area.includes(file));
+        let when_written = if is_unsized {
             db.prepare_cached("UPDATE areas SET written_count = ? WHERE id = ?")?
                 .execute(params![count, area.id()])?;
             count
@@ -153,7 +156,13 @@ pub fn recheck_areas(
         db.prepare_cached(
             "UPDATE areas SET status = ?, status_reason = ?, file_count = ?, checked_sha = ? WHERE id = ?",
         )?
-        .execute(params![status, reason, count, commit, area.id()])?;
+        .execute(params![
+            status,
+            reason,
+            count,
+            (!(is_unsized && is_absent)).then_some(commit),
+            area.id()
+        ])?;
     }
     Ok(())
 }

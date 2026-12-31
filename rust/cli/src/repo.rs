@@ -358,6 +358,8 @@ pub enum OnDamage {
     Export,
     /// With moving the file, as the export itself is what failed.
     Move,
+    /// With moving the file, which a host named and no command of the repo opens.
+    Host,
 }
 
 /// What to do about the damaged graph file `file` of `repo`. No step and no command removes it, as
@@ -391,6 +393,16 @@ pub fn damage_advice(start: OnDamage, file: &str, repo: &str, name_repo: bool) -
                 "The code graph file {file} is damaged, and the areas, concepts and databases declared in it cannot be read from it. In this order:"
             ),
             vec![aside, index, format!("{import} an earlier export")],
+        ),
+        OnDamage::Host => (
+            format!(
+                "The code graph file {file} is damaged. It may hold the only copy of the areas, concepts and databases declared in it. In this order:"
+            ),
+            vec![
+                aside,
+                "let the program that made the file build it again".to_string(),
+                "import what was declared from an earlier export".to_string(),
+            ],
         ),
     };
     let steps = steps.iter().enumerate();
@@ -546,7 +558,7 @@ pub fn open_read(
     reference: Option<&str>,
     read_only: bool,
     name_repo: bool,
-) -> Result<GraphRead, String> {
+) -> Result<GraphRead, GraphError> {
     open_source(
         env,
         repo,
@@ -554,7 +566,7 @@ pub fn open_read(
         read_only,
         name_repo,
         &Source::default(),
-        &mut |file| Graph::open(file).map_err(|error| error.message),
+        &mut |file| Ok(Graph::open(file)?),
     )
 }
 
@@ -569,8 +581,8 @@ pub fn open_source(
     read_only: bool,
     name_repo: bool,
     source: &Source,
-    open: &mut dyn FnMut(&str) -> Result<Graph, String>,
-) -> Result<GraphRead, String> {
+    open: &mut dyn FnMut(&str) -> Result<Graph, GraphError>,
+) -> Result<GraphRead, GraphError> {
     let target = reference.unwrap_or("HEAD").to_string();
     let no_graph = || {
         format!(
@@ -584,11 +596,12 @@ pub fn open_source(
     {
         return Err(format!(
             "no code graph at {file}; name the graph database file a code-graph index or a host built"
-        ));
+        )
+        .into());
     }
     let file = source_file(env, repo, source);
     if named.is_none() && !Path::new(&file).exists() {
-        return Err(no_graph());
+        return Err(no_graph().into());
     }
     let target_commit = match reference {
         None => resolve_commit(env, repo, "HEAD"),
@@ -604,24 +617,26 @@ pub fn open_source(
         if version != GRAPH_SCHEMA_VERSION {
             return Err(format!(
                 "the code graph at {file} has schema {version}, not {GRAPH_SCHEMA_VERSION}; an ordinary open upgrades an older one, and a newer one needs a newer {PROGRAM}"
-            ));
+            )
+            .into());
         }
     } else {
         if version > GRAPH_SCHEMA_VERSION && !read_only {
             return Err(format!(
                 "the code graph at {file} was made by a newer {PROGRAM} (schema {version}); update {PROGRAM}"
-            ));
+            )
+            .into());
         }
         refuse_other_schema(&mut graph, &file, repo, &target, name_repo)?;
     }
-    graph.begin_reading().map_err(|error| error.message)?;
+    graph.begin_reading()?;
     let layer_name = match &source.layer {
         Some(layer) => Some(layer.clone()),
         None => read_layer(env, graph.connection(), repo, target_commit.as_deref())
-            .map_err(|error| format!("{file}: {error}"))?,
+            .map_err(|error| GraphError::of(format!("{file}: {error}"), &error))?,
     };
     let info = match &layer_name {
-        Some(layer) => graph.layer_info(layer).map_err(|error| error.message)?,
+        Some(layer) => graph.layer_info(layer)?,
         None => None,
     };
     let (Some(layer_name), Some(layer)) = (&layer_name, info) else {
@@ -637,10 +652,11 @@ pub fn open_source(
             return Err(format!(
                 "the code graph at {file} holds the diff layers code-graph diff builds, but neither {}; {build}",
                 unnamed_layers(env, repo)
-            ));
+            )
+            .into());
         }
         if named.is_none() && source.layer.is_none() {
-            return Err(no_graph());
+            return Err(no_graph().into());
         }
         let missing = match &layer_name {
             Some(layer) => format!(
@@ -649,9 +665,9 @@ pub fn open_source(
             ),
             None => format!("neither {}", unnamed_layers(env, repo)),
         };
-        return Err(format!(
-            "{missing} in the code graph at {file}; name a layer the graph holds"
-        ));
+        return Err(
+            format!("{missing} in the code graph at {file}; name a layer the graph holds").into(),
+        );
     };
     Ok(GraphRead {
         graph,

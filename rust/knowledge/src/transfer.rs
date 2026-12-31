@@ -78,6 +78,8 @@ struct DeclaredDatabase {
 /// list in its stored order. The built-in "tests" area is among the areas, since `upsert_area` lets
 /// its patterns be changed.
 ///
+/// A graph of an older schema is read as it is, without the tables and the column its schema has not yet.
+///
 /// It reads the declared tables themselves and none of their indexes, so damage anywhere else in the
 /// file does not stop it, and it fails whole on damage in them (`refuse_damaged_tables`).
 pub fn export_knowledge(db: &Connection) -> rusqlite::Result<String> {
@@ -97,20 +99,40 @@ pub fn export_knowledge(db: &Connection) -> rusqlite::Result<String> {
     Ok(text + "\n")
 }
 
-/// The tables an export reads.
-const DECLARED_TABLES: [&str; 5] = [
-    "areas",
-    AREA_PLACEMENTS.name,
-    "concepts",
-    CONCEPT_ANCHORS.name,
-    "databases",
+/// The tables that hold what people and agents declared, which an export reads, each with the first
+/// schema that has it.
+pub const DECLARED_TABLES: [(&str, i64); 5] = [
+    ("areas", 1),
+    ("concepts", 1),
+    (CONCEPT_ANCHORS.name, 1),
+    (AREA_PLACEMENTS.name, 20),
+    ("databases", 22),
 ];
+
+/// The first schema whose concepts have a design page.
+const DESIGN_PAGE_SINCE: i64 = 17;
+
+fn schema_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+/// Whether the graph's schema is older than the first that has the declared table `table`. One its
+/// schema has and the file lacks is damage, which the read of it then fails on.
+fn predates(db: &Connection, table: &str) -> rusqlite::Result<bool> {
+    let version = schema_version(db)?;
+    Ok(DECLARED_TABLES
+        .iter()
+        .any(|(name, since)| *name == table && version < *since))
+}
 
 /// Fails with SQLite's own code for a damaged file when a declared table is damaged in a way that a
 /// read of its rows need not meet: rows its index still holds and it lacks, or a page of it that
 /// SQLite's integrity check refuses. Damage in an index alone is none, as an export reads no index.
 fn refuse_damaged_tables(db: &Connection) -> rusqlite::Result<()> {
-    for table in DECLARED_TABLES {
+    for (table, _) in DECLARED_TABLES {
+        if predates(db, table)? {
+            continue;
+        }
         let damaged = |what: String| {
             Err(rusqlite::Error::SqliteFailure(
                 rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
@@ -185,6 +207,9 @@ fn places_by_owner(
 ) -> rusqlite::Result<HashMap<String, Vec<(String, String)>>> {
     let PlaceTable { name, owner } = table;
     let mut places: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    if predates(db, name)? {
+        return Ok(places);
+    }
     let mut all = db.prepare(&format!(
         "SELECT {owner}, path, qualified_name FROM {name} NOT INDEXED ORDER BY {owner}, ordinal"
     ))?;
@@ -230,29 +255,39 @@ fn declared_areas(db: &Connection) -> rusqlite::Result<Vec<DeclaredArea>> {
 
 fn declared_concepts(db: &Connection) -> rusqlite::Result<Vec<DeclaredConcept>> {
     let mut anchors = places_by_owner(db, CONCEPT_ANCHORS)?;
-    db.prepare("SELECT id, name, kind, body, design_page FROM concepts NOT INDEXED ORDER BY name")?
-        .query_map([], |row| {
-            let id: String = row.get(0)?;
-            Ok(DeclaredConcept {
-                name: row.get(1)?,
-                kind: row.get(2)?,
-                body: row.get(3)?,
-                design_page: row.get(4)?,
-                anchors: anchors
-                    .remove(&id)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(path, qualified_name)| DeclaredAnchor {
-                        path,
-                        qualified_name,
-                    })
-                    .collect(),
-            })
-        })?
-        .collect()
+    let design_page = if schema_version(db)? < DESIGN_PAGE_SINCE {
+        "NULL"
+    } else {
+        "design_page"
+    };
+    db.prepare(&format!(
+        "SELECT id, name, kind, body, {design_page} FROM concepts NOT INDEXED ORDER BY name"
+    ))?
+    .query_map([], |row| {
+        let id: String = row.get(0)?;
+        Ok(DeclaredConcept {
+            name: row.get(1)?,
+            kind: row.get(2)?,
+            body: row.get(3)?,
+            design_page: row.get(4)?,
+            anchors: anchors
+                .remove(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(path, qualified_name)| DeclaredAnchor {
+                    path,
+                    qualified_name,
+                })
+                .collect(),
+        })
+    })?
+    .collect()
 }
 
 fn declared_databases(db: &Connection) -> rusqlite::Result<Vec<DeclaredDatabase>> {
+    if predates(db, "databases")? {
+        return Ok(Vec::new());
+    }
     Ok(list_databases(db)?
         .into_iter()
         .map(|database| DeclaredDatabase {

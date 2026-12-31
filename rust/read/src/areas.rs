@@ -70,6 +70,13 @@ impl Area {
         !self.include.is_empty()
     }
 
+    /// Whether one of its patterns to include files by matches `path`, whatever it leaves out.
+    pub fn includes(&self, path: &str) -> bool {
+        self.include
+            .iter()
+            .any(|(_, matcher)| matcher.is_match(path))
+    }
+
     /// Whether it is the built-in "tests" area.
     pub fn builtin(&self) -> bool {
         self.builtin

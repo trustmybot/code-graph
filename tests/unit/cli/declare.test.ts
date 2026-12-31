@@ -8,7 +8,7 @@ import { existsSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { runCli } from "../rust-cli.ts";
-import { BASE_LAYER, buildLayer, GRAPH_SCHEMA_VERSION, graphDbPath, listConcepts, listDatabases, openGraphDb, openGraphDbReadOnly } from "../../../src/index.ts";
+import { BASE_LAYER, buildLayer, GRAPH_SCHEMA_VERSION, graphDbPath, listConcepts, listDatabases, openGraphDb, openGraphDbReadOnly, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { GraphSession, TOOLS } from "../../../src/mcp/index.ts";
 import { git } from "../../lib/git.ts";
 import { openSqlite } from "../../lib/graph-file.ts";
@@ -185,6 +185,40 @@ describe("code-graph area", () => {
     await refused(1, "has areas nested in it (cart)", "area", "remove", "shop");
     await refused(1, "built in and cannot be removed", "area", "remove", "tests");
     await refused(1, "no area new in the code graph; the areas it has: cart, shop, tests", "area", "remove", "new");
+  });
+});
+
+describe("an entry whose name starts or ends with a space", () => {
+  test("is refused when new, and one the graph holds is replaced and removed", async () => {
+    await index();
+    const db = openGraphDb(repo);
+    const actor = { kind: "human" } as const;
+    const area = (name: string) => upsertArea(db, actor, { name, purpose: "x", include: ["src/**"], exclude: [] }, commit);
+    const concept = (name: string) => upsertConcept(db, actor, { name, kind: "rule", body: "x", anchors: [{ path: "src/shop.ts", qualifiedName: "" }] }, { repoDir: repo, commit });
+    try {
+      for (const name of [" shop", "shop ", "\tshop", " "]) {
+        const says = name.trim() === "" ? "must not be blank" : "must not start or end with white space";
+        expect(area(name)).toEqual({ reason: expect.stringContaining(says) });
+        expect(concept(name)).toMatchObject({ concept: null, missing: [], reason: expect.stringContaining(says) });
+      }
+      expect(listConcepts(db)).toEqual([]);
+      // As a version that took such names left them.
+      expect(area("shop")).toHaveProperty("area");
+      expect(concept("shop").concept).not.toBeNull();
+      for (const table of ["areas", "concepts"]) db.run(`UPDATE ${table} SET name = ' shop ' WHERE name = 'shop'`);
+      expect(area(" shop ")).toHaveProperty("area");
+      expect(concept(" shop ").concept).not.toBeNull();
+    } finally {
+      db.close();
+    }
+    const spaced = (args: string[]) => args.map((arg) => (arg === "shop" || arg === "checkout" ? " shop " : arg));
+    expect(await ok(...spaced(SHOP), "--include", "src/shop.ts")).toStartWith("Replaced area  shop : 1 file;");
+    expect(await ok(...spaced(CHECKOUT), "--anchor", "src/shop.ts")).toStartWith("Replaced concept  shop : a flow");
+    // With no entry of that very name, the spaces are left out, as before.
+    expect(await ok("area", "set", " login ", "--purpose", "x", "--include", "src/login.ts")).toStartWith("Added area login:");
+    expect(await ok("area", "remove", "login ")).toBe("Removed area login.");
+    expect(await ok("area", "remove", " shop ")).toBe("Removed area  shop .");
+    expect(await ok("concept", "remove", " shop ")).toBe("Removed concept  shop .");
   });
 });
 

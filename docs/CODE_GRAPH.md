@@ -744,7 +744,8 @@ What happens when a pattern matches no file, a file is in no area or an area bre
 
 - **Where they are kept.** In `graph.db` alone ([What the file holds](#what-the-file-holds)), never in a file of the repo, so nothing is committed and another clone does not get them. An index keeps them; deleting `.code-graph/` deletes them, unless they were exported ([Exporting and importing what is declared](#exporting-and-importing-what-is-declared)).
 - **`list` reads them back**, opening the graph read-only as every read does. `area list` answers as the tool `code_graph_area_list`: each area with its purpose, parent, patterns, the symbols it holds by name (`symbols`), file count and status with its reason, then the files in no area. The tool is listed for every graph; with no area but the built-in ones, a `note` says that none is declared and that `area set` declares one. `database list` answers each named database with its purpose and patterns. With none declared, each names its `set` command. The concepts' list is `concept list` ([Concepts](#concepts)).
-- **`set` adds the entry or replaces the whole of it.** An option left out is empty in the new entry. The one exception: an area written without `--place` keeps the symbols it places by name. To drop them all, remove the area and write it again.
+- **`set` adds the entry or replaces the whole of it.** An option left out is empty in the new entry. The one exception: an area written without `--place` keeps the symbols it places by name. To drop them all, remove the area and write it again. The package's `upsertArea` has no such exception: a call without `symbols` deletes them.
+- **A new name must not start or end with white space**, which no reader sees. `set` and `remove` leave it out of the name given, and the package's `upsertArea` and `upsertConcept` refuse such a name, as they do a blank one. An entry an older version stored under such a name is still replaced and removed by that name, spaces included, and an import still brings it back.
 - **What a write is checked against** is what an index re-checks against: a host's `base` in a graph a host marked, else the layer built last. The answer names the layer and its commit. A file added since that commit is not found until `code-graph index` runs again.
 - **Exit codes.** A refused write exits 1, says why and changes nothing. A wrong or missing option exits 2. Removing a name the graph does not hold exits 1 and lists the names it does. With no graph built, each command says to run `code-graph index` first.
 - **A host's graph.** The commands write in it too, and the host sees the entries. One with an older schema is refused and left as it is, as `index` refuses it.
@@ -763,16 +764,19 @@ Areas, concepts and named databases are written by people and agents, so no buil
 
 **To recover from a damaged graph**, in this order:
 
-1. Run `code-graph knowledge export --out <a new file>`. It works when the damage is elsewhere in the file, since it reads only the tables of what was declared.
+1. Run `code-graph knowledge export --out <a new file>`. It works when the damage is elsewhere in the file, since it reads only the tables of what was declared. It reads a graph of any older schema too, as it is: `index` could not upgrade a damaged one first.
 2. Move `.code-graph/graph.db` aside, with `graph.db-wal` and `graph.db-shm` when they are there, and keep them.
 3. Run `code-graph index`, which builds a new graph.
 4. Run `code-graph knowledge import <file>` with the file of step 1, or an earlier export when step 1 failed.
 
-When `index` or `knowledge import` stops on the damage, its error names the file and prints these steps. When `knowledge export` itself does, the declared entries cannot be read from the file: it writes nothing, never a part of them, and its steps start at the move. The file is judged damaged by SQLite's result code (`SQLITE_CORRUPT`, `SQLITE_NOTADB`) or by a table its schema version says it has and it lacks, never by the words of an error. No command moves or removes the file, as it may hold the only copy of what was declared.
+When a command or an MCP tool stops on the damage, its error names the file and prints these steps. For a graph file that a host named to the tools, the steps leave the building to the host. When `knowledge export` itself does, the declared entries cannot be read from the file: it writes nothing, never a part of them, and its steps start at the move. The file is judged damaged by SQLite's result code (`SQLITE_CORRUPT`, `SQLITE_NOTADB`), by a table its schema version says it has and it lacks, or by a stored text that is no UTF-8 or a stored parse that is not readable, never by the words of an error. No command moves or removes the file, as it may hold the only copy of what was declared.
+
+**Overwritten bytes that still look valid are not detected.** The file has no checksums, so a letter changed inside a purpose, a concept's body or a path is read, and exported, as if someone had written it. Compare an export of a graph you suspect with an earlier one.
 
 **`code-graph knowledge export [--out <file>]`** writes them as one JSON text to the file, or to standard output, and then writes no file ([transfer.rs](../rust/knowledge/src/transfer.rs)). It only reads the graph. code-graph puts nothing in a repo's history, so keep the file outside the repo.
 
 - **`--out` replaces a file whole or not at all.** The text goes to a new file beside it, which then takes its name, so a full disk leaves the old export as it was. A symlink is followed to its target. The new file is never readable by more people than the one it replaces.
+- **A file that can be written only in place is refused**, and the error says why: its folder takes no new file, or the file is mounted by itself, as a container's bind mount is. Writing in place could leave half an export. Name a file in another folder, or leave out `--out` and send the output to the file.
 - **A pipe, a device or an open file (`/dev/stdout`, `/dev/fd/3`) is written directly**, after what it holds. `--out /dev/stdout` gives the text alone, as with no `--out`.
 - **`--out` never replaces the graph.** The export is refused, with nothing written, when the file is `graph.db` or one SQLite keeps beside it (`-wal`, `-shm`, `-journal`), also through a relative path, a symlink, a hard link or another letter case where the file system ignores case. Edge case: on Windows a hard link to the graph is not refused; only that name gets the new file, and the graph stays.
 - **A graph with nothing declared replaces no file.** The export is refused, since after a lost graph it would put an empty file in the place of a good one. The built-in "tests" area counts only once someone changed it. A file that is not there yet is written.
@@ -1747,6 +1751,7 @@ flowchart TD
 | A rebuild | Areas are kept and re-checked, as concepts are |
 | An area matches no file at a re-check | Marked broken |
 | An area's size moved by more than a quarter since it was written | Marked for the planner to look at |
+| An area is imported while none of its files is there | Broken, with no size yet. The first check that finds files its patterns include gives it its size |
 | A search or a scope names an unknown area | Refused, with the list of areas |
 
 Where an area shows:

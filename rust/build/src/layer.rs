@@ -186,8 +186,9 @@ fn cached_parse(
     Ok(Some((extraction, error)))
 }
 
-fn parse_extraction(text: &str) -> Result<Extraction, String> {
-    serde_json::from_str(text).map_err(|e| format!("a stored extraction is not readable: {e}"))
+fn parse_extraction(text: &str) -> Result<Extraction, GraphError> {
+    serde_json::from_str(text)
+        .map_err(|e| GraphError::damage(format!("a stored extraction is not readable: {e}")))
 }
 
 fn store_parse(

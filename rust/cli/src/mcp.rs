@@ -14,11 +14,11 @@
 //! response's keys as `jsonrpc, id, result` and a tool's in its own struct order, and the answers
 //! here must be the TypeScript server's text, `{"result":…,"jsonrpc":"2.0","id":…}`, key for key.
 use crate::build_setup::strategy_of;
-use crate::commands::{self, Fail};
+use crate::commands::{self, Fail, value};
 use crate::concept_list;
 use crate::diff::{DIFF_FORMS, DiffForm, Revision, diff_form, diff_json};
 use crate::old_names::with_new_names;
-use crate::repo::{self, GraphRead, Source};
+use crate::repo::{self, GraphRead, OnDamage, Source};
 use code_graph_build::git_source::resolve_commit;
 use code_graph_read::GraphCache;
 use code_graph_read::{
@@ -263,11 +263,6 @@ fn texts_of(input: &Map<String, Value>, key: &str) -> Option<Vec<String>> {
     })
 }
 
-fn to_value<T: serde::Serialize>(answer: T) -> Result<Value, String> {
-    serde_json::to_value(answer)
-        .map_err(|error| format!("could not write the answer as JSON: {error}"))
-}
-
 fn fail_text(fail: Fail) -> String {
     match fail {
         Fail::Usage(message) | Fail::Failure(message) | Fail::Graph(GraphError { message, .. }) => {
@@ -332,37 +327,32 @@ fn areas_of(input: &Map<String, Value>) -> read::AreaOptions {
 }
 
 /// The tool's answer from the graph, for the checked input.
-fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<Answer, String> {
+fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<Answer, Fail> {
     let graph = &read.graph;
     let layer = read.layer.as_str();
     let json = match name {
-        "code_graph_map" => to_value(
-            read::project_map(
-                graph,
-                layer,
-                text_of(input, "path").as_deref(),
-                number_of(input, "depth"),
-            )
-            .map_err(|e| e.message)?,
-        )?,
+        "code_graph_map" => value(read::project_map(
+            graph,
+            layer,
+            text_of(input, "path").as_deref(),
+            number_of(input, "depth"),
+        )?)?,
         "code_graph_find" => {
             let query = text_of(input, "query").unwrap_or_default();
-            commands::find_answer(read, &query, number_of(input, "k"), Some(&areas_of(input)))
-                .map_err(fail_text)?
+            commands::find_answer(read, &query, number_of(input, "k"), Some(&areas_of(input)))?
         }
         "code_graph_symbol" => {
             let name = text_of(input, "name").unwrap_or_default();
-            commands::symbol_answer(read, &name, text_of(input, "path").as_deref())
-                .map_err(fail_text)?
+            commands::symbol_answer(read, &name, text_of(input, "path").as_deref())?
         }
         "code_graph_scope" => {
             let objective = text_of(input, "objective").unwrap_or_default();
             let anchors = texts_of(input, "anchors").unwrap_or_default();
             if repo::js_trim(&objective).is_empty() && anchors.is_empty() {
-                return Err(format!(
+                return Err(Fail::Failure(format!(
                     "code_graph_scope needs an objective or at least one anchor, got objective {} and no anchors",
                     js_json::stringify(&Value::String(objective))
-                ));
+                )));
             }
             let options = read::ScopeOptions {
                 objective,
@@ -372,10 +362,10 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 area: text_of(input, "area"),
                 skip: texts_of(input, "skip_areas"),
             };
-            commands::scope_answer(read, &options).map_err(fail_text)?
+            commands::scope_answer(read, &options)?
         }
         "code_graph_stats" => {
-            let stats = commands::stats_answer(read).map_err(fail_text)?;
+            let stats = commands::stats_answer(read)?;
             return Ok(Answer::Text(lines::stats_lines(&stats)));
         }
         "code_graph_unresolved" => {
@@ -389,14 +379,14 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 offset: number_of(input, "offset"),
                 sites: number_of(input, "sites"),
             };
-            let result = unresolved::unresolved_calls_of(graph, layer, &options).map_err(|e| {
-                if e.message.starts_with("no area ") {
-                    format!("{}; call code_graph_area_list to see them", e.message)
-                } else {
-                    e.message
-                }
-            })?;
-            to_value(result)?
+            let result =
+                unresolved::unresolved_calls_of(graph, layer, &options).map_err(|mut e| {
+                    if e.message.starts_with("no area ") {
+                        e.message += "; call code_graph_area_list to see them";
+                    }
+                    e
+                })?;
+            value(result)?
         }
         "code_graph_duplicates" => {
             let options = DuplicatesOptions {
@@ -408,7 +398,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            to_value(duplicates::duplicates_of(graph, layer, &options).map_err(|e| e.message)?)?
+            value(duplicates::duplicates_of(graph, layer, &options)?)?
         }
         "code_graph_dead" => {
             let options = DeadCodeOptions {
@@ -419,7 +409,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            to_value(dead_code::dead_code_of(graph, layer, &options).map_err(|e| e.message)?)?
+            value(dead_code::dead_code_of(graph, layer, &options)?)?
         }
         "code_graph_impact" => {
             let name = text_of(input, "name").unwrap_or_default();
@@ -431,42 +421,36 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            commands::impact_answer(read, &name, &options).map_err(fail_text)?
+            commands::impact_answer(read, &name, &options)?
         }
         "code_graph_tests_for" => {
             let names = texts_of(input, "names").unwrap_or_default();
             if names.is_empty() {
-                return Err("code_graph_tests_for needs at least one name in names, got []".into());
+                return Err(Fail::Failure(
+                    "code_graph_tests_for needs at least one name in names, got []".into(),
+                ));
             }
-            to_value(
-                read::tests_for(
-                    graph,
-                    layer,
-                    &names,
-                    text_of(input, "path").as_deref(),
-                    number_of(input, "limit"),
-                )
-                .map_err(|e| e.message)?,
-            )?
+            value(read::tests_for(
+                graph,
+                layer,
+                &names,
+                text_of(input, "path").as_deref(),
+                number_of(input, "limit"),
+            )?)?
         }
         "code_graph_path" => {
             let from = text_of(input, "from").unwrap_or_default();
             let to = text_of(input, "to").unwrap_or_default();
-            to_value(
-                read::call_paths(
-                    graph,
-                    layer,
-                    &from,
-                    &to,
-                    number_of(input, "max_depth"),
-                    text_of(input, "path").as_deref(),
-                )
-                .map_err(|e| e.message)?,
-            )?
+            value(read::call_paths(
+                graph,
+                layer,
+                &from,
+                &to,
+                number_of(input, "max_depth"),
+                text_of(input, "path").as_deref(),
+            )?)?
         }
-        "code_graph_area_list" => {
-            area_list_answer(read, number_of(input, "unplaced")).map_err(|e| e.message)?
-        }
+        "code_graph_area_list" => area_list_answer(read, number_of(input, "unplaced"))?,
         "code_graph_edges" => {
             let options = AreaEdgesOptions {
                 from: text_of(input, "from"),
@@ -478,17 +462,13 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                 limit: number_of(input, "limit"),
                 offset: number_of(input, "offset"),
             };
-            let result = area_edges::area_edges_of(graph, layer, &options).map_err(|e| {
+            let result = area_edges::area_edges_of(graph, layer, &options).map_err(|mut e| {
                 if e.message.starts_with("no area ") {
-                    format!(
-                        "{}; call code_graph_area_list to see each area with its files",
-                        e.message
-                    )
-                } else {
-                    e.message
+                    e.message += "; call code_graph_area_list to see each area with its files";
                 }
+                e
             })?;
-            to_value(result)?
+            value(result)?
         }
         "code_graph_concept_list" => match text_of(input, "name") {
             None => {
@@ -504,7 +484,7 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                     limit: number_of(input, "limit"),
                     offset: number_of(input, "offset"),
                 };
-                concept_list::list_answer(read, &options).map_err(fail_text)?
+                concept_list::list_answer(read, &options)?
             }
             Some(name) => {
                 // A query beside a name has always been left out; the other fields would be too, unsaid.
@@ -512,19 +492,18 @@ fn answer(name: &str, read: &GraphRead, input: &Map<String, Value>) -> Result<An
                     .keys()
                     .find(|field| !["name", "query"].contains(&field.as_str()))
                 {
-                    return Err(format!(
+                    return Err(Fail::Failure(format!(
                         "code_graph_concept_list reads one concept by name and takes no {field} with it; leave out name to list concepts"
-                    ));
+                    )));
                 }
                 concept_list::named_answer(
                     read,
                     &name,
                     "call code_graph_concept_list without name to see the concepts it has",
-                )
-                .map_err(fail_text)?
+                )?
             }
         },
-        other => return Err(format!("no answer for {other}")),
+        other => return Err(Fail::Failure(format!("no answer for {other}"))),
     };
     Ok(Answer::Json(json))
 }
@@ -604,7 +583,7 @@ impl Session {
     }
 
     /// Opens the graph for one read, with the file kept open since the last read when unchanged.
-    fn open(&self, env: &ProcessEnv) -> Result<GraphRead, String> {
+    fn open(&self, env: &ProcessEnv) -> Result<GraphRead, GraphError> {
         let mut graphs = self.graphs();
         repo::open_source(
             env,
@@ -613,7 +592,7 @@ impl Session {
             true,
             true,
             &self.source,
-            &mut |file| graphs.take(file).map_err(|error| error.message),
+            &mut |file| Ok(graphs.take(file)?),
         )
     }
 
@@ -630,7 +609,7 @@ impl Session {
         &self,
         env: &ProcessEnv,
         answer: impl FnOnce(&GraphRead) -> T,
-    ) -> Result<T, String> {
+    ) -> Result<T, GraphError> {
         let read = self.open(env)?;
         let result = answer(&read);
         self.done(read);
@@ -690,8 +669,22 @@ impl Session {
         let input = args.unwrap_or(&empty);
         match self.answer(env, tool, input, freshness) {
             Ok(texts) => text_result(texts, false),
-            Err(message) => text_result(vec![message], true),
+            Err(fail) => text_result(vec![fail_text(self.with_damage_advice(env, fail))], true),
         }
+    }
+
+    /// The failure of a call with what to do when the graph file it read is damaged.
+    fn with_damage_advice(&self, env: &ProcessEnv, fail: Fail) -> Fail {
+        if !matches!(fail, Fail::Graph(_)) {
+            return fail;
+        }
+        let file = repo::source_file(env, &self.repo, &self.source);
+        let start = if file == repo::graph_file(env, &self.repo) {
+            OnDamage::Export
+        } else {
+            OnDamage::Host
+        };
+        fail.with_damage_advice(start, &file, &self.repo, true)
     }
 
     fn answer(
@@ -700,9 +693,9 @@ impl Session {
         tool: &Tool,
         input: &Value,
         freshness: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, Fail> {
         // Bad input is named before the graph is opened, so it is said whatever state the graph is in.
-        let checked = validate(tool, input)?;
+        let checked = validate(tool, input).map_err(Fail::Failure)?;
         if tool.name == "code_graph_diff" {
             // A diff reads no layer the session serves: it builds its own sides' layers.
             return self.diff(env, tool, &checked);
@@ -720,12 +713,12 @@ impl Session {
         env: &ProcessEnv,
         tool: &Tool,
         input: &Map<String, Value>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, Fail> {
         self.diffs.within(|| {
             let answer = self.diff_answer(env, tool, input);
             // What a stopped diff says, a failure included, comes of the stop.
             if running::stopped() {
-                return Err(DIFF_STOPPED.to_string());
+                return Err(Fail::Failure(DIFF_STOPPED.to_string()));
             }
             answer
         })
@@ -736,20 +729,19 @@ impl Session {
         env: &ProcessEnv,
         tool: &Tool,
         input: &Map<String, Value>,
-    ) -> Result<Vec<String>, String> {
-        let form = diff_input_form(input)?;
+    ) -> Result<Vec<String>, Fail> {
+        let form = diff_input_form(input).map_err(Fail::Failure)?;
         for reference in named_refs(&form) {
             if resolve_commit(env, &self.repo, reference).is_none() {
-                return Err(format!(
+                return Err(Fail::Failure(format!(
                     "diff takes git diff's forms: {DIFF_FORMS}; {reference} names no commit in {}",
                     self.repo
-                ));
+                )));
             }
         }
-        let strategy = strategy_of(text_of(input, "strategy").as_deref()).map_err(fail_text)?;
+        let strategy = strategy_of(text_of(input, "strategy").as_deref())?;
         let file = repo::source_file(env, &self.repo, &self.source);
-        let answer =
-            diff_json(env, &self.repo, &file, &self.repo, &form, &strategy).map_err(fail_text)?;
+        let answer = diff_json(env, &self.repo, &file, &self.repo, &form, &strategy)?;
         Ok(vec![answer_cap::cap_answer(
             &js_json::stringify(&answer),
             &tool.fields(),
@@ -763,7 +755,7 @@ impl Session {
         read: &GraphRead,
         checked: &Map<String, Value>,
         freshness: bool,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<String>, Fail> {
         let answer = answer(&tool.name, read, checked)?;
         let lines = if freshness {
             read.freshness.lines(true)
@@ -1446,7 +1438,7 @@ mod tests {
         assert_eq!(read.freshness.json()["behind"], json!(false));
         drop(read);
         let next = crate::repo::open_read(&ProcessEnv::now(), &linked.repo(), None, false, false);
-        assert!(next.err().unwrap().starts_with("no code graph of "));
+        assert!(next.err().unwrap().message.starts_with("no code graph of "));
     }
 
     #[test]

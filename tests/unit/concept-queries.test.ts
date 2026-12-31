@@ -169,6 +169,44 @@ describe("a hundred concepts with long bodies", () => {
   });
 });
 
+describe("a concept whose anchors alone pass the size of an answer", () => {
+  test("is in the page cut, saying so, and the next page goes on after it", async () => {
+    const repo = path.join(scratch, "anchors");
+    const count = 600;
+    const commit = gitRepo(repo, { "src/many.ts": Array.from({ length: count }, (_, i) => `export function step${i}(): void {}\n`).join("") });
+    await index(repo, "name-based");
+    const db = openGraphDb(repo);
+    try {
+      for (const [name, n, body] of [["a", 1, "Short."], ["b", count, "Many."], ["c", 1, "Short."], ["d", count, "Many and long. ".repeat(3000)], ["e", 1, "Short."]] as const) {
+        const anchors = Array.from({ length: n }, (_, i) => ({ path: "src/many.ts", qualifiedName: `step${i}` }));
+        expect(upsertConcept(db, ACTOR, { name, kind: "flow", body, anchors }, { repoDir: repo, commit }).missing).toEqual([]);
+      }
+    } finally {
+      db.close();
+    }
+    const seen: string[] = [];
+    for (let offset: number | undefined = 0; offset !== undefined; ) {
+      const { text, json } = await tool(repo, { offset });
+      expect(text.length).toBeLessThanOrEqual(ANSWER_CAP);
+      for (const concept of json.concepts) {
+        seen.push(concept.name);
+        if (!["b", "d"].includes(concept.name)) continue;
+        expect(concept.anchors.length).toBeLessThan(count);
+        expect(json.answer_cut).toContain("concepts[0].anchors");
+        // The body of the one with both is cut too when its anchors' first row does not fit beside it.
+        if (concept.name === "b") expect(concept).toMatchObject({ body: "Many.", anchors: expect.arrayContaining([expect.objectContaining({ qualifiedName: "step0" })]) });
+      }
+      offset = json.nextOffset;
+    }
+    expect(seen).toEqual(["a", "b", "c", "d", "e"]);
+    // A page of that one concept, and the concept read by its name.
+    expect((await tool(repo, { offset: 1, limit: 1 })).json.concepts.map((c: { name: string }) => c.name)).toEqual(["b"]);
+    const named = await tool(repo, { name: "b" });
+    expect(named.json.concepts[0]).toMatchObject({ name: "b", body: "Many." });
+    expect(named.json.answer_cut).toContain("concepts[0].anchors");
+  });
+});
+
 describe("the concepts of a place", () => {
   const at = (options: { path?: string; area?: string; query?: string }): string[] => onGraph(repos["name-based"]!, (db) => names(conceptPage(db, MAIN_LAYER, options).concepts));
 

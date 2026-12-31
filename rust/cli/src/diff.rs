@@ -11,7 +11,7 @@
 use crate::args::{self, flag, text};
 use crate::build_setup::{TYPE_BASED, ignore_graph_folder, strategy_of, typescript_script};
 use crate::commands::{Fail, Out};
-use crate::repo::{self, Here, PROGRAM};
+use crate::repo::{self, Here, OnDamage, PROGRAM};
 use crate::usage;
 use code_graph_build::database::{
     DIFF_LAYER_PREFIX, diff_layer, drop_diff_layers, layer_row, open_graph_db, refresh_built_at,
@@ -26,7 +26,7 @@ use code_graph_build::layer::{
 use code_graph_read::diff::{
     BlobReader, Caller, Changed, Cut, DiffSymbol, EdgeTarget, MayCaller, Removed, SymbolRef,
 };
-use code_graph_read::{Graph, GraphDiff, graph_diff, js_json};
+use code_graph_read::{Graph, GraphDiff, GraphError, graph_diff, js_json};
 use code_graph_tools::room::room_for_both;
 use code_graph_tools::{CopyPlaces, ProcessEnv, machine_places};
 use rusqlite::{Connection, TransactionBehavior};
@@ -203,7 +203,7 @@ struct Tools<'a> {
 }
 
 fn sql_failure(error: rusqlite::Error) -> Fail {
-    Fail::Failure(error.to_string())
+    GraphError::from(error).into()
 }
 
 /// Whether the layer `layer` holds `commit` as `build_layer` would build it now with `strategy`
@@ -592,8 +592,11 @@ pub fn diff(args: &[String], here: &Here) -> Result<Out, Fail> {
         repo.clone()
     };
     let file = repo::graph_file(&here.env, &repo);
+    let name_repo = values.text("repo").is_some();
+    let advised = |fail: Fail| fail.with_damage_advice(OnDamage::Export, &file, &repo, name_repo);
     if values.flag("json") {
-        let answer = diff_json(&here.env, &repo, &file, &pathspec_folder, &form, &strategy)?;
+        let answer = diff_json(&here.env, &repo, &file, &pathspec_folder, &form, &strategy)
+            .map_err(advised)?;
         return Ok(vec![js_json::stringify_indented(&answer, "  ")]);
     }
     let Run {
@@ -601,7 +604,7 @@ pub fn diff(args: &[String], here: &Here) -> Result<Out, Fail> {
         candidate,
         answer,
         ..
-    } = run(&here.env, &repo, &file, &pathspec_folder, &form, &strategy)?;
+    } = run(&here.env, &repo, &file, &pathspec_folder, &form, &strategy).map_err(advised)?;
     let mut out = vec![format!(
         "{} -> {}: {} added, {} removed, {} changed",
         base.text(),

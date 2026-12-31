@@ -3,7 +3,7 @@
 //! marked broken, never dropped.
 use crate::clock::{new_id, now_iso};
 use crate::markdown::anchors_of;
-use crate::writes::Written;
+use crate::writes::{Written, name_refusal};
 use crate::{RecheckError, checked_layer, short_commit};
 use code_graph_read::js_text::js_trim;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -150,14 +150,16 @@ pub struct ConceptInput {
     pub design_page: Option<String>,
 }
 
-/// What `upsertConcept` answers: the concept written, or none with the anchors not found and what
-/// of the design page is gone.
+/// What `upsertConcept` answers: the concept written, or none with the anchors not found, what
+/// of the design page is gone and why its name is refused.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConceptWritten {
     pub concept: Option<code_graph_read::ConceptAnswer>,
     pub missing: Vec<String>,
     pub page_gone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// `upsertConcept`: writes a concept as `actor` (its JSON text) at `commit`, replacing the one of the
@@ -181,15 +183,6 @@ pub fn upsert_concept(
         Some(page) => design_page_gone(read, page)?,
         None => None,
     };
-    if !missing.is_empty() || page_gone.is_some() {
-        return Ok(ConceptWritten {
-            concept: None,
-            missing,
-            page_gone,
-        });
-    }
-    let page = input.design_page.as_deref().map(design_page_text);
-    let now = now_iso();
     let existing: Option<String> = db
         .query_row(
             "SELECT id FROM concepts WHERE name = ?",
@@ -197,6 +190,20 @@ pub fn upsert_concept(
             |row| row.get(0),
         )
         .optional()?;
+    let reason = match existing {
+        Some(_) => None,
+        None => name_refusal("a concept", &input.name),
+    };
+    if !missing.is_empty() || page_gone.is_some() || reason.is_some() {
+        return Ok(ConceptWritten {
+            concept: None,
+            missing,
+            page_gone,
+            reason,
+        });
+    }
+    let page = input.design_page.as_deref().map(design_page_text);
+    let now = now_iso();
     let id = match existing {
         Some(id) => {
             db.execute(
@@ -228,6 +235,7 @@ pub fn upsert_concept(
         concept: code_graph_read::concepts::concept(db, &id)?,
         missing: Vec::new(),
         page_gone: None,
+        reason: None,
     })
 }
 

@@ -8,6 +8,7 @@ pub mod write;
 
 use crate::git_source::lazy_commit_reader;
 use crate::id::new_id;
+use code_graph_knowledge::transfer::DECLARED_TABLES;
 use code_graph_knowledge::{RecheckError, checked_layer, recheck_areas, recheck_concepts};
 use code_graph_read::{GraphError, PROGRAM_NAME, newer_graph_refusal, open_read_only};
 use code_graph_tools::ProcessEnv;
@@ -354,15 +355,6 @@ pub fn recheck_against_current(
     }
     Ok(checking.commit()?)
 }
-
-/// The tables that hold what people and agents declared, each with the first schema that has it.
-const DECLARED_TABLES: [(&str, i64); 5] = [
-    ("areas", 1),
-    ("concepts", 1),
-    ("concept_anchors", 1),
-    ("area_placements", 20),
-    ("databases", 22),
-];
 
 /// Whether the graph file `file` lacks a table that its schema version says it has: any table of
 /// this build's schema, a declared one of an older schema. False for a file of a newer schema, whose
