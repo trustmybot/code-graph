@@ -8,7 +8,6 @@ use super::paths::{By, Value, make, relative};
 use super::scope::{Binder, ReceiverTypes};
 use super::{FUNCTION_NODES, field, is_field, is_target, key_text, lone_export, named, text};
 use crate::contract::{READS_FILE, RUNS};
-use crate::tree16::descendants_of_type;
 
 /// Node's functions that start a program: `f(program, [arguments])`.
 const PROGRAM_FUNCTIONS: [&str; 4] = ["spawn", "spawnSync", "execFile", "execFileSync"];
@@ -205,11 +204,13 @@ impl<'t, 's> Loads<'t, 's> {
             .zip(scope)
             .is_some_and(|(name, scope)| {
                 let written = text(self.src(), name);
-                own && descendants_of_type(scope, &["identifier", "shorthand_property_identifier"])
-                    .into_iter()
-                    .filter(|n| *n != name && text(self.src(), *n) == written)
-                    .filter(|n| types.binder(*n, &written) == Binder::Node(declarator))
-                    .all(|n| self.only_reads(n, types))
+                let around = scope.byte_range();
+                own && self
+                    .uses_of(&written)
+                    .iter()
+                    .filter(|n| **n != name && around.contains(&n.start_byte()))
+                    .filter(|n| types.binder(**n, &written) == Binder::Node(declarator))
+                    .all(|n| self.only_reads(*n, types))
             });
         self.unchanged.borrow_mut().insert(declarator.id(), stays);
         stays

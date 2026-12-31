@@ -14,7 +14,7 @@ import { git } from "../lib/git.ts";
 import { jdkDescribe } from "../lib/jdk.ts";
 import { setEnv, restoreEnv } from "../lib/env.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
-import { buildLayer, layerNoteText, layerRow, openGraphDb } from "../../src/index.ts";
+import { buildLayer, layerNoteText, layerRow, lookupSymbol, openGraphDb } from "../../src/index.ts";
 
 setDefaultTimeout(30_000);
 
@@ -354,6 +354,46 @@ jdkDescribe("type-based resolution for Java", () => {
       ]);
       // By name nothing says which constructor runs: no edge ends at one.
       expect((await ends("name-based")).filter((row) => row.includes("@") || row.includes(" references "))).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  test("a class that names a constructor as a value and leaves out the super() that runs it keeps both edges, and its construction runs that constructor alone", async () => {
+    const sha = commit({
+      "src/Base.java": lines(
+        "class Base {", //                                           1
+        "  Base() {}", //                                            2
+        "  Base(int n) {}", //                                       3
+        "}", //                                                      4
+      ),
+      "src/Heir.java": lines(
+        "import java.util.function.*;", //                           1
+        "class Heir extends Base {", //                              2
+        "  Supplier<Base> made = Base::new;", //                     3
+        "  static Heir heir() { return new Heir(); }", //            4
+        "}", //                                                      5
+      ),
+    });
+    const db = openGraphDb(project, null);
+    try {
+      await buildLayer(db, project, sha, "type-based", { force: true, strategy: "type-based" });
+      const edges = db
+        .query(
+          `SELECT s.qualified_name AS src, e.hint, d.start_line AS line FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+           WHERE e.layer = 'type-based' AND e.kind = 'references' AND d.constructs = 1 ORDER BY e.hint`,
+        )
+        .all();
+      expect(edges).toEqual([
+        { src: "Heir", hint: "<implicit>", line: 2 },
+        { src: "Heir", hint: "<new>", line: 2 },
+      ]);
+      const callers = (line: number) => {
+        const card = lookupSymbol(db, "type-based", "Base.Base").cards.find((c) => c.symbol.startLine === line)!;
+        return { callers: card.callers.map((c) => c.qualifiedName).sort(), possible: card.possibleCallers.map((c) => c.qualifiedName) };
+      };
+      expect(callers(2)).toEqual({ callers: ["Heir", "Heir.heir"], possible: [] });
+      expect(callers(3)).toEqual({ callers: [], possible: [] });
     } finally {
       db.close();
     }

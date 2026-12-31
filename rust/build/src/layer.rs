@@ -1095,6 +1095,9 @@ fn apply_layer(
     // Each value read stored, by its source and target: a symbol has one edge to what it reads,
     // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each constructor's run with no call written stored, by its source and target. It is kept beside a
+    // read of the constructor, which does not say that the source runs it.
+    let mut implicit_runs: HashSet<(usize, u64)> = HashSet::new();
     // Each value read in a macro's input stored as a may edge, by its source and candidate.
     let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each value read of a name with several bindings stored as a may edge, by its source and candidate.
@@ -1289,8 +1292,13 @@ fn apply_layer(
                 ),
                 ..edge_row(*symbol_index, edge)
             };
+            let stored = if edge.hint.as_deref() == Some(IMPLICIT_RUN) {
+                &mut implicit_runs
+            } else {
+                &mut value_reads
+            };
             for target in targets {
-                if !value_reads.insert((*symbol_index, target.dst)) {
+                if !stored.insert((*symbol_index, target.dst)) {
                     continue;
                 }
                 written += 1;

@@ -1507,6 +1507,9 @@ struct Walk<'t, 's> {
     type_rows: HashMap<usize, usize>,
     /// The rows of the types a namespace or a block declares.
     types_below: HashSet<usize>,
+    /// The rows of each name, of the first `rows_named` symbols (`file_symbol`).
+    rows_by_name: HashMap<String, Vec<usize>>,
+    rows_named: usize,
     /// The first class each scope declares by each name, by its `type_place`.
     classes: HashMap<String, Node<'t>>,
     /// The functions and classes met as values so far, joined at the end (`write_function_values`).
@@ -1948,17 +1951,24 @@ impl<'t> Walk<'t, '_> {
 
     /// The first symbol of the file named `name`, those declared in a namespace or a block of it left
     /// out, when a type there has that name too: a lookup by the name alone may find that one.
-    fn file_symbol(&self, name: &str) -> Option<usize> {
+    fn file_symbol(&mut self, name: &str) -> Option<usize> {
+        let symbols = self.out.symbols();
+        for (row, symbol) in symbols.iter().enumerate().skip(self.rows_named) {
+            let rows = self.rows_by_name.entry(symbol.qualified_name.clone());
+            rows.or_default().push(row);
+        }
+        self.rows_named = symbols.len();
         let below = &self.types_below;
-        let mut named = self.out.symbols().iter().enumerate().filter(|(_, s)| {
-            s.qualified_name == name && s.parent == Some(self.module) && s.reach.is_none()
-        });
-        let mut named_below = named.clone();
-        named_below
-            .any(|(row, _)| below.contains(&row))
-            .then(|| named.find(|(row, _)| !below.contains(row)))
+        let of_file = |row: &&usize| {
+            symbols[**row].parent == Some(self.module) && symbols[**row].reach.is_none()
+        };
+        let mut named = self.rows_by_name.get(name)?.iter().filter(of_file);
+        named
+            .clone()
+            .any(|row| below.contains(row))
+            .then(|| named.find(|row| !below.contains(row)))
             .flatten()
-            .map(|(row, _)| row)
+            .copied()
     }
 
     /// What the types the file declares say of their members.
@@ -3025,6 +3035,8 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         type_uses: Vec::new(),
         type_rows: HashMap::new(),
         types_below: HashSet::new(),
+        rows_by_name: HashMap::new(),
+        rows_named: 0,
         classes: classes_by_place(&text, root),
         function_values: FunctionValues::default(),
     };
