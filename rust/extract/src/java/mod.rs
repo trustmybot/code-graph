@@ -2185,7 +2185,11 @@ mod tests {
         let text = "class A {\n  static final int LIMIT = 1;\n  int f() { return new Object() { int g() { return LIMIT; } }.g(); }\n  class In extends Base { int h() { return LIMIT; } }\n}\n";
         assert_eq!(
             value_edges(text),
-            ["g reads_field ?LIMIT", "A.In.h reads_field ?LIMIT"]
+            [
+                "g reads_field ?LIMIT",
+                "A.In.h reads_field ?LIMIT",
+                "A.In references ?Base"
+            ]
         );
     }
 
