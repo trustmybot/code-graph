@@ -378,7 +378,7 @@ An edge is made on proof, and what is not proven is said so. The two errors do n
     ```
 
   - **Edge case 1.** A star gives only what the file exports, and never its default export: a reader of the second query checks the symbol's `exported` and `default_export` first.
-  - **Edge case 2.** Not stored: a CommonJS module's `module.exports = require("./m")`, `export =`, and a namespace import exported again by `export { ns }`.
+  - **Edge case 2.** Not stored: a CommonJS module's `module.exports = require("./m")`, an `export =` of a name the file imports, and a namespace import exported again by `export { ns }`.
 - **Precision has a floor.** Edges are added for recall only while precision of all edges stays at or above its floor ([Benchmark](#benchmark)).
 - **What is still not resolved is reported as unresolved**, and the agent searches by text for it.
 
@@ -1123,6 +1123,7 @@ The cases of [Edges on proof](#edges-on-proof).
   - **Edge case.** The path is the file's own, with its ending: `seed.js` does not name `seed.ts`. A shell string (`exec("node seed.ts")`), an options object held by a variable (`Bun.spawn(options)`), a function wrapped by another, such as `promisify(execFile)`, and a relative path, which starts at the working folder, make no edge. A source file given to a program that only checks or formats it is an argument like any other, and has a `runs` edge.
 - **In TypeScript and JavaScript, a name taken from a file is what the file exports under it**, whether an import, an `import()` or a `require()` takes it. A symbol of the file that only has the same name gets no edge.
   - **An ES module** exports its `export` declarations, the names of `export { a, b as c }`, its default export and its re-exports. A `.d.ts` file with no export list exports every declaration.
+    - **`export = N`** gives the types and the functions that the file's namespaces named `N` export; in a `declare namespace` with no export list that is every declaration. `export import parse = N.parse` gives that member of such a namespace, at the file's top or in another namespace. An import of the name links to the declaration in the namespace. Example: with `declare namespace shapes { interface Row {} }` and `export = shapes`, `import type { Row } from "./shapes"` links to `Row`. A variable of the namespace, a namespace nested in it (`N.M`) and one the file imports are not followed.
     - **A type of the file and one of its namespaces may share a name**: an export of the name is the file's own.
   - **A CommonJS module** exports what the file shows: `exports.name = f`, `module.exports.name = f`, `module.exports = { name, other: f }`, and a name set on what it exports, `api.name = f` with `module.exports = api` before or after it.
     - **`f`** is a name of the file, or a function written in place: `function () {}`, `() => …`, an async function, a generator, or a method of the object. The function's own symbol gets the edge, never another symbol of that name. When `f` is a variable that holds a whole module, `const parse = require("./parse")`, the name leads to what that module exports as a whole (`module.exports = parse` there), else to the variable.

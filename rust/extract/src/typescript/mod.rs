@@ -3006,6 +3006,11 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         match own {
             exports::Own::Name(original) => walk.export_own(name, original),
             exports::Own::Function(at) => walk.export_in_place(name, at),
+            exports::Own::Type(node) => {
+                if let Some(&row) = walk.type_rows.get(&node) {
+                    walk.export_row(name, row);
+                }
+            }
             exports::Own::Module(original, source) => walk.out.export(ExtractedExport::Held {
                 name,
                 original,

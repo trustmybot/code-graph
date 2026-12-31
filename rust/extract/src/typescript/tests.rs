@@ -1769,6 +1769,35 @@ fn exported_rows(src: &str) -> Vec<String> {
 }
 
 #[test]
+fn an_export_assignment_of_a_namespace_gives_what_it_exports() {
+    let ambient = "declare namespace N {\n  type Row = 1;\n  export class Shop {}\n}\ndeclare const N: N.Row;\n";
+    assert_eq!(
+        exported_rows(&format!("{ambient}export = N;\n")),
+        ["Row@2", "Shop@3"]
+    );
+    let written = "namespace N {\n  type Own = 1;\n  export function total() {}\n  export import Same = M.Row;\n}\nnamespace M { export type Row = 1; }\n";
+    assert_eq!(
+        exported_rows(&format!("{written}export = N;\n")),
+        ["Same@6", "total@3"]
+    );
+    assert_eq!(
+        exported_rows(&format!("{written}export import parse = N.total;\n")),
+        ["parse@3"]
+    );
+    // What the namespace keeps, and namespaces that name each other, give nothing.
+    for last in [
+        "export import parse = N.Own;",
+        "export import parse = N.none;",
+        "namespace A { export import x = B.x; }\nnamespace B { export import x = A.x; }\nexport = A;",
+    ] {
+        assert!(
+            exported_rows(&format!("{written}{last}\n")).is_empty(),
+            "{last}"
+        );
+    }
+}
+
+#[test]
 fn an_exported_name_is_the_files_own_and_no_type_of_a_namespace() {
     let src = "namespace N { export interface Row {} }\nexport interface Row {}\n";
     assert_eq!(exported_rows(src), ["Row@2"]);

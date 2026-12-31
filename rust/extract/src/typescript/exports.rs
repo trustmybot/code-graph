@@ -8,9 +8,10 @@ use tree_sitter::Node;
 
 use super::load::{Loads, arguments_of, wrapped_whole};
 use super::scope::ModuleBindings;
+use super::type_uses::declarations_in;
 use super::{
-    FUNCTION_NODES, accessor_of, field, literal_text, local_binding, lone_export, named,
-    pattern_names, text, unwrapped,
+    FUNCTION_NODES, accessor_of, declares_type, field, innermost_declaration, literal_text,
+    local_binding, lone_export, named, pattern_names, text, unwrapped,
 };
 use crate::contract::WHOLE_EXPORT;
 use crate::tree16::{Source16, ancestors, children, descendants_of_type, start};
@@ -19,6 +20,9 @@ use crate::tree16::{Source16, ancestors, children, descendants_of_type, start};
 /// own says what is.
 const DECLARATION_FILES: [&str; 3] = [".d.ts", ".d.mts", ".d.cts"];
 
+/// The most namespaces one exported name is followed through.
+const NAMESPACE_STEPS_MAX: usize = 4;
+
 /// What a file gives under an exported name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Own {
@@ -26,6 +30,8 @@ pub enum Own {
     Name(String),
     /// The function written in place that starts here.
     Function(usize),
+    /// The type whose declaration is the node of this id.
+    Type(usize),
     /// The variable of this name, which holds the whole module at this specifier.
     Module(String, String),
 }
@@ -56,6 +62,15 @@ pub fn own_exports(
                 let value = unwrapped(named(top).into_iter().next());
                 names.object(src, value.filter(|v| v.kind() == "object"));
                 found.extend(names.known());
+                // `export = N` gives `N` as the whole, and what the namespaces of that name export.
+                if let Some(name) = value.filter(|v| v.kind() == "identifier") {
+                    let name = text(src, name);
+                    found.extend(namespace_exports(src, root, &name, NAMESPACE_STEPS_MAX));
+                    found.push((WHOLE_EXPORT.to_string(), Own::Name(name)));
+                }
+            }
+            if let Some(alias) = field(top, "declaration") {
+                found.extend(aliased_export(src, root, alias, NAMESPACE_STEPS_MAX));
             }
             field(top, "declaration").filter(|_| !parts.iter().any(|c| c.kind() == super::DEFAULT))
         } else {
@@ -72,6 +87,68 @@ pub fn own_exports(
     let mut seen = HashSet::new();
     found.retain(|each| seen.insert(each.clone()));
     found
+}
+
+/// The types and functions the file's namespaces named `name` export, each name once: the first of
+/// those declared under it. An ambient namespace exports every declaration unless a statement of its
+/// own says what is. `steps` bounds the namespaces an `export import` leads through.
+fn namespace_exports(
+    src: &Source16,
+    root: Node<'_>,
+    name: &str,
+    steps: usize,
+) -> Vec<(String, Own)> {
+    let mut found: Vec<(String, Own)> = Vec::new();
+    let namespaces = declarations_in(root).into_iter().filter(|d| {
+        matches!(d.kind(), "internal_module" | "module")
+            && field(*d, "name").is_some_and(|n| n.kind() == "identifier" && text(src, n) == name)
+    });
+    for body in namespaces.filter_map(|n| field(n, "body")) {
+        let statements = named(body);
+        let ambient = ancestors(body).any(|a| a.kind() == "ambient_declaration")
+            && !statements
+                .iter()
+                .any(|s| s.kind() == "export_statement" && field(*s, "declaration").is_none());
+        for statement in statements {
+            if !ambient && statement.kind() != "export_statement" {
+                continue;
+            }
+            let declared = innermost_declaration(statement);
+            let own = match declared.kind() {
+                "function_declaration" | "generator_function_declaration" => {
+                    Some(Own::Function(start(declared)))
+                }
+                _ if declares_type(declared) => Some(Own::Type(declared.id())),
+                _ => None,
+            };
+            let own = own.zip(field(declared, "name"));
+            let own = own
+                .map(|(own, n)| (text(src, n), own))
+                .or_else(|| aliased_export(src, root, declared, steps));
+            found.extend(own.filter(|(n, _)| !found.iter().any(|(known, _)| known == n)));
+        }
+    }
+    found
+}
+
+/// What `import parse = N.parse` gives under its name, when `N` is a namespace of the file that
+/// exports the member.
+fn aliased_export(
+    src: &Source16,
+    root: Node<'_>,
+    alias: Node<'_>,
+    steps: usize,
+) -> Option<(String, Own)> {
+    let [name, from] = named(alias)
+        .try_into()
+        .ok()
+        .filter(|_| alias.kind() == "import_alias" && steps > 0)?;
+    let namespace = field(from, "object").filter(|o| o.kind() == "identifier")?;
+    let member = text(src, field(from, "property")?);
+    namespace_exports(src, root, &text(src, namespace), steps - 1)
+        .into_iter()
+        .find(|(n, _)| *n == member)
+        .map(|(_, own)| (text(src, name), own))
 }
 
 /// The names a declaration of a file binds.
