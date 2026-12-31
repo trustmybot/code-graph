@@ -543,6 +543,66 @@ fn declaring_scope(decl: Node<'_>) -> usize {
     outermost_statement(decl).parent().map_or(0, scope_id)
 }
 
+/// What the declarations of a type named `name` in one scope share, and no other type of the file: they
+/// are one type. The blocks of a namespace written more than once are one scope for the types it
+/// exports, and so are those of `declare global`.
+fn type_place(src: &Source16, decl: Node<'_>, name: &str) -> String {
+    format!("type\u{0}{}\u{0}{name}", scope_path(src, decl))
+}
+
+/// The scope a declaration is written in, as `type_place` tells it from others: the namespaces around
+/// it by name, up to the file, whose own path is empty, or to another block.
+fn scope_path(src: &Source16, decl: Node<'_>) -> String {
+    let mut statement = outermost_statement(decl);
+    // A namespace with no `export` before it is read as an expression.
+    if let Some(up) = statement
+        .parent()
+        .filter(|up| up.kind() == "expression_statement")
+    {
+        statement = up;
+    }
+    let Some(scope) = statement.parent() else {
+        return String::new();
+    };
+    let shared = || {
+        decl.parent()
+            .is_some_and(|p| p.kind() == "export_statement")
+            || ancestors(decl).any(|a| a.kind() == "ambient_declaration")
+    };
+    match (scope.kind(), scope.parent()) {
+        ("program", _) => String::new(),
+        (_, Some(up)) if ["internal_module", "module"].contains(&up.kind()) && shared() => {
+            let name = field(up, "name").map(|n| text(src, n)).unwrap_or_default();
+            format!("{}\u{0}{name}", scope_path(src, up))
+        }
+        (_, Some(up)) if up.kind() == "ambient_declaration" => "global".to_string(),
+        _ => scope_id(scope).to_string(),
+    }
+}
+
+/// Each class the file declares, by its `type_place`; the first of those that share one.
+fn classes_by_place<'t>(src: &Source16, root: Node<'t>) -> HashMap<String, Node<'t>> {
+    let mut classes = HashMap::new();
+    for class in descendants_of_type(root, CLASS_DECLARATIONS) {
+        if let Some(name) = field(class, "name") {
+            classes
+                .entry(type_place(src, class, &text(src, name)))
+                .or_insert(class);
+        }
+    }
+    classes
+}
+
+/// Adds to `into` each of `names` it does not have.
+fn add_names(into: &mut Option<Vec<String>>, names: Vec<String>) {
+    for name in names {
+        let into = into.get_or_insert_default();
+        if !into.contains(&name) {
+            into.push(name);
+        }
+    }
+}
+
 /// The id of a scope that holds statements. The cases of a `switch` are one scope.
 fn scope_id(scope: Node<'_>) -> usize {
     match scope.kind() {
@@ -1426,8 +1486,10 @@ struct Walk<'t, 's> {
     type_uses: Vec<TypeUse<'t>>,
     /// The row of each declaration of a type, by its node.
     type_rows: HashMap<usize, usize>,
-    /// The node of the scope each such row's type is declared in.
-    type_scopes: HashMap<usize, usize>,
+    /// The rows of the types a namespace or a block declares.
+    types_below: HashSet<usize>,
+    /// The first class each scope declares by each name, by its `type_place`.
+    classes: HashMap<String, Node<'t>>,
     /// The functions and classes met as values so far, joined at the end (`write_function_values`).
     function_values: FunctionValues<'t>,
 }
@@ -1855,10 +1917,27 @@ impl<'t> Walk<'t, '_> {
         self.out.symbol(symbol, key)
     }
 
-    /// What tells a type declared in a function from any other of its name in the file: the scope that
-    /// declares it. Declarations of one name in one scope are one type. None outside a function.
-    fn type_key(&self, node: Node<'_>, name: &str, container: usize) -> Option<String> {
-        (container != self.module).then(|| format!("type\u{0}{}\u{0}{name}", declaring_scope(node)))
+    /// The row of the class `node` named `name`, in `container`. It is made on the first call.
+    fn class_row(&mut self, node: Node<'_>, name: String, container: usize) -> usize {
+        let key = format!("class\u{0}{}", start(node));
+        let row = self.definition(node, labels::TYPE, name, container, Some(key));
+        self.out.symbol_mut(row).makes_objects = Some(1);
+        row
+    }
+
+    /// The first symbol of the file named `name`, those declared in a namespace or a block of it left
+    /// out, when a type there has that name too: a lookup by the name alone may find that one.
+    fn file_symbol(&self, name: &str) -> Option<usize> {
+        let below = &self.types_below;
+        let mut named = self.out.symbols().iter().enumerate().filter(|(_, s)| {
+            s.qualified_name == name && s.parent == Some(self.module) && s.reach.is_none()
+        });
+        let mut named_below = named.clone();
+        named_below
+            .any(|(row, _)| below.contains(&row))
+            .then(|| named.find(|(row, _)| !below.contains(row)))
+            .flatten()
+            .map(|(row, _)| row)
     }
 
     /// What the types the file declares say of their members.
@@ -1871,9 +1950,12 @@ impl<'t> Walk<'t, '_> {
 
     /// Keeps the members of the type at `row` that hold no function.
     fn keep_data(&mut self, row: usize, members: Vec<String>) {
-        if !members.is_empty() {
-            self.out.symbol_mut(row).data = Some(members);
-        }
+        add_names(&mut self.out.symbol_mut(row).data, members);
+    }
+
+    /// Adds the bases one declaration of the type at `row` names.
+    fn keep_bases(&mut self, row: usize, bases: Vec<String>) {
+        add_names(&mut self.out.symbol_mut(row).bases, bases);
     }
 
     fn global_variable(
@@ -1931,17 +2013,12 @@ impl<'t> Walk<'t, '_> {
             self.function(node, at, &mut inner);
         } else if CLASS_DECLARATIONS.contains(&t) {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = format!("class\u{0}{}", start(node));
-                let row = self.definition(node, labels::TYPE, n.clone(), at.container, Some(key));
+                let row = self.class_row(node, n.clone(), at.container);
                 self.keep_type_row(node, row);
                 self.keep_declared(node, row);
-                let bases = bases_of(src, node);
+                self.keep_bases(row, bases_of(src, node));
                 let fields = fields_of(src, node);
                 let symbol = self.out.symbol_mut(row);
-                symbol.makes_objects = Some(1);
-                if !bases.is_empty() {
-                    symbol.bases = Some(bases);
-                }
                 if !fields.is_empty() {
                     symbol.fields = Some(fields);
                 }
@@ -1978,14 +2055,16 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "interface_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = self.type_key(node, &n, at.container);
-                let row = self.definition(node, labels::TYPE, n, at.container, key);
+                let place = type_place(src, node, &n);
+                // A class and an interface of one name in one scope are one type: the class, which
+                // runs, with what the interface says of it.
+                let row = match self.classes.get(&place).copied() {
+                    Some(class) => self.class_row(class, n, at.container),
+                    None => self.definition(node, labels::TYPE, n, at.container, Some(place)),
+                };
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
-                let bases = interface_bases(src, node);
-                if !bases.is_empty() {
-                    self.out.symbol_mut(row).bases = Some(bases);
-                }
+                self.keep_bases(row, interface_bases(src, node));
                 inner.container = row;
                 inner.written_type = Some(row);
             }
@@ -1998,20 +2077,23 @@ impl<'t> Walk<'t, '_> {
                     at.container,
                     Some(key),
                 );
+                let of_class = kind_in(node.parent(), &["class_body"])
+                    || self.out.symbols()[at.container].makes_objects == Some(1);
                 let symbol = self.out.symbol_mut(row);
                 symbol.end_line = end_line(node);
                 symbol.getter = is_paired_getter(src, node).then_some(1);
-                // A class's member with no body has no code of its own, so no hash of it: that tells
-                // it from one the class runs. The word `abstract` says so already.
-                if node.kind() == "method_signature" && kind_in(node.parent(), &["class_body"]) {
+                // A class's member with no body, one of an interface merged with it too, has no code
+                // of its own, so no hash of it: that tells it from one the class runs. The word
+                // `abstract` says so already.
+                if node.kind() == "method_signature" && of_class {
                     symbol.body_hash = String::new();
                 }
                 inner.written_type = Some(row);
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = self.type_key(node, &n, at.container);
-                let row = self.definition(node, labels::TYPE, n, at.container, key);
+                let place = type_place(src, node, &n);
+                let row = self.definition(node, labels::TYPE, n, at.container, Some(place));
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
                 if t == "type_alias_declaration" {
@@ -2744,11 +2826,12 @@ impl<'t> Walk<'t, '_> {
                 target: None,
             });
         } else {
+            let target = self.file_symbol(&original);
             self.out.export(ExtractedExport::Name {
                 name,
                 original,
                 source: None,
-                target: None,
+                target,
             });
         }
     }
@@ -2759,16 +2842,20 @@ impl<'t> Walk<'t, '_> {
         let Some(row) = self.out.row_of(&function_key(at)) else {
             return;
         };
-        let symbol = self.out.symbol_mut(row);
-        if symbol.unnamed != Some(1) {
-            let original = symbol.qualified_name.clone();
-            self.out.export(ExtractedExport::Name {
-                name,
-                original,
-                source: None,
-                target: Some(row),
-            });
+        if self.out.symbol_mut(row).unnamed != Some(1) {
+            self.export_row(name, row);
         }
+    }
+
+    /// Records that the file exports the symbol at `row` as `name`.
+    fn export_row(&mut self, name: String, row: usize) {
+        let original = self.out.symbols()[row].qualified_name.clone();
+        self.out.export(ExtractedExport::Name {
+            name,
+            original,
+            source: None,
+            target: Some(row),
+        });
     }
 
     /// SQL in a string, read whole across the `+` that joins it, its constants filled in when it
@@ -2895,7 +2982,8 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         language_marked: language_marked_lines(src),
         type_uses: Vec::new(),
         type_rows: HashMap::new(),
-        type_scopes: HashMap::new(),
+        types_below: HashSet::new(),
+        classes: classes_by_place(&text, root),
         function_values: FunctionValues::default(),
     };
     let top = Around {

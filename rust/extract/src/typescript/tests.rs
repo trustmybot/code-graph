@@ -1,5 +1,5 @@
 use super::extract_typescript;
-use crate::contract::ExtractedEdge;
+use crate::contract::{ExtractedEdge, ExtractedExport, WHOLE_EXPORT};
 
 fn symbols(language: &str, src: &str) -> Vec<String> {
     let out = extract_typescript(language, "src/a.ts", src).expect("an extraction");
@@ -1063,7 +1063,6 @@ fn a_run_or_a_read_that_is_not_proven_names_no_file() {
         (child, "spawn('node', ['./s.ts'])"),
         (child, "spawn('node', [join(process.cwd(), 's.ts')])"),
         (child, "spawn('node', [name, `./${name}.ts`])"),
-        (child, "spawn('node', args)"),
         (child, "spawn('node', [], { cwd: S })"),
         (child, "function f(spawn) { spawn('node', [S]); }"),
         ("", "spawn('node', [S])"),
@@ -1093,6 +1092,29 @@ fn a_run_or_a_read_that_is_not_proven_names_no_file() {
     }
 }
 
+#[test]
+fn a_process_with_arguments_that_are_not_proven_runs_an_unknown_script() {
+    let head = "import { spawn } from 'node:child_process';\nconst S = `${import.meta.dir}/s.ts`;\nconst args = [S];\n";
+    for (code, found) in [
+        ("spawn('node', args);", "runs ./s.ts"),
+        (
+            "spawn('node', args); args.push('x');",
+            "runs <unknown path>",
+        ),
+        (
+            "spawn('node', args); delete args[0];",
+            "runs <unknown path>",
+        ),
+        ("spawn('node', other);", "runs <unknown path>"),
+        (
+            "spawn('node', [...(dry ? ['a'] : [])]);",
+            "runs <unknown path>",
+        ),
+    ] {
+        assert_eq!(files(&format!("{head}{code}\n")), [found], "{code}");
+    }
+}
+
 /// Each name the file at `path` exports of its own, as `name=original`, sorted, less what a CommonJS
 /// module is as a whole.
 fn exports_at(path: &str, src: &str) -> Vec<String> {
@@ -1106,12 +1128,12 @@ fn exports_at(path: &str, src: &str) -> Vec<String> {
         .exports
         .iter()
         .filter_map(|e| match e {
-            crate::contract::ExtractedExport::Name {
+            ExtractedExport::Name {
                 name,
                 original,
                 source: None,
                 target: None,
-            } if name != crate::contract::WHOLE_EXPORT => Some(format!("{name}={original}")),
+            } if name != WHOLE_EXPORT => Some(format!("{name}={original}")),
             _ => None,
         })
         .collect();
@@ -1207,11 +1229,11 @@ fn in_place_at(src: &str) -> Vec<String> {
         .exports
         .iter()
         .filter_map(|e| match e {
-            crate::contract::ExtractedExport::Name {
+            ExtractedExport::Name {
                 name,
                 target: Some(row),
                 ..
-            } if name != crate::contract::WHOLE_EXPORT => {
+            } if name != WHOLE_EXPORT => {
                 let symbol = &out.symbols[*row];
                 Some(format!(
                     "{name}={}:{}",
@@ -1433,13 +1455,13 @@ fn a_commonjs_module_says_what_it_is_as_a_whole_and_which_names_are_modules() {
         let src = format!("const put = require('./put');\nfunction f() {{}}\n{src}");
         let out = extract_typescript("javascript", "a.js", &src).expect("an extraction");
         let each = out.exports.iter().map(|e| match e {
-            crate::contract::ExtractedExport::Name {
+            ExtractedExport::Name {
                 name,
                 original,
                 source: None,
                 ..
             } => format!("{name}={original}"),
-            crate::contract::ExtractedExport::Held {
+            ExtractedExport::Held {
                 name,
                 original,
                 source,
@@ -1617,9 +1639,9 @@ fn a_name_the_file_does_not_bind_or_binds_nearer_is_no_use() {
         let src = format!("interface Row {{}}\nconst V = 1;\n{written}\n");
         assert_eq!(type_uses(&src), Vec::<String>::new(), "{written}");
     }
-    // A type of the namespace hides the file's: it is one symbol with it.
+    // A type of the namespace hides the file's, and is a symbol of its own.
     let src = "interface Row {}\nnamespace N { interface Row {} let r: Row; }\n";
-    assert_eq!(type_uses(src), Vec::<String>::new());
+    assert_eq!(type_uses(src), ["src/a.tsx 2 Row@2"]);
     // A type of the function hides the file's, and is a symbol of its own.
     let src = "interface Row {}\nfunction f() { type Row = 1; let r: Row; }\n";
     assert_eq!(type_uses(src), ["f 2 Row@2"]);
@@ -1653,6 +1675,105 @@ fn a_class_does_not_use_its_base_and_an_owner_has_one_edge_to_a_type() {
         type_uses("interface Row { a: 1 }\ninterface Row { b: 2 }\ntype A = Row;\n"),
         vec!["A 3 Row@1"]
     );
+}
+
+#[test]
+fn types_of_one_name_are_one_symbol_when_one_scope_declares_them() {
+    let lines = |src: &str| -> Vec<u32> {
+        let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+        let rows = out.symbols.iter().filter(|s| s.qualified_name == "Row");
+        rows.map(|s| s.start_line).collect()
+    };
+    for (src, declared) in [
+        // The file, a namespace, a block and another namespace.
+        (
+            "interface Row {}\nnamespace N { export interface Row {} }\n{ type Row = 1; }\nnamespace M { export type Row = 2; }\n",
+            vec![1, 2, 3, 4],
+        ),
+        // The blocks of one namespace share what it exports, and nothing else.
+        (
+            "namespace N { export interface Row { a: 1 } }\nnamespace N { export interface Row { b: 1 } }\n",
+            vec![1],
+        ),
+        (
+            "declare namespace N { interface Row { a: 1 } }\ndeclare namespace N { interface Row { b: 1 } }\n",
+            vec![1],
+        ),
+        (
+            "namespace N { interface Row { a: 1 } }\nnamespace N { interface Row { b: 1 } }\n",
+            vec![1, 2],
+        ),
+        (
+            "declare global { interface Row { a: 1 } }\ndeclare global { interface Row { b: 1 } }\ninterface Row {}\n",
+            vec![1, 3],
+        ),
+        // A class and an interface: the class, wherever it stands.
+        ("class Row {}\ninterface Row { a: 1 }\n", vec![1]),
+        ("interface Row { a: 1 }\nexport class Row {}\n", vec![2]),
+        (
+            "interface Row { a: 1 }\nnamespace N { export class Row {} }\n",
+            vec![1, 2],
+        ),
+    ] {
+        assert_eq!(lines(src), declared, "{src}");
+    }
+    // A method the interface alone declares has no code, so no hash of it, unlike the class's own.
+    for src in [
+        "interface Row { idle(): void }\nclass Row { run() {} }\n",
+        "class Row { run() {} }\ninterface Row { idle(): void }\n",
+    ] {
+        let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+        let hashed = |name: &str| {
+            let method = out.symbols.iter().find(|s| s.qualified_name == name);
+            !method.expect("a method").body_hash.is_empty()
+        };
+        assert_eq!(
+            (hashed("Row.idle"), hashed("Row.run")),
+            (false, true),
+            "{src}"
+        );
+    }
+    // Every use links to the class, which has the members and the bases of both.
+    let src = "interface Row extends Base { a: number }\nclass Row extends Top { b = 1 }\ntype A = Row | typeof Row;\n";
+    assert_eq!(type_uses(src), ["A 3 Row@2", "A 3 Row@2"]);
+    let (data, bases) = data_of(src, "Row");
+    assert_eq!((data, bases), (names(&["a", "b"]), names(&["Base", "Top"])));
+}
+
+fn names(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+/// Each name the TypeScript file `src` exports with the line of the symbol it is said to be, or the
+/// name when no symbol is.
+fn exported_rows(src: &str) -> Vec<String> {
+    let out = extract_typescript("typescript", "src/a.ts", src).expect("an extraction");
+    let mut found: Vec<String> = out
+        .exports
+        .iter()
+        .filter_map(|e| match e {
+            ExtractedExport::Name {
+                name,
+                original,
+                target,
+                ..
+            } if name != WHOLE_EXPORT => Some(match target {
+                Some(row) => format!("{name}@{}", out.symbols[*row].start_line),
+                None => format!("{name}={original}"),
+            }),
+            _ => None,
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn an_exported_name_is_the_files_own_and_no_type_of_a_namespace() {
+    let src = "namespace N { export interface Row {} }\nexport interface Row {}\n";
+    assert_eq!(exported_rows(src), ["Row@2"]);
+    let src = "namespace N { interface Row {} }\ninterface Row {}\nexport { Row as R };\n";
+    assert_eq!(exported_rows(src), ["R@2"]);
 }
 
 /// The members the type `name` of a file declares as data, and the types it extends.
