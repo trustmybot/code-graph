@@ -499,6 +499,54 @@ describe("a new pointer", () => {
   });
 });
 
+// Constructions no call expression writes. Two headers each have a `Lid`, so a bare `Lid` is unproven.
+const LIDS = { "attic/a.hpp": "namespace a { class Lid { public: Lid(); Lid(int n); }; }\n", "attic/b.hpp": "namespace b { class Lid { public: Lid(); }; }\n" };
+const TRUNK = lines(
+  '#include "a.hpp"', //                                       1
+  '#include "b.hpp"', //                                       2
+  "enum Wood { OAK };", //                                     3
+  "class Box { public: Box(); Box(int n); };", //              4
+  "void Made(int n) {", //                                     5
+  "  Box one(3);", //                                          6
+  "  Box two, three;", //                                      7
+  "  Box four(n);", //                                         8
+  "  a::Lid five{5};", //                                      9
+  "}", //                                                      10
+  "void Unproven() {", //                                      11
+  "  using namespace a;", //                                   12
+  "  using namespace b;", //                                   13
+  "  Lid lid;", //                                             14
+  "  Box six(somewhere);", //                                  15
+  "}", //                                                      16
+  "void Nothing(Box& given) {", //                             17
+  "  Box seven();", //                                         18
+  "  Box eight(Wood);", //                                     19
+  "  Box* nine = &given;", //                                  20
+  "  Box& ten = given;", //                                    21
+  "  Wood eleven = OAK;", //                                   22
+  "  int twelve(3);", //                                       23
+  "}", //                                                      24
+  "template <typename T> void Any() { T a(3); Box b(3); }", // 25
+);
+
+describe("a construction no call expression writes", () => {
+  test("a definition of an object is a call placed at its type's name, resolved where the name is proven a class ([dcl.init]); a function's declaration, a pointer, a reference, an enumeration, a scalar and a template's code give none", async () => {
+    const db = await built({ ...LIDS, "attic/trunk.cc": TRUNK });
+    try {
+      const rows = calls(db, "a").filter((r) => r.src.startsWith("attic/trunk.cc:"));
+      expect(rows.map(({ line, pos, call_state, dst }) => ({ line, pos, call_state, dst }))).toEqual([
+        { line: 6, pos: at(TRUNK, "Box one"), call_state: "resolved", dst: "attic/trunk.cc:Box" },
+        { line: 7, pos: at(TRUNK, "Box two"), call_state: "resolved", dst: "attic/trunk.cc:Box" },
+        { line: 8, pos: at(TRUNK, "Box four"), call_state: "resolved", dst: "attic/trunk.cc:Box" },
+        { line: 9, pos: at(TRUNK, "Lid five"), call_state: "resolved", dst: "attic/a.hpp:a.Lid" },
+        { line: 14, pos: at(TRUNK, "Lid lid"), call_state: "unresolved", dst: null },
+      ]);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 // A lambda bound to a global variable is the function of that name, as in every language: the
 // variable `Steep` holds the closure and nothing else, so its lines are the function's. A lambda
 // elsewhere stays an unnamed function.

@@ -70,7 +70,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/bash": ["bash", "native/code-languages"],
   "rust/extract/src/c": ["constructors", "c", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
-  "rust/extract/src/cpp": ["cpp", "c-type-uses", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/cpp": ["constructors", "cpp", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/css": ["stylesheets", "stylesheet-selectors"],
   "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go-type-uses", "go", "go-fields", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages"],

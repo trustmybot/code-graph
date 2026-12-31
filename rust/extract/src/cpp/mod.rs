@@ -2,6 +2,8 @@
 //! classes, structures, unions and enumerations, their member functions, the functions of its
 //! namespaces, its lambdas, its variables of the global namespace, and the calls each function
 //! makes. The rules are in ../c/family.rs, which C shares.
+pub(crate) mod constructions;
+
 use tree_sitter::Node;
 
 use crate::c::extract_dialect;
@@ -10,7 +12,7 @@ use crate::contract::Extraction;
 use crate::tree16::{Source16, end, named, start};
 
 /// The class specifiers the grammar reads as one with a name and no body.
-const CLASS_KEYS: &[&str] = &["class_specifier", "struct_specifier", "union_specifier"];
+pub(crate) const CLASS_KEYS: &[&str] = &["class_specifier", "struct_specifier", "union_specifier"];
 
 /// The extraction of the C++ file at `rel_path` with text `text`, as `extractFile` gives it for `cpp`.
 pub fn extract_cpp(rel_path: &str, text: &str) -> Result<Extraction, String> {

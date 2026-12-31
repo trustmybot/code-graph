@@ -7,9 +7,10 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::parse::{Blank, ConditionalReading, kind_of};
-use super::type_uses::{Reader, TypeUse};
+use super::type_uses::{Made, Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
-use crate::contract::{ExtractedSymbol, labels};
+use crate::contract::{Declares, ExtractedSymbol, labels};
+use crate::cpp::constructions::{self, Construction, Initialized};
 use crate::js::{is_space, trim};
 use crate::kit::member_hint;
 use crate::tree16::{
@@ -72,7 +73,7 @@ const CAST_KEYWORDS: &[&str] = &[
 ];
 
 /// The declarations that bind a name in a block or a parameter list (C11 6.2.1 p4; [basic.scope.block]).
-pub(super) const DECLARATION_HOLDERS: &[&str] = &[
+pub(crate) const DECLARATION_HOLDERS: &[&str] = &[
     "parameter_declaration",
     "optional_parameter_declaration",
     "variadic_parameter_declaration",
@@ -209,7 +210,7 @@ fn without_inline(p: &str) -> &str {
 }
 
 /// The last part of a name, or `''`.
-pub(super) fn last_part(n: Node<'_>, src: &Source16) -> String {
+pub(crate) fn last_part(n: Node<'_>, src: &Source16) -> String {
     parts_of(n, src).0.pop().unwrap_or_default()
 }
 
@@ -335,9 +336,11 @@ fn may_copy(call: Node<'_>) -> bool {
         .named_children(&mut cursor)
         .filter(|n| !COMMENT_TYPES.contains(&n.kind()))
         .collect();
-    let [one] = given[..] else {
-        return false;
-    };
+    matches!(given[..], [one] if may_be_object(one))
+}
+
+/// Whether the value `one` may be an object of a class: no literal, pointer or lambda.
+fn may_be_object(one: Node<'_>) -> bool {
     let address = one.kind() == "pointer_expression"
         && one
             .child_by_field_name("operator")
@@ -385,6 +388,17 @@ struct Family<'t, 's> {
     /// The row of each type with a body, by its node.
     type_rows: HashMap<usize, usize>,
     type_uses: Vec<TypeUse<'t>>,
+    /// The constructions C++ writes with no call expression, and the types' names they hold.
+    made: Vec<Written<'t>>,
+    made_names: HashSet<usize>,
+}
+
+/// A construction written with no call expression, waiting for the rules.
+struct Written<'t> {
+    made: Made<'t>,
+    /// What writes it, a declaration, a literal or an initializer.
+    node: Node<'t>,
+    fn_: Option<usize>,
 }
 
 /// `extractFamily`: the nodes and calls of a C or C++ file, by its dialect's rules, into `out`.
@@ -411,6 +425,8 @@ pub fn extract_family(
         pending: Vec::new(),
         type_rows: HashMap::new(),
         type_uses: Vec::new(),
+        made: Vec::new(),
+        made_names: HashSet::new(),
     };
     let ctx = Ctx {
         prefix: Vec::new(),
@@ -427,6 +443,7 @@ pub fn extract_family(
     family.visit_children(root, &ctx, None);
     let macros = family.macros(root, &reading.dropped);
     family.calls(&macros);
+    let made = family.proven_made(&macros);
     let reader = Reader {
         cpp,
         src,
@@ -435,6 +452,7 @@ pub fn extract_family(
         macros: &macros,
         root,
     };
+    reader.write_made(made, family.out);
     reader.write_uses(family.type_uses, family.out);
     reader.write_facts(family.out);
 }
@@ -780,6 +798,7 @@ impl<'t> Family<'t, '_> {
                         self.symbol_by_node.insert(m.id(), symbol);
                     }
                 }
+                self.construction(m, ctx);
                 self.visit_children(m, ctx, Some(access));
             }
             "friend_declaration" => {
@@ -1065,7 +1084,92 @@ impl<'t> Family<'t, '_> {
             scope,
             ..ctx.clone()
         };
+        self.construction(node, &inner);
         self.visit_children(node, &inner, None);
+    }
+
+    /// Keeps the construction `node` writes with no call expression, when it writes one.
+    fn construction(&mut self, node: Node<'t>, ctx: &Ctx) {
+        if !self.cpp {
+            return;
+        }
+        let mut target = None;
+        let mut looked_up = None;
+        let found: Option<Construction<'t>> = match node.kind() {
+            "declaration" if ctx.cls.is_some() => constructions::of_member(node, self.src),
+            "declaration" => {
+                constructions::of_declaration(node, is_extern(node, self.src), self.src)
+            }
+            "field_declaration" => constructions::of_member(node, self.src),
+            "compound_literal_expression" => constructions::of_literal(node),
+            "field_initializer" => {
+                let Some((written, made)) = constructions::of_initializer(node) else {
+                    return;
+                };
+                let Some(within) = ctx.fn_.map(|f| &self.fns[f]) else {
+                    return;
+                };
+                if let Some(class) = within.cls.map(|c| &self.class_infos[c]) {
+                    match constructions::initialized(class.node, written, self.src) {
+                        Initialized::Nothing => return,
+                        Initialized::Member(_) if made.may_be_given(self.src) => {}
+                        Initialized::Member(name) | Initialized::Base(name) => {
+                            looked_up = Some(name);
+                        }
+                        Initialized::Own => target = Some(class.symbol),
+                        Initialized::Unknown => {}
+                    }
+                } else if written == made.name {
+                    // No member has the name of its class when that has a constructor ([class.mem] p20).
+                    let name = declared(within.node.child_by_field_name("declarator"));
+                    let mut parts = name.map_or_else(Vec::new, |(n, _)| parts_of(n, self.src).0);
+                    parts.pop();
+                    if parts.last() == Some(&self.text(written)) {
+                        looked_up = Some(written);
+                    }
+                }
+                Some(made)
+            }
+            _ => None,
+        };
+        let Some(made) = found else { return };
+        if node.kind() != "field_initializer" {
+            looked_up = Some(made.name);
+            self.made_names.insert(made.name.id());
+        }
+        self.made.push(Written {
+            made: Made {
+                owner: ctx.scope,
+                name: made.name,
+                looked_up,
+                pos: made.pos,
+                declares: made.declares,
+                may_copy: made.argument.is_some_and(may_be_object),
+                target,
+            },
+            node,
+            fn_: ctx.fn_,
+        });
+    }
+
+    /// The constructions kept, each with the class the rules of a call prove.
+    fn proven_made(&mut self, macros: &HashSet<String>) -> Vec<Made<'t>> {
+        let mut bound = HashMap::new();
+        let made = std::mem::take(&mut self.made);
+        made.into_iter()
+            .map(
+                |Written {
+                     mut made,
+                     node,
+                     fn_,
+                 }| {
+                    if made.declares == Declares::Object {
+                        made.target = self.target_of(node, made.name, fn_, macros, &mut bound);
+                    }
+                    made
+                },
+            )
+            .collect()
     }
 
     fn visit_children(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>) {
@@ -1141,6 +1245,10 @@ impl<'t> Family<'t, '_> {
                     self.visit_declaration(node, ctx);
                     return;
                 }
+                self.construction(node, ctx);
+            }
+            "field_initializer" | "compound_literal_expression" => {
+                self.construction(node, ctx);
             }
             "type_definition" | "alias_declaration" => {
                 if !ctx.local && ctx.cls.is_none() {
@@ -1153,6 +1261,7 @@ impl<'t> Family<'t, '_> {
                     }
                 }
             }
+            "type_identifier" if self.made_names.contains(&node.id()) => {}
             "type_identifier" => self.type_uses.push(TypeUse {
                 owner: ctx.type_owner.unwrap_or(ctx.scope),
                 at: node,
@@ -1397,7 +1506,10 @@ impl<'t> Family<'t, '_> {
             }
             return None;
         }
-        if call.kind() == "new_expression" {
+        if matches!(
+            call.kind(),
+            "new_expression" | "declaration" | "field_declaration" | "compound_literal_expression"
+        ) {
             let cls = cls.filter(|_| info.member)?;
             if kind_of(call.child_by_field_name("type")) != "type_identifier" {
                 return None;

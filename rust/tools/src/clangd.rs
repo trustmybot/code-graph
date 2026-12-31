@@ -476,6 +476,17 @@ pub fn position_at(text: &[u16], offset: i64) -> Position {
     }
 }
 
+/// The UTF-16 offset of an LSP position in a text: `position_at` the other way.
+fn offset_at(text: &[u16], at: Position) -> i64 {
+    let mut lines = text.split_inclusive(|unit| *unit == u16::from(b'\n'));
+    let above: usize = lines
+        .by_ref()
+        .take(usize::try_from(at.line).unwrap_or(0))
+        .map(<[u16]>::len)
+        .sum();
+    above as i64 + at.character
+}
+
 fn before(a: Position, b: Position) -> bool {
     a.line < b.line || (a.line == b.line && a.character <= b.character)
 }
@@ -512,14 +523,97 @@ fn last_part(container: Option<&str>) -> &str {
     container.rsplit("::").next().unwrap_or("")
 }
 
+/// Whether clang's USR names a class, a structure, a union or a template of one, the kind before its name.
+fn class_usr(usr: Option<&str>) -> bool {
+    let mut parts = usr.unwrap_or("").rsplit('@');
+    parts.next();
+    parts.next().is_some_and(|kind| {
+        ["S", "U", "SA", "UA"].contains(&kind) || kind.starts_with("ST>") || kind.starts_with("SP>")
+    })
+}
+
 /// The one symbol clangd gives at a call, when it is of the call's name; a using-declaration's
-/// own symbol (`@UD@` in its USR) is left out.
+/// own symbol (`@UD@` in its USR) is left out. At another name of a class clangd gives the class and
+/// that name, and at one of a pointer or a built-in type the name alone: the class is the symbol.
 fn symbol_named<'a>(symbols: &'a [SymbolDetails], name: &str) -> Option<&'a SymbolDetails> {
     let named: Vec<&SymbolDetails> = symbols
         .iter()
         .filter(|s| !s.usr.as_deref().is_some_and(|usr| usr.contains("@UD@")))
         .collect();
+    if let [one, other] = named[..]
+        && one.name != other.name
+        && (one.name == name || other.name == name)
+    {
+        let class = if one.name == name { other } else { one };
+        return class_usr(class.usr.as_deref()).then_some(class);
+    }
     (named.len() == 1 && named[0].name == name).then(|| named[0])
+}
+
+/// Whether what is asked about at `pos` is what the brackets opened there construct: a call is asked
+/// about at its name, and a construction that names no class where its arguments open.
+fn at_brackets(text: &[u16], pos: i64) -> bool {
+    is_unit(text, pos, '(') || is_unit(text, pos, '{')
+}
+
+/// Whether a symbol is a constructor. The container of a template's names its arguments, so that one
+/// is told by its USR: a function (`@F@`) of the class of its name.
+fn is_constructor(symbol: &SymbolDetails) -> bool {
+    let name = &symbol.name;
+    let usr = symbol.usr.as_deref().unwrap_or("");
+    last_part(symbol.container_name.as_deref()) == name
+        || usr.find(&format!("@F@{name}#")).is_some_and(|at| {
+            let class = &usr[..at];
+            class.ends_with(&format!("@{name}")) || class.contains(&format!("@{name}>"))
+        })
+}
+
+/// The constructor clangd gives where a construction's arguments open.
+fn constructor_in(symbols: &[SymbolDetails]) -> Option<&SymbolDetails> {
+    match symbols {
+        [one] if is_constructor(one) => Some(one),
+        _ => None,
+    }
+}
+
+/// Whether the brackets at `pos` are `{…}` and hold no value, several, or one that ends in no bracket:
+/// the one result of a call may be the object itself.
+fn lists_values(text: &[u16], pos: i64) -> bool {
+    if !is_unit(text, pos, '{') {
+        return false;
+    }
+    let mut depth = 0;
+    let mut at = pos;
+    while let Some(unit) = unit_at(text, at) {
+        match char::from_u32(u32::from(unit)) {
+            Some('{' | '(' | '[') => depth += 1,
+            Some('}' | ')' | ']') => depth -= 1,
+            Some(',') if depth == 1 => return true,
+            _ => {}
+        }
+        if depth == 0 {
+            let last = word_end_before(text, at);
+            return last == pos || !(is_unit(text, last, ')') || is_unit(text, last, '}'));
+        }
+        at += 1;
+    }
+    false
+}
+
+/// The offset of the last character before `at` that is no space.
+fn word_end_before(text: &[u16], at: i64) -> i64 {
+    let mut end = at - 1;
+    while space_unit(unit_at(text, end)) {
+        end -= 1;
+    }
+    end
+}
+
+/// The offset of the last character of the type written right before the member declared at `at`:
+/// `T member_`. None with a `*`, a `&` or anything else between.
+fn type_before(text: &[u16], at: i64) -> Option<i64> {
+    let end = word_end_before(text, at);
+    (end < at - 1 && word_unit(unit_at(text, end))).then_some(end)
 }
 
 /// The node of the graph that fits a symbol by place: of its name, in its file, over its line (from
@@ -561,15 +655,14 @@ const EXTERNAL: ToolAnswer = ToolAnswer::External { may: Vec::new() };
 fn answer_of(
     root: &str,
     nodes: &NodesByFile,
-    name: &str,
-    symbols: &[SymbolDetails],
+    symbol: Option<&SymbolDetails>,
     definitions: Option<&[Location]>,
     external: &mut BTreeSet<String>,
 ) -> ToolAnswer {
-    let Some(s) = symbol_named(symbols, name) else {
+    let Some(s) = symbol else {
         return UNRESOLVED;
     };
-    let constructor = last_part(s.container_name.as_deref()) == s.name;
+    let constructor = is_constructor(s);
     let definition = match definitions {
         Some([one]) => Some(one),
         _ => s.definition_range.as_ref(),
@@ -1174,7 +1267,12 @@ pub fn answer_calls(
             for &i in &progress.left {
                 let call = &input.calls[i];
                 answers[i] = failed_answer();
-                failed.insert((call.path.as_str(), call.pos, call.name.as_str()), &*why);
+                // Whether a constructor runs at brackets is what clangd was to say: no call is known there.
+                let text = texts.get(call.path.as_str()).copied().unwrap_or_default();
+                let text: Vec<u16> = text.encode_utf16().collect();
+                if !at_brackets(&text, i64::from(call.pos)) {
+                    failed.insert((call.path.as_str(), call.pos, call.name.as_str()), &*why);
+                }
             }
             let lost = Lost {
                 answered: input.calls.iter().map(|call| call.path.clone()).collect(),
@@ -1266,12 +1364,15 @@ fn ask_all(
                 continue;
             }
             let place = at_json(&uri, at);
-            let symbols: Vec<SymbolDetails> = items(Some(
-                server.request("textDocument/symbolInfo", place.clone())?,
-            ))
-            .into_iter()
-            .filter_map(|s| serde_json::from_value(s).ok())
-            .collect();
+            let symbols = symbols_at(server, &place)?;
+            if at_brackets(&text, i64::from(call.pos)) {
+                let site = (uri.as_str(), &text[..], i64::from(call.pos));
+                let class = class_constructed(server, root, texts, site, &symbols)?;
+                answers[i] = answer_of(root, nodes, class.as_ref(), None, external);
+                progress.left.remove(&i);
+                progress.answered += 1;
+                continue;
+            }
             let definitions = match server.request("textDocument/definition", place)? {
                 Value::Array(found) => Some(
                     found
@@ -1281,21 +1382,17 @@ fn ask_all(
                 ),
                 _ => None,
             };
-            let answer = answer_of(
-                root,
-                nodes,
-                &call.name,
-                &symbols,
-                definitions.as_deref(),
-                external,
-            );
+            let symbol = symbol_named(&symbols, &call.name);
+            // At another name of a class, the definition clangd gives is that name's own.
+            let definitions = definitions.filter(|_| symbol.is_none_or(|s| s.name == call.name));
+            let answer = answer_of(root, nodes, symbol, definitions.as_deref(), external);
             let site = CallSite {
                 call,
                 text: &text,
                 uri: &uri,
                 outline: &outline,
             };
-            let may = match symbol_named(&symbols, &call.name) {
+            let may = match symbol {
                 Some(symbol) => {
                     overrides_of(server, &mut dispatch, root, nodes, &answer, symbol, &site)
                 }
@@ -1328,6 +1425,62 @@ fn ask_all(
         ));
     }
     Ok(())
+}
+
+/// What clangd's symbolInfo gives at a place.
+fn symbols_at(server: &mut LanguageServer, place: &Value) -> Result<Vec<SymbolDetails>, String> {
+    let found = server.request("textDocument/symbolInfo", place.clone())?;
+    Ok(items(Some(found))
+        .into_iter()
+        .filter_map(|s| serde_json::from_value(s).ok())
+        .collect())
+}
+
+/// The one class among what clangd gives at a name, another name of it beside it or not.
+fn sole_class(symbols: Vec<SymbolDetails>) -> Option<SymbolDetails> {
+    let mut classes = symbols.into_iter().filter(|s| class_usr(s.usr.as_deref()));
+    let class = classes.next();
+    class.filter(|_| classes.next().is_none())
+}
+
+/// The class a construction makes an object of whose arguments open at `pos` of `uri`, where clangd
+/// gives `inside`: the one the name before them is, a base's or the constructor's own; else that of
+/// the member or the variable the name is, by its declaration; else that of the constructor. Where
+/// clangd shows no constructor, only a member's list of values makes an object, of a structure that
+/// has none ([dcl.init.aggr]); a function's declaration does not, nor a member a call's result is.
+fn class_constructed(
+    server: &mut LanguageServer,
+    root: &str,
+    texts: &HashMap<&str, &str>,
+    (uri, text, pos): (&str, &[u16], i64),
+    inside: &[SymbolDetails],
+) -> Result<Option<SymbolDetails>, String> {
+    let before = at_json(uri, position_at(text, word_end_before(text, pos)));
+    let named = symbols_at(server, &before)?;
+    let constructor = constructor_in(inside);
+    let is_member =
+        matches!(&named[..], [one] if one.usr.as_deref().is_some_and(|usr| usr.contains("@FI@")));
+    let holder = named.first().and_then(|one| one.declaration_range.clone());
+    if let Some(class) = sole_class(named) {
+        return Ok(Some(class));
+    }
+    if constructor.is_none() && !(is_member && lists_values(text, pos)) {
+        return Ok(None);
+    }
+    if let Some(place) = holder
+        && let Some(file) = repo_path(root, &place.uri)
+        && let Some(declared_in) = texts.get(file.as_str())
+    {
+        let declared_in: Vec<u16> = declared_in.encode_utf16().collect();
+        let at = offset_at(&declared_in, place.range.start);
+        if let Some(end) = type_before(&declared_in, at) {
+            let ty = at_json(&place.uri, position_at(&declared_in, end));
+            if let Some(class) = sole_class(symbols_at(server, &ty)?) {
+                return Ok(Some(class));
+            }
+        }
+    }
+    Ok(constructor.cloned())
 }
 
 /// The answer with its may edges, rule `override`, when it has any.

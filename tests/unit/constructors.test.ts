@@ -298,6 +298,153 @@ if (HAS_CLANGD) {
   });
 }
 
+// Every way C++ writes a construction with no `new T` and no `T()`, one function each, and what must give none.
+const FORMS = {
+  "shape.hpp": lines(
+    "struct T {",
+    "  T();",
+    "  T(int n);",
+    "  int v;",
+    "};",
+    "struct Plain {",
+    "  int z;",
+    "};",
+    "using Alias = T;",
+    "typedef T* Pointer;",
+    "enum Color { RED };",
+    "T made();",
+  ),
+  "forms.cc": lines(
+    '#include "shape.hpp"',
+    "T fileLevel(3);",
+    "static T fileStatic;",
+    "namespace n { T inNamespace{5}; }",
+    "void parens() { T x(3); }",
+    "void bare() { T x; }",
+    "void braces() { T x{5}; }",
+    "void equals(const T& a) { T b = a; }",
+    "void converts() { T b = 5; }",
+    "void variable(int y) { T x(y); }",
+    "void localStatic() { static T x; }",
+    "void array() { T xs[3]; }",
+    "void literal() { T{3}; }",
+    "void aliased() { Alias x(3); }",
+    "void plain() { Plain x; }",
+    "void aggregate() { Plain x{1}; }",
+    "struct Initialized {",
+    "  T inClass{4};",
+    "  int other;",
+    "};",
+  ),
+  "held.hpp": lines('#include "shape.hpp"', "class Held : public T {", " public:", "  Held(int n);", "  Held();", " private:", "  T member_;", "  Plain plain_;", "  T* pointer_;", "  int count_;", "};"),
+  "held.cc": lines('#include "held.hpp"', "Held::Held(int n)", "    : T(1),", "      member_(n),", "      plain_{2},", "      pointer_(nullptr),", "      count_(n) {}", "Held::Held()", "    : Held(3) {}"),
+  "one.cc": lines('#include "shape.hpp"', "class One : T {", "  T member_;", "  T given_;", "  T& reference_;", "  T* pointer_;", "  int count_;", "  One(T& r)", "      : T(1),", "        member_(2),", "        given_(made()),", "        reference_(r),", "        pointer_(nullptr),", "        count_(3) {}", "};"),
+  "none.cc": lines(
+    '#include "shape.hpp"',
+    "extern T elsewhere;",
+    "T prototype();",
+    "void functions() { T x(); T y(T); T z(int); }",
+    "void pointers() { T* p = nullptr; Pointer q; }",
+    "void references(T& a) { T& r = a; }",
+    "void deduced(T& a) { auto k = a; }",
+    "void scalars() { int i(3); Color c = RED; }",
+    "void elided() { T x = made(); T y(made()); T zs[] = {made(), made()}; }",
+    "void parameter(T a) {}",
+    "template <class X> void dependent() { X a(3); T b(3); }",
+    "struct Bare { T member; };",
+    "#define API",
+    "class API Macro : public std::exception { T member; };",
+  ),
+  "c.c": lines("struct T { int v; };", "void inC(void) { struct T x; x.v = 1; }"),
+};
+const FORMS_COMPILED = (project: string) => ({
+  ...FORMS,
+  "compile_commands.json": JSON.stringify(["forms.cc", "held.cc", "one.cc", "none.cc"].map((file) => ({ directory: project, file, command: `clang++ -std=c++17 -c ${file}` }))),
+});
+/** Who constructs a class, as `caller lines`. */
+const constructing = (db: Database, name: string) =>
+  db
+    .query("SELECT s.qualified_name || ' ' || group_concat(e.line) AS row FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE d.qualified_name = ? AND d.path <> 'c.c' AND e.kind = 'calls' GROUP BY s.id ORDER BY min(s.path), min(e.line), s.id")
+    .all(name)
+    .map((r) => (r as { row: string }).row);
+const usersOf = (db: Database, name: string) =>
+  db
+    .query("SELECT DISTINCT s.qualified_name AS name FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE d.qualified_name = ? AND e.kind = 'uses_type' ORDER BY 1")
+    .all(name)
+    .map((r) => (r as { name: string }).name);
+const IN_FORMS = ["fileLevel 2", "fileStatic 3", "n 4", "parens 5", "bare 6", "braces 7", "equals 8", "converts 9", "variable 10", "localStatic 11", "array 12", "literal 13", "aliased 14", "Initialized 18"];
+
+function writtenConstructions(db: () => Database, initializers: { T: string[]; Plain: string[] }): void {
+  test("each written form is a construction of its class", () => {
+    expect(constructing(db(), "T").filter((row) => !/^(Held|One)/.test(row))).toEqual(IN_FORMS);
+    expect(constructing(db(), "Plain").filter((row) => !row.startsWith("Held"))).toEqual(["plain 15", "aggregate 16"]);
+  });
+
+  test("a constructor's initializer constructs a base, a member and its own class", () => {
+    expect(constructing(db(), "T").filter((row) => /^(Held|One)/.test(row))).toEqual(initializers.T);
+    expect(constructing(db(), "Plain").filter((row) => row.startsWith("Held"))).toEqual(initializers.Plain);
+    expect(constructing(db(), "Held")).toEqual(["Held.Held 9"]);
+  });
+
+  test("a function, a pointer, a reference, auto, a scalar, a call's result, a parameter, a template and a C structure construct nothing", () => {
+    const rows = db().query("SELECT s.qualified_name AS name, e.dst_name AS called FROM edges e JOIN symbols s ON s.id = e.src_id WHERE s.path IN ('none.cc', 'c.c') AND e.kind = 'calls'").all();
+    expect(rows).toEqual(Array(3).fill({ name: "elided", called: "made" }));
+  });
+
+  test("a type's name that is a construction is no use of the type besides, and any other still is", () => {
+    const users = usersOf(db(), "T");
+    expect(users.filter((name) => ["parens", "bare", "braces", "converts", "variable", "aliased"].includes(name))).toEqual([]);
+    expect(users).toEqual(expect.arrayContaining(["elided", "equals", "parameter", "pointers", "references", "Bare", "dependent"]));
+    expect(usersOf(db(), "Color")).toEqual(["scalars"]);
+  });
+}
+
+over("C++ constructions by name", () => FORMS, "name-based", (db) => {
+  // held.cc does not say what the class in held.h holds, so only the constructor's own class is proven there.
+  writtenConstructions(db, { T: ["One.One 9,10"], Plain: [] });
+});
+if (HAS_CLANGD) {
+  over("C++ constructions by type", FORMS_COMPILED, "type-based", (db) => {
+    writtenConstructions(db, { T: ["Held.Held 3,4", "One.One 9,10"], Plain: ["Held.Held 5"] });
+  });
+}
+
+over("C++ reads", () => ({
+  "read.hpp": lines("class Shared {", " public:", "  int n;", "};"),
+  "read.cc": lines(
+    "class With {",
+    " public:",
+    "  With() {}",
+    "};",
+    "class Without {",
+    " public:",
+    "  int n;",
+    "};",
+    "class Never {",
+    " public:",
+    "  Never() {}",
+    "};",
+    "void makesWith() { With w; }",
+    "void makesWithout() { Without w; }",
+  ),
+  "tests/read.cc": lines('#include "../read.hpp"', "void opens() { Shared shared; }"),
+}), "name-based", (db) => {
+  test("dead lists no class a declaration constructs, with a constructor or without", () => {
+    const unused = deadCode(db(), LAYER, { category: "unused" }).rows.map((r) => r.qualifiedName);
+    expect(unused.filter((name) => /^(With|Without|Never)/.test(name)).sort()).toEqual(["Never", "Never.Never"]);
+  });
+
+  test("impact lists the construction as a caller of the class, and as a possible one of its constructor", () => {
+    expect(callers(db(), "Without")).toEqual({ makesWithout: [1, "Without"] });
+    expect(card(db(), "With").callers.map((c) => [c.qualifiedName, c.lines])).toEqual([["makesWith", [13]]]);
+    expect(possible(db(), "With.With")).toEqual({ makesWith: "possible, 1 of 2" });
+  });
+
+  test("tests-for finds the test that declares an object", () => {
+    expect(testsFor(db(), LAYER, ["Shared"]).tests.map((t) => t.test)).toEqual(["tests/read.cc"]);
+  });
+});
+
 over("Python", () => ({ "own.py": lines("def helper(): pass", "class Own:", "    def __init__(self): helper()", "def make_own(): return Own()") }), "name-based", (db) => {
   test("a construction is a caller of __init__ only where the graph links it", () => {
     expect(callers(db(), "helper")).toEqual({ "Own.__init__": [1, "helper"] });

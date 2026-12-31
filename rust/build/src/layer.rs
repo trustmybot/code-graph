@@ -19,9 +19,9 @@ use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::c::family::MAY_COPY;
 use code_graph_extract::contract::{
-    ArgumentPlace, CNameIs, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts,
-    ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem, UnfinishedPath,
-    WHOLE_READ, labels,
+    ArgumentPlace, CNameIs, Declares, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS,
+    JavaFacts, ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem,
+    UnfinishedPath, WHOLE_READ, labels,
 };
 use code_graph_extract::java::{CONSTRUCTOR_REFERENCE, IMPLICIT_RUN};
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
@@ -770,6 +770,8 @@ fn apply_layer(
     let mut pending: Vec<(&str, usize, &ExtractedEdge)> = Vec::new();
     let mut symbol_rows: Vec<(&str, &Symbol, usize)> = Vec::new();
     let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
+    // The names of C++'s classes, each without what it is declared in.
+    let mut cpp_classes: HashSet<&str> = HashSet::new();
     // The files in a programming language, which something can run.
     let mut programs: HashSet<&str> = HashSet::new();
     let mut statements_not_read = 0;
@@ -831,6 +833,9 @@ fn apply_layer(
         for s in &extraction.symbols {
             candidates.extend(candidate_of(file, extraction, s, offset, symbol_rows.len()));
             symbol_rows.push((file, s, offset));
+            if s.makes_objects == Some(1) && plan.lang == Some("cpp") {
+                cpp_classes.insert(s.qualified_name.rsplit('.').next().unwrap_or_default());
+            }
         }
         for edge in &extraction.edges {
             pending.push((file, offset + edge.src, edge));
@@ -1106,6 +1111,52 @@ fn apply_layer(
         }
         let (plain, answer) = answered(index);
         let edge = plain.as_ref().unwrap_or(edge);
+        // A C++ construction with no call expression is a call where its target is a class. Where it
+        // names another type, or a tool does not find the class, the name is a use of what it means.
+        let use_of_type: ExtractedEdge;
+        let (edge, answer) = match edge.declares {
+            None => (edge, answer),
+            Some(declares) => {
+                let is_class = |dst: usize| symbol_rows[dst].1.makes_objects == Some(1);
+                let proof =
+                    || own_proof(*symbol_index, edge).or_else(|| resolver.resolve(file, edge));
+                let is_call = match (answer, declares) {
+                    (Some(ToolAnswer::Resolved { nodes, .. }), _) => {
+                        nodes.first().is_some_and(|dst| is_class(*dst))
+                    }
+                    (None, Declares::Object | Declares::Initializer) => {
+                        proof().is_some_and(|t| is_class(t.dst as usize))
+                    }
+                    _ => false,
+                };
+                if is_call {
+                    (edge, answer)
+                } else if declares == Declares::Initializer {
+                    continue;
+                } else if proof().is_some() {
+                    use_of_type = ExtractedEdge {
+                        kind: TYPE_USE.to_string(),
+                        call: None,
+                        pos: None,
+                        hint: None,
+                        bound: None,
+                        ..edge.clone()
+                    };
+                    (&use_of_type, None)
+                } else if declares == Declares::Object
+                    && !matches!(
+                        answer,
+                        Some(ToolAnswer::External { .. } | ToolAnswer::Resolved { .. })
+                    )
+                    && cpp_classes.contains(edge.dst_name.as_str())
+                {
+                    // It may be of the class of that name, and nothing proves it.
+                    (edge, answer)
+                } else {
+                    continue;
+                }
+            }
+        };
         let kind = edge.kind.as_str();
         // A name written as a call in a macro's input that its tool answers is no call is dropped.
         if edge.in_macro == Some(1) && answer == Some(&ToolAnswer::NotACall) {
