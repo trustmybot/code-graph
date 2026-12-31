@@ -33,7 +33,7 @@ export type { Actor } from "./types.ts";
 export type { CopyPlaces } from "./types.ts";
 export { LANGUAGES, languageNamed, machinePlaces } from "./native/package.ts";
 export { NODE_LABELS } from "./native/constants.ts";
-export { programStateDir } from "./native/package.ts";
+export { programStateDir, STATE_FOLDER_NAMES } from "./native/package.ts";
 export { PROGRAM_NAME, STATE_DIR_ENV } from "./native/constants.ts";
 export { ADDON_ENV } from "./native/constants.ts";
 export { AddonMissingError } from "./native/errors.ts";

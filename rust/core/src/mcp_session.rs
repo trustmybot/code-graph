@@ -33,14 +33,25 @@ pub fn new_option_names(given: Vec<String>) -> Result<Vec<String>> {
 }
 
 /// The tools of `repo`, from its own graph at the checkout's layer or `base`, chosen on each
-/// call, unless `source` names another.
+/// call, unless `source` names another. An empty path names no file, so it is refused.
 #[napi(js_name = "openGraphSession")]
-pub fn open_graph_session(repo: String, source: Option<GraphSource>) -> External<Arc<Session>> {
+pub fn open_graph_session(
+    repo: String,
+    source: Option<GraphSource>,
+) -> Result<External<Arc<Session>>> {
     let source = source.map_or_else(Source::default, |source| Source {
         db: source.db,
         layer: source.layer,
     });
-    GraphSessionHandle::external(Arc::new(Session::new(repo, source)))
+    if source.db.as_deref() == Some("") {
+        return Err(Error::new(
+            Status::InvalidArg,
+            "the path of the graph database is empty".to_string(),
+        ));
+    }
+    Ok(GraphSessionHandle::external(Arc::new(Session::new(
+        repo, source,
+    ))))
 }
 
 /// `listTools()` of `session` as the JSON text of the tools listed now, ordered by group.

@@ -827,6 +827,18 @@ describe("the checkouts that keep their own graph", () => {
       clone(`--separate-git-dir=${path.join(scratch, "store")}`, repo, "apart");
       return worktreeOf(path.join(scratch, "apart"), "of-apart");
     },
+    "a worktree whose main checkout has a separate git folder named .git": () => {
+      mkdirSync(path.join(scratch, "store"));
+      clone(`--separate-git-dir=${path.join(scratch, "store", ".git")}`, repo, "apart");
+      return worktreeOf(path.join(scratch, "apart"), "of-apart");
+    },
+    "a worktree whose main checkout had its git folder moved to a .git among other files": () => {
+      clone(repo, "apart");
+      mkdirSync(path.join(scratch, "store"));
+      writeFileSync(path.join(scratch, "store", "notes.txt"), "Not of the repo.\n");
+      git(path.join(scratch, "apart"), "init", "-q", `--separate-git-dir=${path.join(scratch, "store", ".git")}`);
+      return worktreeOf(path.join(scratch, "apart"), "of-apart");
+    },
     "a worktree whose main checkout is missing": () => {
       clone(`--separate-git-dir=${path.join(scratch, "store")}`, repo, "apart");
       const top = worktreeOf(path.join(scratch, "apart"), "of-missing");
@@ -868,6 +880,18 @@ describe("the checkouts that keep their own graph", () => {
 });
 
 describe("graphDbPath", () => {
+  test("gives a worktree its main checkout's file when some tracked files are deleted there, and when none was ever checked out", () => {
+    const linked = worktree("fix");
+    rmSync(path.join(repo, "src"), { recursive: true });
+    rmSync(path.join(repo, ".gitignore"));
+    expect(graphDbPath(linked)).toBe(ownFile(repo));
+
+    const empty = path.join(scratch, "empty");
+    git(scratch, "clone", "-q", "--no-checkout", repo, empty);
+    git(empty, "worktree", "add", "-q", "--detach", path.join(scratch, "of-empty"));
+    expect(graphDbPath(path.join(scratch, "of-empty"))).toBe(ownFile(empty));
+  });
+
   test("gives a linked worktree its main checkout's file, only at its top, in the default folder and with no repo named", () => {
     const linked = worktree("fix");
     expect(graphDbPath(linked)).toBe(ownFile(repo));

@@ -270,8 +270,8 @@ pub fn graph_file(env: &ProcessEnv, repo: &str) -> String {
 }
 
 /// The main checkout of the linked worktree whose top folder is `dir`; `None` for any other folder,
-/// and for a worktree whose main checkout is bare, missing or cannot be told. A main checkout's
-/// `.git` is a folder, so it is told apart without running git.
+/// and for a worktree whose main checkout is bare, missing or cannot be told, as with a separate git
+/// folder. A main checkout's `.git` is a folder, so it is told apart without running git.
 fn main_checkout_of(env: &ProcessEnv, dir: &str) -> Option<String> {
     if !Path::new(dir).join(".git").is_file() {
         return None;
@@ -284,7 +284,8 @@ fn main_checkout_of(env: &ProcessEnv, dir: &str) -> Option<String> {
     }
     let listed = git_of_folder(env, dir, &["worktree", "list", "--porcelain"])?;
     let main = listed.lines().next()?.strip_prefix("worktree ")?;
-    // With a separate git folder git lists that folder itself, which holds no `.git`.
+    // With a separate git folder git lists that folder itself, which holds no `.git`, or, when it is
+    // named `.git`, the folder above it, where nothing is checked out.
     if !Path::new(main).join(".git").exists() {
         return None;
     }
@@ -296,7 +297,18 @@ fn main_checkout_of(env: &ProcessEnv, dir: &str) -> Option<String> {
     let mut lines = out.lines();
     let checked_out = lines.next() == Some("false");
     let its_own = real_paths(main, lines).next()?? == shared;
-    (checked_out && its_own).then(|| main.to_string())
+    (checked_out && its_own && holds_a_checkout(env, main)).then(|| main.to_string())
+}
+
+/// Whether the folder `main`, whose `.git` is a git folder, is where that git folder's files are
+/// checked out: it has at least one of the files the index lists. With none listed, as in a clone
+/// made with `--no-checkout`, nothing says that they are elsewhere.
+fn holds_a_checkout(env: &ProcessEnv, main: &str) -> bool {
+    let Some(listed) = git_of_folder(env, main, &["ls-files", "-z"]) else {
+        return false;
+    };
+    let is_there = |file: &str| Path::new(main).join(file).symlink_metadata().is_ok();
+    listed.is_empty() || listed.split_terminator('\0').any(is_there)
 }
 
 /// `git` for the repo the folder `dir` itself is in, whatever repo the environment names: in a hook

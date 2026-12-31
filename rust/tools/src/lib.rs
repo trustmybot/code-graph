@@ -50,3 +50,9 @@ pub use install::{
 };
 pub use kit::{CopyPlaces, PROGRAM_NAME, TOOLS_FOLDER, machine_places, tools_folder};
 pub use report::{ToolOf, ToolRow, base_languages, layer_languages, tool_line, tool_rows};
+
+/// Every name code-graph uses directly in a state folder, which the package exports so that a host
+/// that removes its own knows them. Each is the constant the code that uses the name takes it from;
+/// tests/unit/native/state-folder-names.test.ts fails for a path in a state folder whose name is not here.
+pub const STATE_FOLDER_NAMES: [&str; 3] =
+    [TOOLS_FOLDER, copy::TOOL_PATHS_FILE, scratch::SCRATCH_FOLDER];

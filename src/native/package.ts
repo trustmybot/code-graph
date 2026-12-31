@@ -57,6 +57,7 @@ const addon = native.nativeAddon as unknown as () => {
   anchorsOf(markdown: string): string[];
   slugify(heading: string): string;
   languageModules(): string;
+  stateFolderNames(): string[];
   languageTool(language: string, places?: string, repo?: string): string | null;
   toolNamed(tool: string): string | null;
   toolsInstallNamed(tool: string, places: string, platform?: string): Promise<string>;
@@ -240,6 +241,7 @@ export const languageNamed: Languages["languageNamed"] = (name) => {
 };
 export const machinePlaces: Languages["machinePlaces"] = (env = process.env, program = PROGRAM_NAME) => JSON.parse(addon().toolsMachinePlaces(JSON.stringify(env), program));
 export const programStateDir: Program["programStateDir"] = (name, env = process.env, platform) => native.programStateDirNative(name, env, platform);
+export const STATE_FOLDER_NAMES: Tooling["STATE_FOLDER_NAMES"] = addon().stateFolderNames();
 
 export const baseLanguages: Tooling["baseLanguages"] = (db) => addon().toolsBaseLanguages(on(db));
 export const installsOff: Tooling["installsOff"] = (stateDir) => native.installsOffNative(stateDir);

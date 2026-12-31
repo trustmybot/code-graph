@@ -306,6 +306,12 @@ pub fn still_built_with_export(
     ))
 }
 
+/// `STATE_FOLDER_NAMES`: every name code-graph uses directly in a state folder.
+#[napi(js_name = "stateFolderNames")]
+pub fn state_folder_names() -> Vec<&'static str> {
+    code_graph_tools::STATE_FOLDER_NAMES.to_vec()
+}
+
 /// `installsOff(stateDir)`: whether the machine's tool settings turn installs off.
 #[napi(js_name = "installsOff")]
 pub fn installs_off(state_dir: String) -> bool {

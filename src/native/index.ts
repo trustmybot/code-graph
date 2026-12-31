@@ -892,6 +892,23 @@ type JSONRPCMessage = Parameters<Transport["send"]>[0];
 type GraphSource = import("../types.ts").GraphSource;
 type CallOptions = import("../types.ts").CallOptions;
 
+/** The name bun:sqlite gives a database in memory. */
+const IN_MEMORY = ":memory:";
+
+/**
+ * The file of the graph database a host gave, which the session answers from: a path as it is, an
+ * open database by the file it says it has, `filename` in bun:sqlite and `location()` in node:sqlite.
+ * One that names no file is refused, as the session would answer from another graph; undefined, no
+ * database given, stays undefined.
+ */
+function databaseFileOf(db: unknown): string | undefined {
+  if (db === undefined) return undefined;
+  const open = Object(db) as { filename?: unknown; location?: unknown };
+  const file = typeof db === "string" ? db : typeof open.filename === "string" ? open.filename : typeof open.location === "function" ? open.location() : undefined;
+  if (typeof file === "string" && file !== "" && file !== IN_MEMORY) return file;
+  throw new TypeError("the graph database given names no file, so the session cannot answer from it: give the path of a graph file, or a bun:sqlite or node:sqlite database open on one, not one in memory or a temporary one");
+}
+
 /**
  * `GraphSession` of src/mcp/server.ts in Rust: the tools of one repo, from its own graph at the
  * checkout's layer or `base`, chosen on each call, unless `source` names another graph database (open, or by path) and the layer to answer from. The
@@ -904,8 +921,7 @@ export class GraphSessionNative {
     readonly repo: string,
     readonly source: GraphSource = {},
   ) {
-    const db = source.db === undefined ? undefined : typeof source.db === "string" ? source.db : source.db.filename;
-    this.session = mcpAddon().openGraphSession(repo, { db, layer: source.layer });
+    this.session = mcpAddon().openGraphSession(repo, { db: databaseFileOf(source.db), layer: source.layer });
   }
 
   /** The tools to list now, ordered by group, as `GraphSession.listTools` lists them. */
