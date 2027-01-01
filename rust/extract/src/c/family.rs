@@ -6,12 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-pub(crate) use super::declarators::DECLARATION_HOLDERS;
-pub use super::declarators::declared;
-use super::declarators::{
-    Reading, TypeNames, all_declared, bound_by, declared_by, is_misread_width, readings_in,
-    using_names,
-};
+use super::declarators::{hidden_by_member, is_misread_width};
 use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from, unread_names};
 use super::parse::{Blank, ConditionalReading, kind_of};
 use super::type_uses::{Made, Reader, TypeUse};
@@ -22,8 +17,38 @@ use crate::js::{is_space, trim};
 use crate::kit::member_hint;
 use crate::tree16::{
     COMMENT_TYPES, Source16, ancestors, children, descendants_of_type, doc_of, end, end_line,
-    named, normalized_hash, signature_of, start, start_line,
+    field_children, named, normalized_hash, signature_of, start, start_line,
 };
+
+/// The nodes a declarator names its entity by (C11 6.7.6; [dcl.decl]).
+pub(super) const NAME_TYPES: &[&str] = &[
+    "identifier",
+    "field_identifier",
+    "qualified_identifier",
+    "destructor_name",
+    "operator_name",
+    "operator_cast",
+    "template_function",
+];
+
+/// The declarators that wrap a name (C11 6.7.6; [dcl.meaning]).
+pub(super) const WRAPPERS: &[&str] = &[
+    "function_declarator",
+    "pointer_declarator",
+    "reference_declarator",
+    "variadic_declarator",
+    "array_declarator",
+    "init_declarator",
+    "attributed_declarator",
+    "parenthesized_declarator",
+];
+
+/// The wrappers that leave a declarator's type as it is: parentheses (C11 6.7.6 p6), an attribute and an initializer.
+const TRANSPARENT_WRAPPERS: &[&str] = &[
+    "parenthesized_declarator",
+    "attributed_declarator",
+    "init_declarator",
+];
 
 /// A class (C++ [class.pre]), a structure or a union (C11 6.7.2.1), and an enumeration (C11 6.7.2.2; [dcl.enum]).
 pub(super) const TYPE_SPECIFIERS: &[&str] = &[
@@ -50,6 +75,17 @@ const CAST_KEYWORDS: &[&str] = &[
     "reinterpret_cast",
 ];
 
+/// The declarations that bind a name in a block or a parameter list (C11 6.2.1 p4; [basic.scope.block]).
+pub(crate) const DECLARATION_HOLDERS: &[&str] = &[
+    "parameter_declaration",
+    "optional_parameter_declaration",
+    "variadic_parameter_declaration",
+    "declaration",
+    "type_definition",
+    "for_range_loop",
+    "condition_clause",
+];
+
 /// Whether an enumeration's enumerators are named through it alone ([dcl.enum] p2).
 pub(super) fn is_scoped_enum(node: Node<'_>) -> bool {
     node.kind() == "enum_specifier"
@@ -70,6 +106,32 @@ fn default_access(kind: &str) -> &'static str {
         "class_specifier" => "private",
         _ => "public",
     }
+}
+
+/// `declared`: the name a declarator declares, and whether it declares a function.
+pub fn declared(decl: Option<Node<'_>>) -> Option<(Node<'_>, bool)> {
+    let mut chain: Vec<&str> = Vec::new();
+    let mut n = decl;
+    while let Some(at) = n {
+        if NAME_TYPES.contains(&at.kind()) {
+            let near = chain
+                .iter()
+                .rev()
+                .find(|t| !TRANSPARENT_WRAPPERS.contains(t));
+            let fn_ = at.kind() == "operator_cast" || near == Some(&"function_declarator");
+            return Some((at, fn_));
+        }
+        if !WRAPPERS.contains(&at.kind()) {
+            return None;
+        }
+        chain.push(at.kind());
+        n = at.child_by_field_name("declarator").or_else(|| {
+            named(at)
+                .into_iter()
+                .find(|c| WRAPPERS.contains(&c.kind()) || NAME_TYPES.contains(&c.kind()))
+        });
+    }
+    None
 }
 
 /// `s.replace(/\s+/g, ' ')`.
@@ -230,7 +292,8 @@ struct ClassInfo<'t> {
     usings: HashSet<String>,
     /// The functions it names as friends, which are no members of it ([class.friend]).
     friends: HashSet<String>,
-    /// The names it may have by what the parser could not read ([`unread_names`]).
+    /// The names it may have by what the parser could not read ([`unread_names`]), and by its
+    /// declarators ([`hidden_by_member`]). They only hide a field from an access.
     unread: HashSet<String>,
     nested: HashMap<String, Vec<usize>>,
 }
@@ -351,7 +414,6 @@ struct Family<'t, 's> {
     made_names: HashSet<usize>,
     names: Names<'t>,
     macros: HashSet<String>,
-    types: TypeNames<'t>,
     /// The nodes around the one visited, outermost first. Inside a function none is left out but the
     /// body of a class.
     path: Vec<Node<'t>>,
@@ -399,7 +461,6 @@ pub fn extract_family(
         made_names: HashSet::new(),
         names: Names::default(),
         macros: HashSet::new(),
-        types: TypeNames::new(root, cpp),
         path: Vec::new(),
         field_uses: Vec::new(),
         field_rows: Vec::new(),
@@ -429,7 +490,6 @@ pub fn extract_family(
         opened_by: &reading.opened_by,
         rows: &family.type_rows,
         macros: &macros,
-        types: &family.types,
         root,
     };
     reader.write_made(made, family.out);
@@ -502,7 +562,10 @@ impl<'t> Family<'t, '_> {
 
     /// `recordDeclaration`: a namespace-scope declaration's entries for the lookup rules.
     fn record_declaration(&mut self, decl: Node<'t>, ctx: &Ctx) {
-        for (d, name, fn_) in all_declared(decl) {
+        for d in field_children(decl, "declarator") {
+            let Some((name, fn_)) = declared(Some(d)) else {
+                continue;
+            };
             let (parts, _) = parts_of(name, self.src);
             if parts.len() != 1 {
                 continue;
@@ -534,7 +597,8 @@ impl<'t> Family<'t, '_> {
     /// `fieldsOf`: a data member declaration's fields, held by `holder`.
     fn fields_of(&mut self, decl: Node<'t>, holder: (&str, usize), visible: bool) {
         let exported = visible && self.out.symbol_mut(holder.1).exported == 1;
-        if decl.child_by_field_name("declarator").is_none() {
+        let declarators = field_children(decl, "declarator");
+        if declarators.is_empty() {
             let ty = decl.child_by_field_name("type");
             let body = ty.and_then(|t| t.child_by_field_name("body"));
             if let (Some(ty), Some(body)) = (ty, body)
@@ -550,8 +614,11 @@ impl<'t> Family<'t, '_> {
             return;
         }
         let anchor = span_of(decl);
-        for (d, name, fn_) in all_declared(decl) {
-            if fn_ {
+        for d in declarators {
+            let Some((name, fn_)) = declared(Some(d)) else {
+                continue;
+            };
+            if fn_ || name.is_missing() {
                 continue;
             }
             let own = last_part(name, self.src);
@@ -616,11 +683,13 @@ impl<'t> Family<'t, '_> {
         if let Some(name) = node.child_by_field_name("name") {
             own = Some(parts_of(name, self.src).0);
         } else if let Some(statement) = statement.filter(|s| s.kind() == "type_definition") {
-            let typedef = declared_by(statement).map(|(n, _)| n).or_else(|| {
-                named(statement)
-                    .into_iter()
-                    .find(|c| c.kind() == "type_identifier")
-            });
+            let typedef = declared(statement.child_by_field_name("declarator"))
+                .map(|(n, _)| n)
+                .or_else(|| {
+                    named(statement)
+                        .into_iter()
+                        .find(|c| c.kind() == "type_identifier")
+                });
             if let Some(n) = typedef {
                 own = Some(vec![self.text(n)]);
             }
@@ -774,6 +843,8 @@ impl<'t> Family<'t, '_> {
         let public = access == "public";
         let unread = unread_names(m, &self.class_infos[cls].own, self.src);
         self.class_infos[cls].unread.extend(unread);
+        let hidden = hidden_by_member(m, &self.class_infos[cls].own, self.src);
+        self.class_infos[cls].unread.extend(hidden);
         match m.kind() {
             "function_definition" => self.visit_function(m, ctx, Some(access), false),
             "field_declaration" | "declaration" => {
@@ -782,13 +853,8 @@ impl<'t> Family<'t, '_> {
                     let symbol = self.class_infos[cls].symbol;
                     self.fields_of(m, (&full, symbol), public);
                 }
-                for (_, reading) in readings_in(m) {
-                    // A name that cannot be told may still hide what is outside the class.
-                    if let Reading::Broken(names) = &reading {
-                        let names: Vec<String> = names.iter().map(|n| self.text(*n)).collect();
-                        self.class_infos[cls].unread.extend(names);
-                    }
-                    let Some((name, fn_)) = reading.name() else {
+                for d in field_children(m, "declarator") {
+                    let Some((name, fn_)) = declared(Some(d)) else {
                         continue;
                     };
                     let own = last_part(name, self.src);
@@ -824,7 +890,7 @@ impl<'t> Family<'t, '_> {
             "friend_declaration" => {
                 for c in named(m) {
                     let f = if matches!(c.kind(), "function_definition" | "declaration") {
-                        declared_by(c)
+                        declared(c.child_by_field_name("declarator"))
                     } else {
                         None
                     };
@@ -840,14 +906,18 @@ impl<'t> Family<'t, '_> {
                 }
             }
             "using_declaration" => {
-                let names = using_names(m, |n| parts_of(n, self.src)).into_iter();
-                let names = names.filter_map(|(mut path, _)| path.pop());
-                self.class_infos[cls].usings.extend(names);
+                let q = named(m)
+                    .into_iter()
+                    .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
+                if let Some(q) = q {
+                    let own = last_part(q, self.src);
+                    self.class_infos[cls].usings.insert(own);
+                }
             }
             "alias_declaration" | "type_definition" => {
                 let n = m
                     .child_by_field_name("name")
-                    .or_else(|| declared_by(m).map(|(n, _)| n));
+                    .or_else(|| declared(m.child_by_field_name("declarator")).map(|(n, _)| n));
                 if let Some(n) = n {
                     let text = self.text(n);
                     self.class_infos[cls].others.insert(text);
@@ -861,13 +931,8 @@ impl<'t> Family<'t, '_> {
     /// `visitFunction`: a function definition, a member function, a constructor, a destructor or a
     /// conversion function.
     fn visit_function(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>, friend: bool) {
-        let Some((d_name, d_fn)) = declared_by(node) else {
-            let mut readings = readings_in(node).into_iter();
-            if readings.any(|(_, r)| matches!(r, Reading::Broken(_))) {
-                self.visit_unnamed(node, ctx, friend);
-            } else {
-                self.visit_children(node, ctx, None);
-            }
+        let Some((d_name, d_fn)) = declared(node.child_by_field_name("declarator")) else {
+            self.visit_children(node, ctx, None);
             return;
         };
         let (parts, global) = parts_of(d_name, self.src);
@@ -1018,34 +1083,15 @@ impl<'t> Family<'t, '_> {
         self.visit_children(node, &inner, None);
     }
 
-    /// Visits a function whose name cannot be told. It is no node, so what is around it owns what it
-    /// writes, and its locals are still a function's.
-    fn visit_unnamed(&mut self, node: Node<'t>, ctx: &Ctx, friend: bool) {
-        let cls = ctx.cls.filter(|_| !friend);
-        self.fns.push(FnInfo {
-            node,
-            cls,
-            member: cls.is_some(),
-            ns: ctx.ns.clone(),
-            in_local_class: cls.is_some() && ctx.local,
-            has_type: node.child_by_field_name("type").is_some(),
-        });
-        let inner = Ctx {
-            prefix: Vec::new(),
-            cls: None,
-            fn_: Some(self.fns.len() - 1),
-            local: true,
-            ..ctx.clone()
-        };
-        self.visit_children(node, &inner, None);
-    }
-
     /// `visitDeclaration`: a declaration at namespace scope, its global variables or a namespace's fields.
     fn visit_declaration(&mut self, node: Node<'t>, ctx: &Ctx) {
         self.record_declaration(node, ctx);
         let file_level = !self.cpp || ctx.prefix.is_empty();
         let mut data: Vec<(String, Node<'t>)> = Vec::new();
-        for (d, name, fn_) in all_declared(node) {
+        for d in field_children(node, "declarator") {
+            let Some((name, fn_)) = declared(Some(d)) else {
+                continue;
+            };
             if fn_ {
                 continue;
             }
@@ -1169,7 +1215,7 @@ impl<'t> Family<'t, '_> {
                     return;
                 } else if written == made.name {
                     // No member has the name of its class when that has a constructor ([class.mem] p20).
-                    let name = declared_by(within.node);
+                    let name = declared(within.node.child_by_field_name("declarator"));
                     let mut parts = name.map_or_else(Vec::new, |(n, _)| parts_of(n, self.src).0);
                     parts.pop();
                     if parts.last() == Some(&self.text(written)) {
@@ -1253,7 +1299,7 @@ impl<'t> Family<'t, '_> {
         let is_plain = !self
             .path
             .iter()
-            .any(|p| p.kind() == "ERROR" || calls_macro(p));
+            .any(|p| p.kind() == "ERROR" || calls_macro(p) || is_misread_width(*p));
         let group = inside
             .iter()
             .rfind(|p| CONDITIONAL_GROUPS.contains(&p.kind()))
@@ -1344,16 +1390,14 @@ impl<'t> Family<'t, '_> {
                 }
                 self.construction(node, ctx);
             }
-            // It is a declarator, which calls and reads nothing.
-            "bitfield_clause" if is_misread_width(node) => return,
             "field_initializer" | "compound_literal_expression" => {
                 self.construction(node, ctx);
             }
             "type_definition" | "alias_declaration" => {
                 if !ctx.local && ctx.cls.is_none() {
-                    let n = node
-                        .child_by_field_name("name")
-                        .or_else(|| declared_by(node).map(|(n, _)| n));
+                    let n = node.child_by_field_name("name").or_else(|| {
+                        declared(node.child_by_field_name("declarator")).map(|(n, _)| n)
+                    });
                     if let Some(n) = n {
                         let text = self.text(n);
                         self.add_entry(&ctx.ns, &text, Self::other_entry(node));
@@ -1472,9 +1516,15 @@ impl<'t> Family<'t, '_> {
         let mut stack = vec![fn_node];
         while let Some(n) = stack.pop() {
             let kind = n.kind();
-            let bound = bound_by(n, |t| self.types.hold(t, self.src));
-            names.extend(bound.into_iter().map(|b| last_part(b.name, self.src)));
-            if TYPE_SPECIFIERS.contains(&kind) {
+            if DECLARATION_HOLDERS.contains(&kind) {
+                for d in field_children(n, "declarator") {
+                    if let Some((name, _)) = declared(Some(d)) {
+                        names.insert(last_part(name, self.src));
+                    } else if d.kind() == "type_identifier" {
+                        names.insert(self.text(d));
+                    }
+                }
+            } else if TYPE_SPECIFIERS.contains(&kind) {
                 if let Some(name) = n.child_by_field_name("name") {
                     names.insert(last_part(name, self.src));
                 }
@@ -1483,8 +1533,12 @@ impl<'t> Family<'t, '_> {
                     names.insert(self.text(name));
                 }
             } else if kind == "using_declaration" {
-                let brought = using_names(n, |c| parts_of(c, self.src)).into_iter();
-                names.extend(brought.filter_map(|(mut path, _)| path.pop()));
+                let q = named(n)
+                    .into_iter()
+                    .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
+                if let Some(q) = q {
+                    names.insert(last_part(q, self.src));
+                }
             } else if matches!(
                 kind,
                 "structured_binding_declarator" | "lambda_capture_initializer"

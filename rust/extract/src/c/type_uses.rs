@@ -7,13 +7,9 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::declarators::{
-    TypeNames, bound_by, declared_by, holder_of, is_anonymous, is_misread_function, readings_in,
-    using_names,
-};
 use super::family::{
-    CONDITIONAL_GROUPS, MAY_COPY, TYPE_SPECIFIERS, in_macro_arguments, is_scoped_enum, last_part,
-    parts_of,
+    CONDITIONAL_GROUPS, DECLARATION_HOLDERS, MAY_COPY, TYPE_SPECIFIERS, declared,
+    in_macro_arguments, is_scoped_enum, last_part, parts_of,
 };
 use super::field_uses::calls_macro;
 use super::parse::{Blank, kind_of};
@@ -50,7 +46,7 @@ pub(super) struct Made<'t> {
 }
 
 /// The nodes a name in a block is seen in, from where it is declared on.
-const BLOCKS: &[&str] = &[
+pub(super) const BLOCKS: &[&str] = &[
     "compound_statement",
     "for_statement",
     "for_range_loop",
@@ -329,7 +325,7 @@ fn inside(scope: &str, parts: &[String]) -> String {
 
 /// The function's name a function definition writes, itself or in the declarators around it.
 pub(super) fn function_name(function: Node<'_>) -> Option<Node<'_>> {
-    declared_by(function).map(|(name, _)| name)
+    declared(function.child_by_field_name("declarator")).map(|(name, _)| name)
 }
 
 /// The scope a type written at `node` is looked up from, outside every block: the namespaces and the
@@ -414,7 +410,7 @@ fn parameter_name(parameter: Node<'_>, src: &Source16) -> Option<String> {
         })?;
         return Some(src.text(name));
     }
-    let (name, _) = declared_by(parameter)?;
+    let (name, _) = declared(parameter.child_by_field_name("declarator"))?;
     Some(src.text(name))
 }
 
@@ -424,8 +420,6 @@ pub(super) struct Local<'t> {
     pub from: usize,
     pub block: Node<'t>,
     pub is_tag: bool,
-    /// Whether the function may bind no such name ([`Bound::is_unsure`](super::declarators::Bound)).
-    pub is_unsure: bool,
     body_of: Option<Node<'t>>,
     /// The declaration and the declarator a variable or a parameter is declared by.
     pub declared: Option<(Node<'t>, Node<'t>)>,
@@ -482,28 +476,20 @@ fn is_prototype(declarator: Node<'_>) -> bool {
     matches!(
         declarator.kind(),
         "function_declarator" | "abstract_function_declarator"
-    ) && holder_of(declarator).is_some_and(|holder| {
-        !matches!(
-            holder.kind(),
-            "function_definition" | "lambda_expression" | "ERROR"
-        )
-    })
+    ) && ancestors(declarator)
+        .find(|p| !p.kind().ends_with("_declarator"))
+        .is_some_and(|holder| {
+            !matches!(
+                holder.kind(),
+                "function_definition" | "lambda_expression" | "ERROR"
+            )
+        })
 }
 
 /// Every name the blocks and the parameters of `root` bind, a function or a member's declaration, and
-/// those of its own template's parameters. `types` has the names of the file's types.
-pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source16) -> Locals<'t> {
+/// those of its own template's parameters.
+pub(super) fn locals_of<'t>(root: Node<'t>, src: &Source16) -> Locals<'t> {
     let mut locals: Locals<'t> = HashMap::new();
-    if is_misread_function(root) {
-        locals.entry(ANY_NAME.to_string()).or_default().push(Local {
-            from: start(root),
-            block: root,
-            is_tag: false,
-            is_unsure: true,
-            body_of: None,
-            declared: None,
-        });
-    }
     let of_classes = Some(root)
         .filter(|f| f.kind() == "function_definition")
         .and_then(function_name)
@@ -514,7 +500,6 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source1
                 from: start(at),
                 block: root,
                 is_tag: false,
-                is_unsure: false,
                 body_of: None,
                 declared: None,
             });
@@ -525,7 +510,7 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source1
         let kind = n.kind();
         // A loop's variable is the loop's own ([stmt.ranged]), and a template's parameter the template's.
         let block = match kind {
-            "for_range_loop" | "for_statement" => n,
+            "for_range_loop" => n,
             "template_parameter_list" => n.parent().unwrap_or(block),
             _ => block,
         };
@@ -534,76 +519,64 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source1
             .child_by_field_name("body")
             .filter(|_| kind == "for_range_loop")
             .map(start);
-        let mut add = |name: String, at: Node<'t>, is_tag, body_of, declared, is_unsure| {
+        let mut add = |name: String, at: Node<'t>, is_tag, body_of, declared| {
             locals.entry(name).or_default().push(Local {
                 from: after.unwrap_or_else(|| start(at)),
                 block,
                 is_tag,
-                is_unsure,
                 body_of,
                 declared,
             });
         };
-        // A class's own members are no names of the function, but an anonymous union's are.
-        let is_member = kind == "field_declaration" && (n == root || is_class_body(block));
-        let bound = if is_member {
-            Vec::new()
-        } else {
-            bound_by(n, |t| types.hold(t, src))
-        };
-        for one in bound {
-            let made = n.child_by_field_name("type").filter(|t| {
-                TYPE_SPECIFIERS.contains(&t.kind()) && t.child_by_field_name("body").is_some()
-            });
-            let is_typedef = kind == "type_definition";
-            let by = one.declarator.filter(|_| !is_typedef).map(|d| (n, d));
-            let is_plain = is_typedef && one.declarator == Some(one.name);
-            let name = last_part(one.name, src);
-            add(
-                name,
-                one.name,
-                false,
-                made.filter(|_| is_plain),
-                by,
-                one.is_unsure,
-            );
-        }
-        if TYPE_SPECIFIERS.contains(&kind) {
+        if DECLARATION_HOLDERS.contains(&kind) {
+            let made = n
+                .child_by_field_name("type")
+                .filter(|_| kind == "type_definition")
+                .filter(|t| {
+                    TYPE_SPECIFIERS.contains(&t.kind()) && t.child_by_field_name("body").is_some()
+                });
+            for d in field_children(n, "declarator") {
+                if let Some((name, _)) = declared(Some(d)) {
+                    let by = (kind != "type_definition").then_some((n, d));
+                    add(last_part(name, src), name, false, None, by);
+                } else {
+                    let plain = d.kind() == "type_identifier";
+                    let names = if plain {
+                        vec![d]
+                    } else {
+                        descendants_of_type(d, &["type_identifier"])
+                    };
+                    if let Some(name) = names.first() {
+                        add(src.text(*name), *name, false, made.filter(|_| plain), None);
+                    }
+                }
+            }
+        } else if TYPE_SPECIFIERS.contains(&kind) {
             let has_body = n.child_by_field_name("body").is_some();
             if let Some(name) = n.child_by_field_name("name")
                 && (has_body || declares(n))
             {
-                add(
-                    last_part(name, src),
-                    n,
-                    true,
-                    has_body.then_some(n),
-                    None,
-                    false,
-                );
+                add(last_part(name, src), n, true, has_body.then_some(n), None);
             }
         } else if matches!(kind, "enumerator" | "alias_declaration") {
             if let Some(name) = n.child_by_field_name("name") {
-                add(src.text(name), name, false, None, None, false);
+                add(src.text(name), name, false, None, None);
             }
         } else if kind == "using_declaration" {
-            if names_enumerators(n) {
-                add(ANY_NAME.to_string(), n, false, None, None, false);
-            } else {
-                for (path, _) in using_names(n, |c| parts_of(c, src)) {
-                    add(
-                        path.last().cloned().unwrap_or_default(),
-                        n,
-                        false,
-                        None,
-                        None,
-                        false,
-                    );
-                }
+            let name = named(n)
+                .into_iter()
+                .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
+            if let Some(name) = name {
+                let bound = if names_enumerators(n) {
+                    ANY_NAME.to_string()
+                } else {
+                    last_part(name, src)
+                };
+                add(bound, name, false, None, None);
             }
         } else if kind == "template_parameter_list" {
             for (name, at) in parameter_names(n, src) {
-                add(name, at, false, None, None, false);
+                add(name, at, false, None, None);
             }
         } else if kind == "structured_binding_declarator" {
             // In the head of a range-based loop, it is there from the body on as a variable is.
@@ -612,7 +585,7 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source1
                 .filter(|p| p.kind() == "for_range_loop")
                 .and_then(|p| p.child_by_field_name("body"));
             for c in named(n).into_iter().filter(|c| c.kind() == "identifier") {
-                add(src.text(c), body.unwrap_or(c), false, None, None, false);
+                add(src.text(c), body.unwrap_or(c), false, None, None);
             }
         } else if kind == "lambda_capture_specifier" {
             // What an init-capture is given is read outside the lambda ([expr.prim.lambda.capture]).
@@ -621,14 +594,11 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source1
                     && let Some(name) = capture.child_by_field_name("left")
                     && let Some(next) = n.next_named_sibling()
                 {
-                    add(src.text(name), next, false, None, None, false);
+                    add(src.text(name), next, false, None, None);
                 }
             }
         }
-        let is_open = kind == "field_declaration_list" && n.parent().is_some_and(is_anonymous);
-        let next = if is_open {
-            block
-        } else if BLOCKS.contains(&kind) || is_scoped_enum(n) || is_prototype(n) {
+        let next = if BLOCKS.contains(&kind) || is_scoped_enum(n) || is_prototype(n) {
             n
         } else {
             block
@@ -636,11 +606,6 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source1
         stack.extend(named(n).into_iter().rev().map(|c| (c, next)));
     }
     locals
-}
-
-/// Whether `block` is the body of a class, whose members are its own.
-fn is_class_body(block: Node<'_>) -> bool {
-    block.kind() == "field_declaration_list"
 }
 
 /// Whether a using-declaration names an enumeration, whose enumerators it brings in.
@@ -666,8 +631,6 @@ pub(super) struct Reader<'t, 's> {
     pub rows: &'s HashMap<usize, usize>,
     /// The names the file defines as macros, those of a group the parse left out included.
     pub macros: &'s HashSet<String>,
-    /// The names of the types the file declares, in any scope.
-    pub types: &'s TypeNames<'t>,
     pub root: Node<'t>,
 }
 
@@ -824,12 +787,11 @@ impl<'t> Reader<'t, '_> {
         };
         let known = locals
             .entry(function.id())
-            .or_insert_with(|| locals_of(*function, self.types, self.src));
+            .or_insert_with(|| locals_of(*function, self.src));
         let nearest = known
             .get(&name.path[0])
             .into_iter()
             .flatten()
-            .filter(|l| !l.is_unsure)
             .filter(|l| l.from <= start(at) && (l.is_tag || !name.tag) && around.contains(&l.block))
             // In C a tag is told apart from every other name (C11 6.2.3).
             .filter(|l| self.cpp || l.is_tag == name.tag)
@@ -1075,11 +1037,14 @@ impl<'t> Reader<'t, '_> {
                 self.keep(node, scope, own, CNameIs::Forward, facts);
             }
         }
-        for (d, reading) in readings_in(node) {
+        for d in field_children(node, "declarator") {
             let plain = d.kind() == "type_identifier";
-            let Some(name) = reading.told().map(|d| d.name) else {
-                continue;
+            let names = if plain {
+                vec![d]
+            } else {
+                descendants_of_type(d, &["type_identifier"])
             };
+            let Some(name) = names.first() else { continue };
             let is = match (plain, row) {
                 (true, Some(row)) => CNameIs::Type {
                     row,
@@ -1091,29 +1056,26 @@ impl<'t> Reader<'t, '_> {
                 (true, None) => self.plain_name(ty).map_or(CNameIs::Derived, CNameIs::Same),
                 _ => CNameIs::Derived,
             };
-            self.keep(node, scope, &self.text(name), is, facts);
+            self.keep(node, scope, &self.text(*name), is, facts);
         }
     }
 
     fn declare_using(&self, node: Node<'t>, scope: &str, facts: &mut HeaderFacts) {
-        let is_directive = children(node).iter().any(|c| c.kind() == "namespace");
-        for (path, global) in using_names(node, |n| parts_of(n, self.src)) {
-            let name = CName {
-                path,
-                global,
-                tag: false,
-            };
-            if is_directive {
-                facts.nominated.push((scope.to_string(), name));
-                continue;
-            }
-            // `using Base::Base` takes the constructors of a base, and names no type.
-            if let [.., before, last] = &name.path[..]
-                && before != last
-            {
-                let last = last.clone();
-                self.keep(node, scope, &last, CNameIs::Same(name), facts);
-            }
+        let target = named(node)
+            .into_iter()
+            .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
+        let Some(target) = target else { return };
+        let name = name_of(target, false, self.src);
+        if children(node).iter().any(|c| c.kind() == "namespace") {
+            facts.nominated.push((scope.to_string(), name));
+            return;
+        }
+        // `using Base::Base` takes the constructors of a base, and names no type.
+        if let [.., before, last] = &name.path[..]
+            && before != last
+        {
+            let last = last.clone();
+            self.keep(node, scope, &last, CNameIs::Same(name), facts);
         }
     }
 }

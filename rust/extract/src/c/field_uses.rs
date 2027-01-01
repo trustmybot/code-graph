@@ -4,18 +4,21 @@
 //! written and `HeaderFacts` what each type holds: the resolver follows the one through the other
 //! (rust/resolve/src/resolver/c_fields.rs). An access no rule reads goes with its place alone, for
 //! clangd to answer.
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use super::declarators::{NAME_TYPES, WRAPPERS, declared_by, reading_in};
-use super::family::{CONDITIONAL_GROUPS, TYPE_SPECIFIERS, last_part, parts_of};
+use super::declarators::{HiddenNames, hidden_in, names_of, type_names};
+use super::family::{
+    CONDITIONAL_GROUPS, NAME_TYPES, TYPE_SPECIFIERS, WRAPPERS, declared, last_part, parts_of,
+};
 use super::parse::kind_of;
 use super::type_uses::{
-    ANY_NAME, Local, Locals, Reader, classes_with_arguments, conditions, function_name,
-    in_macro_head, is_template_parameter, locals_of, name_of, names_enumerators, parameter_names,
-    scope_at, template_heads,
+    ANY_NAME, Locals, Reader, classes_with_arguments, conditions, function_name, in_macro_head,
+    is_template_parameter, locals_of, name_of, names_enumerators, parameter_names, scope_at,
+    template_heads,
 };
 use crate::collector::Collector;
 use crate::contract::{
@@ -76,13 +79,6 @@ pub(super) struct Variable<'t> {
     pub declarator: Node<'t>,
 }
 
-/// Whether a block hides the name of a member. Where it may, no rule reads the access, and clangd tells.
-enum Hidden {
-    Yes,
-    Maybe,
-    No,
-}
-
 /// An object as it is written: where it starts, the members read from there, and how many pointers
 /// are followed from the last of them.
 #[derive(Clone)]
@@ -118,6 +114,9 @@ struct Around {
 struct Shared<'t> {
     around: HashMap<usize, Rc<Around>>,
     locals: HashMap<usize, Rc<Locals<'t>>>,
+    hidden: HashMap<usize, Rc<HiddenNames<'t>>>,
+    /// The names of the file's types.
+    types: OnceCell<HashSet<String>>,
     /// The scope a name of a function's body is looked up from, and whether its class is known by it.
     scopes: HashMap<usize, Option<(String, bool)>>,
     conditions: HashMap<(usize, Vec<usize>), Vec<String>>,
@@ -232,19 +231,13 @@ impl<'t> Reader<'t, '_> {
         let mut shared = Shared::default();
         for one in uses {
             let name = self.src.text(one.name);
-            let is_alone =
-                matches!(one.written, Written::Expression(at) if at.kind() == "identifier");
-            let hidden = if is_alone {
-                self.hidden(&one, &name, &mut shared)
-            } else {
-                Hidden::No
-            };
             // A name a block of the function declares is that one (C11 6.2.1; [basic.scope.block]).
-            if matches!(hidden, Hidden::Yes) {
+            if matches!(one.written, Written::Expression(at) if at.kind() == "identifier")
+                && self.local(&one, &name, &mut shared).is_some()
+            {
                 continue;
             }
-            let is_read = one.is_plain && matches!(hidden, Hidden::No);
-            let access = (is_read && !self.macros.contains(&name))
+            let access = (one.is_plain && !self.macros.contains(&name))
                 .then(|| self.access(&one, &name, variables, &mut shared))
                 .flatten();
             out.push_edge(ExtractedEdge {
@@ -369,7 +362,7 @@ impl<'t> Reader<'t, '_> {
         let known = shared
             .locals
             .entry(frame.id())
-            .or_insert_with(|| Rc::new(locals_of(frame, self.types, self.src)));
+            .or_insert_with(|| Rc::new(locals_of(frame, self.src)));
         Some(known.clone())
     }
 
@@ -388,13 +381,16 @@ impl<'t> Reader<'t, '_> {
         let mut is_known = frame.kind() == "function_definition" || !frame.has_error();
         let mut keep = |head: Node<'t>, scope: &str| {
             let names = parameter_names(head, self.src).into_iter();
-            parameters.extend(names.map(|(name, _)| (name, scope.to_string())));
+            let names = names.map(|(name, _)| name);
+            let hidden = named(head).into_iter().flat_map(names_of);
+            let names = names.chain(hidden.map(|n| last_part(n, self.src)));
+            parameters.extend(names.map(|name| (name, scope.to_string())));
         };
         if frame.kind() == "function_definition" {
             // A class with a macro in its head, `class EXPORT Cart {`, may be read as a function.
             let is_class = |ty: Node<'t>| TYPE_SPECIFIERS.contains(&ty.kind());
             is_known = !frame.child_by_field_name("type").is_some_and(is_class)
-                || declared_by(frame).is_none_or(|(_, fn_)| fn_);
+                || declared(frame.child_by_field_name("declarator")).is_none_or(|(_, fn_)| fn_);
             if let Some(name) = function_name(frame) {
                 let (path, global) = parts_of(name, self.src);
                 let outer = if global {
@@ -438,6 +434,39 @@ impl<'t> Reader<'t, '_> {
         }
     }
 
+    /// Whether a block around an access may declare `name` by a declarator the locals do not hold, as
+    /// near as those of that name or nearer. No rule reads that access, and clangd tells.
+    fn is_hidden(&self, one: &FieldUse<'t>, name: &str, shared: &mut Shared<'t>) -> bool {
+        let Some(frame) = Self::frame(one) else {
+            return false;
+        };
+        let Shared { hidden, types, .. } = &mut *shared;
+        let hidden = hidden
+            .entry(frame.id())
+            .or_insert_with(|| {
+                Rc::new(hidden_in(frame, self.src, |n| {
+                    types
+                        .get_or_init(|| type_names(self.root, self.cpp, self.src))
+                        .contains(&last_part(n, self.src))
+                }))
+            })
+            .clone();
+        let at = start(one.name);
+        let known = self.locals(one, shared);
+        let known = known.iter().filter_map(|known| known.get(name)).flatten();
+        let known: Vec<_> = known.filter(|l| l.from <= at && l.holds(at)).collect();
+        [name, ANY_NAME]
+            .iter()
+            .filter_map(|name| hidden.get(*name))
+            .flatten()
+            .filter(|h| h.is_seen(at))
+            .any(|h| {
+                known
+                    .iter()
+                    .all(|l| l.from != h.from && start(l.block) <= h.block())
+            })
+    }
+
     /// Whether a block around an access may declare any name.
     fn is_unsure(&self, one: &FieldUse<'t>, shared: &mut Shared<'t>) -> bool {
         let at = start(one.name);
@@ -445,29 +474,6 @@ impl<'t> Reader<'t, '_> {
             let any = known.get(ANY_NAME).into_iter().flatten();
             any.into_iter().any(|l| l.from <= at && l.holds(at))
         })
-    }
-
-    /// Whether a block around an access of `name` alone declares that name.
-    fn hidden(&self, one: &FieldUse<'t>, name: &str, shared: &mut Shared<'t>) -> Hidden {
-        let Some(known) = self.locals(one, shared) else {
-            return Hidden::No;
-        };
-        let at = start(one.name);
-        let all = known.get(name).into_iter().flatten();
-        let mut seen = all.filter(|l| self.is_seen(l, at)).peekable();
-        if seen.peek().is_none() {
-            Hidden::No
-        } else if seen.all(|l| l.is_unsure) {
-            Hidden::Maybe
-        } else {
-            Hidden::Yes
-        }
-    }
-
-    /// Whether what is written at `at` is where `local` may hide a variable or a member: in C++ a class
-    /// of a block hides a member too ([basic.scope.hiding]).
-    fn is_seen(&self, local: &Local<'t>, at: usize) -> bool {
-        (self.cpp || !local.is_tag) && local.from <= at && local.holds(at)
     }
 
     /// The type the local variables `name` nearest to an access are declared with, or None in it when
@@ -480,10 +486,11 @@ impl<'t> Reader<'t, '_> {
     ) -> Option<Option<(CName, i32)>> {
         let known = self.locals(one, shared)?;
         let at = start(one.name);
+        // In C++ a class of a block hides a member too ([basic.scope.hiding]).
         let seen: Vec<_> = known
             .get(name)?
             .iter()
-            .filter(|l| self.is_seen(l, at))
+            .filter(|l| (self.cpp || !l.is_tag) && l.from <= at && l.holds(at))
             .collect();
         let nearest = seen.iter().map(|l| start(l.block)).max()?;
         let mut here: Vec<_> = seen
@@ -520,10 +527,6 @@ impl<'t> Reader<'t, '_> {
         // With a macro before it, the type's name is what the parser could not place.
         let is_misread = named(declaration).iter().any(Node::is_error);
         if is_misread || in_macro_head(ty, self.src) {
-            return None;
-        }
-        // What a pointer to a member points to is no object yet.
-        if reading_in(declaration, declarator).told()?.to_member {
             return None;
         }
         Some((self.type_named(ty)?, pointers_of(declarator)?))
@@ -623,7 +626,7 @@ impl<'t> Reader<'t, '_> {
             }
             "identifier" => {
                 let name = self.src.text(node);
-                if self.macros.contains(&name) {
+                if self.macros.contains(&name) || self.is_hidden(one, &name, shared) {
                     return None;
                 }
                 if let Some(ty) = self.local(one, &name, shared) {
@@ -903,7 +906,7 @@ fn is_macro_call(m: Node<'_>, own: &str, src: &Source16) -> bool {
     }
     let declarators = field_children(m, "declarator");
     let Some(ty) = m.child_by_field_name("type") else {
-        return declared_by(m)
+        return declared(declarators.first().copied())
             .is_some_and(|(name, _)| name.kind() == "identifier" && last_part(name, src) != own);
     };
     let is_name = ty.kind() == "type_identifier";
@@ -1020,10 +1023,11 @@ pub(super) fn accesses_at<'t>(
 /// Whether the access `p->x` is `p->*x`, whose `x` is no member of `*p` but a value ([expr.mptr.oper]):
 /// the grammar takes the `*` for an error.
 fn is_through_member_pointer(access: Node<'_>) -> bool {
-    children(access)
-        .into_iter()
-        .filter(Node::is_error)
-        .any(|error| children(error).first().is_some_and(|c| c.kind() == "*"))
+    access.has_error()
+        && children(access)
+            .into_iter()
+            .filter(Node::is_error)
+            .any(|error| children(error).first().is_some_and(|c| c.kind() == "*"))
 }
 
 /// Whether the node `path` leads to is in the condition of an `#if`, which the preprocessor reads.

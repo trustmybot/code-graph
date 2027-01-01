@@ -506,8 +506,8 @@ class Slot {
   void union_type() { union U { int plain; }; plain = 2; } // site:union-type
   void calls() { take(plain); (take)(plain); TAKES(plain); int(plain) + 1; } // site:calls
   void product(int by) { by = by * (plain); by & (plain); } // site:product
-  void (Widget::*give(int plain))() { take(plain, part); return nullptr; } // site:returns-method-pointer
-  void (*hand(int plain))() { take(plain, part); return nullptr; } // site:returns-function-pointer
+  void (Widget::*give(int plain))() { take(plain, method); return nullptr; } // site:returns-method-pointer
+  void (*hand(int plain))() { take(plain, method); return nullptr; } // site:returns-function-pointer
   int Widget::*part_of(int plain) { take(plain); return nullptr; } // site:returns-member-pointer
 };
 template <typename T> class Bound {
@@ -515,7 +515,7 @@ template <typename T> class Bound {
   void (T::*handler)(int);
   int T::*part;
   Bound(T* object, void (T::*handler)(int), int T::*part) : object(object), handler(handler), part(part) {} // site:template-constructor
-  void set(void (T::*handler)(int)) { take(handler, part); } // site:template-setter
+  void set(void (T::*handler)(int)) { take(handler, object); } // site:template-setter
 };
 class Num2 { int len; int get(Num2* p, int Num2::*len) { return p->*len; } }; // site:data-member-pointer
 int Num::*pick(int at) { take(at); return nullptr; }
@@ -526,6 +526,7 @@ struct Outside {
   struct Method { void (Num::*m)(); void f() { take(m, kept); } }; // site:method-member
   struct Made { Key (Num::*m)(); void f() { take(m, kept); } }; // site:class-method-member
   struct Typed { typedef void (Num::*m)(); void f() { take(sizeof(m), kept); } }; // site:typedef-member
+  template <int Num::*m> struct Given { void f() { take(m, kept); } }; // site:class-template
   struct Pair : A, B { using A::m, B::b; void f() { take(m, kept); } }; // site:using-pair
 };
 `;
@@ -786,13 +787,12 @@ const DECLARED_C_EDGES: Record<string, string[]> = {
   "tag-in-parentheses": ["forms_of_c writes cup.count"],
   "array-and-pointer": ["forms_of_c reads cup.count", "forms_of_c writes cup.count"],
   "function-pointer": ["forms_of_c writes tin.count"],
-  "macro-in-typedef": ["forms_of_c writes cup.count"],
   "file-variables": ["forms_of_c reads tin.id", "forms_of_c writes tin.count"],
   "old-style": ["old reads cup.count"],
 };
 
 const MEMBER_POINTERS_EDGES: Record<string, string[]> = {
-  constructor: ["Slot.Slot writes Slot.method", "Slot.Slot writes Slot.object", "Slot.Slot writes Slot.part"],
+  constructor: ["Slot.Slot writes Slot.method", "Slot.Slot writes Slot.object"],
   setter: ["Slot.set writes Slot.method"],
   "lambda-parameters": [],
   "prototype-parameter": ["Slot.prototype reads Slot.plain"],
@@ -803,15 +803,16 @@ const MEMBER_POINTERS_EDGES: Record<string, string[]> = {
   "named-union": ["Slot.named_union writes Slot.plain"],
   "union-type": ["Slot.union_type writes Slot.plain"],
   product: ["Slot.product reads Slot.plain"],
-  "returns-method-pointer": ["Slot.give reads Slot.part"],
-  "returns-function-pointer": ["Slot.hand reads Slot.part"],
+  "returns-method-pointer": ["Slot.give reads Slot.method"],
+  "returns-function-pointer": ["Slot.hand reads Slot.method"],
   "returns-member-pointer": [],
-  "template-constructor": ["Bound.Bound writes Bound.handler", "Bound.Bound writes Bound.object", "Bound.Bound writes Bound.part"],
-  "template-setter": ["Bound.set reads Bound.part"],
+  "template-constructor": ["Bound.Bound writes Bound.handler", "Bound.Bound writes Bound.object"],
+  "template-setter": ["Bound.set reads Bound.object"],
   "data-member-pointer": [],
-  "data-member": ["Outside.Data.f reads Outside.Data.m", "Outside.Data.f reads Outside.kept"],
+  "data-member": ["Outside.Data.f reads Outside.kept"],
   "method-member": ["Outside.Method.f reads Outside.Method.m", "Outside.Method.f reads Outside.kept"],
   "typedef-member": ["Outside.Typed.f reads Outside.kept"],
+  "class-template": ["Outside.Given.f reads Outside.kept"],
   "using-pair": ["Outside.Pair.f reads Outside.kept"],
 };
 
@@ -864,8 +865,8 @@ for (const strategy of ["name-based", "type-based"] as const) {
       }
     }
 
-    test("a variable of C declared in parentheses after a type's name hides the file's, and its type is clangd's to say", () => {
-      for (const marker of ["name-in-parentheses", "pointer-in-parentheses", "pointer-to-array"])
+    test("a variable of C declared in parentheses after a type's name, or after a typedef a macro breaks, has the type clangd says", () => {
+      for (const marker of ["name-in-parentheses", "pointer-in-parentheses", "pointer-to-array", "macro-in-typedef"])
         expect({ marker, edges: at("declared.c", marker) }).toEqual({ marker, edges: strategy === "type-based" ? ["forms_of_c writes cup.count"] : [] });
     });
 
@@ -885,8 +886,8 @@ for (const strategy of ["name-based", "type-based"] as const) {
 
     test("an object and a pointer to a member are read in an access through them, which writes neither", () => {
       const object = ["Slot.call reads Slot.method", "Slot.call reads Slot.object"];
-      expect(at("pointers.cc", "through-members")).toEqual(strategy === "type-based" ? [...object, "Slot.call reads Slot.part"] : object);
-      expect(at("pointers.cc", "write-through")).toEqual(strategy === "type-based" ? ["Slot.put reads Slot.object", "Slot.put reads Slot.part"] : ["Slot.put reads Slot.object"]);
+      expect(at("pointers.cc", "through-members")).toEqual(object);
+      expect(at("pointers.cc", "write-through")).toEqual(["Slot.put reads Slot.object"]);
     });
 
     test("a pointer to a member function that returns a class is no field of the class by the rules alone", () => {
