@@ -26,8 +26,9 @@ mod vendored;
 pub(crate) use vendored::files_inside;
 
 use crate::contract::{
-    Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened, OpenedTool,
-    ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolInput, ToolNode, ToolSink, UnresolvedReason,
+    AccessAnswer, Answered, BuiltHelper, BuiltWith, FoundCopy, LanguageTool, MayEdgeGroup, Opened,
+    OpenedTool, ProgramCopy, ToolAnswer, ToolCall, ToolCopy, ToolField, ToolInput, ToolNode,
+    ToolSink, UnresolvedReason,
 };
 use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, at_least, file_name, join, tools_folder, version_numbers};
@@ -456,6 +457,15 @@ pub struct HelperRead {
     pub to: HelperPlace,
 }
 
+/// A name a file reads or writes a field by, and the field of the repo go/types names for it: its file
+/// and the type that declares it.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct HelperField {
+    pub pos: u32,
+    pub file: String,
+    pub holder: String,
+}
+
 /// One line of the helper's output; see gotypes.go.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -463,6 +473,7 @@ struct HelperLine {
     file: Option<String>,
     calls: Vec<HelperCall>,
     reads: Vec<HelperRead>,
+    fields: Vec<HelperField>,
     lost: Option<String>,
     unread: Option<String>,
     may: Option<String>,
@@ -471,11 +482,13 @@ struct HelperLine {
     end: Option<serde::de::IgnoredAny>,
 }
 
-/// The helper's answers: its answer for each call and each name read, and what it failed at.
+/// The helper's answers: its answer for each call, each name read and each field, and what it failed at.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HelperOutput {
     pub calls: Vec<HelperCall>,
     pub reads: Vec<HelperRead>,
+    /// The fields each file reads and writes, by the file.
+    pub fields: HashMap<String, Vec<HelperField>>,
     pub lost: Lost,
     /// What could not be checked at all, a module, a workspace or a package, each with why.
     pub not_checked: Vec<String>,
@@ -523,6 +536,7 @@ fn output_of(lines: Vec<HelperLine>, ended: Option<String>) -> Result<HelperOutp
                             file: file.clone(),
                             ..read
                         }));
+                    out.fields.insert(file.clone(), line.fields);
                     out.lost.answered.insert(file);
                     out.calls.extend(line.calls);
                 }
@@ -755,6 +769,38 @@ pub fn answer_calls(nodes: &[ToolNode], calls: &[ToolCall], out: &HelperOutput) 
         .collect()
 }
 
+/// The answers for the graph's accesses of a field, one for each, in order: the field go/types names.
+/// Empty for a use of a type, which is answered as a read is, and where it names no field of the repo
+/// that a node is.
+fn answer_fields(
+    fields: &[ToolField],
+    asked: &[ToolCall],
+    out: &HelperOutput,
+) -> Vec<AccessAnswer> {
+    let mut nodes: HashMap<(&str, &str, &str), Vec<usize>> = HashMap::new();
+    for (index, f) in fields.iter().enumerate() {
+        let key = (f.path.as_str(), f.holder.as_str(), f.name.as_str());
+        nodes.entry(key).or_default().push(index);
+    }
+    let mut named: HashMap<(&str, u32), &HelperField> = HashMap::new();
+    for (file, found) in &out.fields {
+        named.extend(found.iter().map(|f| ((file.as_str(), f.pos), f)));
+    }
+    let field = |access: &ToolCall| {
+        let to = named.get(&(access.path.as_str(), access.pos))?;
+        let key = (to.file.as_str(), to.holder.as_str(), access.name.as_str());
+        match nodes.get(&key)?[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    };
+    let answer = |access: &ToolCall| AccessAnswer {
+        fields: field(access).into_iter().collect(),
+        ..AccessAnswer::default()
+    };
+    asked.iter().map(answer).collect()
+}
+
 /// The go.sum files of the folders.
 fn sums_of(folders: &[String], read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out = Vec::new();
@@ -857,6 +903,9 @@ impl OpenedTool for OpenedGo {
         ];
         for note in notes.into_iter().flatten() {
             sink.note(&note);
+        }
+        if let (Some(fields), Some(accesses)) = (&input.fields, &input.accesses) {
+            sink.accessed(answer_fields(fields, accesses, &out));
         }
         Ok(Answered::Answers(answer_calls(
             &input.nodes,
@@ -1125,6 +1174,7 @@ mod tests {
         ];
         let out = HelperOutput {
             reads: Vec::new(),
+            fields: HashMap::new(),
             calls: vec![
                 call(
                     10,

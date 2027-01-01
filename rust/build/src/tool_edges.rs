@@ -918,14 +918,17 @@ pub(crate) fn tool_edges(
             if let Some(&(row, kind)) = access_rows.get(i) {
                 // javac is given no library, so what it cannot tell is left to name-based resolution,
                 // and so is `Outer.Inner`, written as a field's read is, when it names a type. Python's
-                // tools answer for the methods read alone, and leave the rest to it. rust-analyzer names
-                // no field in a file it does not load, nor in code it finds an error in.
+                // tools answer for the methods read alone, and leave the rest to it. go/types names no
+                // field in a file it does not check, and rust-analyzer none in a file it does not load
+                // nor in code it finds an error in.
                 let named = if kind == TYPE_USE {
                     &answer.accessors
                 } else {
                     &answer.fields
                 };
-                let by_name = ["java", "python", "rust"].iter().any(|l| langs.contains(l));
+                let by_name = ["java", "python", "go", "rust"]
+                    .iter()
+                    .any(|l| langs.contains(l));
                 if named.is_empty() && answer.methods.is_empty() && by_name {
                     continue;
                 }

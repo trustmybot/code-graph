@@ -47,14 +47,14 @@
 // A call answered "repo" or "external" may add "may": [{"file", "name", "start", "end"}, ...],
 // the repo's methods that may run instead of the one javac names (below).
 //
-// "names" are the names in the file that mean a type or a constant of the repo, a static final field
-// or an enum constant, each by where its last part is written:
+// "names" are the names in the file that mean a type or a field of the repo, an enum constant among
+// them, read or written, each by where its last part is written:
 //   {"pos", "type": {"file", "name", "start", "end"}}   a type, by its declaration
-//   {"pos", "constant": {"file", "holder", "name"}}     a constant, by its type as the graph names it
+//   {"pos", "field": {"file", "holder", "name"}}        a field, by its type as the graph names it
 // A name that is not listed has no answer: it means anything else, javac reports an error at it, or
 // what it means rests on a type or an import javac cannot find, which may give a nearer meaning (JLS
 // 6.4.1, 6.4.2): the supertype of a class around it, a static import, or a supertype of the type
-// before the dot.
+// before the dot, unless that type itself declares the field.
 //
 // How javac is run (javac's documented options):
 // - Annotation processing is off (-proc:none): no code of the repo, or of anyone else, runs.
@@ -1303,7 +1303,7 @@ public final class javac_links {
       return out;
     }
 
-    /** The file's "names" field: the names in it that javac proves to mean a type or a constant of the repo. */
+    /** The file's "names" field: the names in it that javac proves to mean a type or a field of the repo. */
     String names(CompilationUnitTree cu, List<long[]> fileErrors) throws IOException {
       List<String> names = new ArrayList<>();
       String text = cu.getSourceFile().getCharContent(true).toString();
@@ -1318,10 +1318,10 @@ public final class javac_links {
           if (!writtenAt(text, at, name) || fileErrors.stream().anyMatch(r -> r[0] < at + name.length() && r[1] > at)) return;
           Element e = trees.getElement(getCurrentPath());
           if (e == null || mistakenNames.contains(getCurrentPath().getLeaf()) || hasError(e.asType()) && e instanceof TypeElement || !provenName(getCurrentPath(), e, failedStatics, foundStatics)) return;
-          boolean constant = e.getKind() == ElementKind.ENUM_CONSTANT || e.getKind() == ElementKind.FIELD && e.getModifiers().contains(Modifier.STATIC) && e.getModifiers().contains(Modifier.FINAL);
-          String decl = constant || e instanceof TypeElement ? repoDeclaration(e) : null;
+          boolean field = e.getKind().isField();
+          String decl = field || e instanceof TypeElement ? repoDeclaration(e) : null;
           if (decl == null) return;
-          if (constant) names.add("{\"pos\":" + at + ",\"constant\":{\"file\":" + quote(fileOf(e)) + ",\"holder\":" + quote(holderOf(e)) + ",\"name\":" + quote(name) + "}}");
+          if (field) names.add("{\"pos\":" + at + ",\"field\":{\"file\":" + quote(fileOf(e)) + ",\"holder\":" + quote(holderOf(e)) + ",\"name\":" + quote(name) + "}}");
           else names.add("{\"pos\":" + at + ",\"type\":" + decl + "}");
         }
 
@@ -1359,7 +1359,7 @@ public final class javac_links {
         Element holder = trees.getElement(at);
         if (holder instanceof PackageElement) return before instanceof MemberSelectTree || provenName(at, holder, failedStatics, foundStatics);
         TypeMirror type = holder instanceof TypeElement ? holder.asType() : trees.getTypeMirror(at);
-        if (type == null || restsOnError(type)) return false;
+        if (type == null || hasError(type) || restsOnError(type) && !declares(type, e)) return false;
         return !(before instanceof IdentifierTree || before instanceof MemberSelectTree) || holder != null && provenName(at, holder, failedStatics, foundStatics);
       }
       if (!(t instanceof IdentifierTree)) return false;
@@ -1393,6 +1393,11 @@ public final class javac_links {
       return !failedStatics.contains("*") || (e instanceof VariableElement ? foundStatics.contains(name) : !qualifies);
     }
 
+    /** Whether the type itself declares the field, which hides what it inherits by the name (8.3). */
+    static boolean declares(TypeMirror type, Element e) {
+      return e.getKind().isField() && type.getKind() == TypeKind.DECLARED && ((DeclaredType) type).asElement().equals(e.getEnclosingElement());
+    }
+
     /** Whether a declaration is written in the class `c`, at any depth. */
     static boolean declaredIn(Element e, Element c) {
       for (Element at = e.getEnclosingElement(); at != null; at = at.getEnclosingElement()) if (at.equals(c)) return true;
@@ -1420,6 +1425,8 @@ public final class javac_links {
     static String holderOf(Element field) {
       Element holder = field.getEnclosingElement();
       String name = holder.getSimpleName().toString();
+      // A field of a class with no name is named by its own.
+      if (name.isEmpty()) return name;
       for (Element at = holder.getEnclosingElement(); at instanceof TypeElement && !at.getSimpleName().toString().isEmpty(); at = at.getEnclosingElement()) name = at.getSimpleName() + "." + name;
       return name;
     }

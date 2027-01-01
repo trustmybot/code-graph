@@ -1062,7 +1062,7 @@ fn apply_layer(
         answer.filter(|_| !resolver.may_mean_unread(edge))
     };
     // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are
-    // one edge, and in a language that has one for each field read, so are those on every line.
+    // one edge, and of a field each symbol reads once, so are those on every line.
     let mut field_edges: HashSet<(usize, &str, usize, u32)> = HashSet::new();
     let mut field_edge = |src: usize,
                           kind: &'static str,
@@ -1070,7 +1070,7 @@ fn apply_layer(
                           edge: &ExtractedEdge,
                           provenance: &str|
      -> Result<bool, GraphError> {
-        let line = if reads_field_once(symbol_rows[src].0) {
+        let line = if reads_field_once(kind, symbol_rows[dst].1.java.as_deref()) {
             0
         } else {
             edge.line

@@ -1,5 +1,5 @@
 //! What of another Java file a name means: the type `new Type()` or a heritage clause names, and the
-//! member of a type that `Type.NAME`, `Type::name`, `Type.name()` or a statically imported `NAME` or
+//! member of a type that `Type.name`, `this.name`, `Type::name`, `Type.name()` or a statically imported `NAME` or
 //! `name()` names, on the proof of the Java Language Specification, Java SE 21: the type by its canonical
 //! name, and a member by what the type itself declares. The reader's file has said what its own text
 //! shows (`JavaUse`); what other files declare is looked up here. At each scope a lookup finds one type,
@@ -164,13 +164,17 @@ impl JavaPackages {
 
 impl Resolver {
     /// What `edge`, written in the Java file `from`, names in another file: a type, or the one member
-    /// of its name, a constant or a method, that a type itself declares.
+    /// of its name, a field or a method, that a type itself declares.
     pub(super) fn java_target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
         let used = edge.java.as_deref()?;
         let names = edge.key.as_deref()?;
         let id = match used.is {
             JavaName::Type => return self.java_type_used(from, names, used).ok()?,
-            JavaName::Constant => self.java_constant(from, names, used).ok()??,
+            // `this.x` and `super.x`, which have what is before the dot, name no import's.
+            JavaName::Constant => {
+                let field = self.java_field(from, names, used, edge.hint.is_none());
+                return field.ok()?;
+            }
             JavaName::Value | JavaName::Method => {
                 let holder = self.java_type_used(from, names, used).ok()??;
                 if edge.call == Some(1) || edge.kind == VALUE_REFERENCE {
@@ -183,15 +187,34 @@ impl Resolver {
         };
         let called = edge.call == Some(1);
         let facts = self.candidate(id)?.java.as_ref()?;
-        // A type's name calls no method but a static one (15.12.3).
-        (facts.through_type == Some(1) && (!called || facts.is_static == Some(1))).then_some(id)
+        // A type's name calls no method but a static one (15.12.3), and names no field but one
+        // (6.5.6.2), as a constant is.
+        let is_static = facts.is_static == Some(1);
+        let is_proven = match edge.kind.as_str() {
+            kind if FIELD_EDGES.contains(&kind) => is_static || facts.through_type == Some(1),
+            _ => facts.through_type == Some(1) && (!called || is_static),
+        };
+        is_proven.then_some(id)
     }
 
-    /// The constant a simple expression name means (6.4.1, 6.5.6.1): one the nearest type around that
+    /// Whether a field is `static`, which alone a type's name or a static import names.
+    fn java_is_static(&self, field: u64) -> bool {
+        let facts = self.candidate(field).and_then(|c| c.java.as_deref());
+        facts.is_some_and(|f| f.through_type == Some(1) || f.is_static == Some(1))
+    }
+
+    /// The field a simple expression name means (6.4.1, 6.5.6.1): one the nearest type around that
     /// has the name inherits, else the one of the type `names` gives, which declares it in this file or
-    /// which a single static import names, else one an on-demand static import gives. A name two of the
-    /// last give would be an error (6.5.6.1), so one that does give it gives the one meant.
-    fn java_constant(&self, from: &str, names: &[String], used: &JavaUse) -> Answer<u64> {
+    /// which a single static import names, else one an on-demand static import gives, when `imported`.
+    /// A name two of the last give would be an error (6.5.6.1), so one that does give it gives the one
+    /// meant.
+    fn java_field(
+        &self,
+        from: &str,
+        names: &[String],
+        used: &JavaUse,
+        imported: bool,
+    ) -> Answer<u64> {
         let file = *self.modules.get(from).ok_or(NotKnown)?;
         for scope in &used.within {
             if let Some(id) = self.java_inherited(file, *scope, &used.name, used.is)? {
@@ -201,14 +224,21 @@ impl Resolver {
         for name in names {
             let holder = self.java_type_at(from, name)?.ok_or(NotKnown)?;
             if let Some(id) = self.java_member(holder, &used.name, used.is)? {
-                return Ok(Some(id));
+                let is_here = self.candidate(id).is_some_and(|field| field.path == from);
+                return if is_here || self.java_is_static(id) {
+                    Ok(Some(id))
+                } else {
+                    Err(NotKnown)
+                };
             }
         }
         let mut given = None;
-        for name in self.java_static_imports(from) {
+        let on_demand = self.java_static_imports(from).iter();
+        for name in on_demand.filter(|_| imported) {
             let holder = self.java_type_at(from, name).unwrap_or(None);
             let found = holder.map(|holder| self.java_member(holder, &used.name, used.is));
             if let Some(Ok(Some(id))) = found
+                && self.java_is_static(id)
                 && self.java_reaches(from, id)? == Some(true)
             {
                 if given.is_some_and(|known| known != id) {
@@ -553,8 +583,8 @@ impl Resolver {
     }
 
     /// The member `name` of the type `id`, declared or inherited (8.2): `JavaName` says whether a type,
-    /// a field or a method is looked for. A field that is no constant, a name declared twice and a method
-    /// are not told apart: what they are is not known.
+    /// a field or a method is looked for. A name declared twice and a method are not told apart: what
+    /// they are is not known.
     fn java_member(&self, id: u64, name: &str, is: JavaName) -> Answer<u64> {
         if let Some(own) = self.java_own(id, name, is) {
             return own;
@@ -600,14 +630,9 @@ impl Resolver {
             JavaName::Type => self.java_members(cls, name, labels::TYPE).collect(),
             _ => self.java_members(cls, name, labels::FIELD).collect(),
         };
-        let is_known = |id: u64| {
-            let facts = self.candidate(id).and_then(|c| c.java.as_deref());
-            is == JavaName::Type
-                || is == JavaName::Constant && facts.is_some_and(|f| f.through_type == Some(1))
-        };
         match found[..] {
             [] => None,
-            [one] if is_known(one) => Some(Ok(Some(one))),
+            [one] if is != JavaName::Method => Some(Ok(Some(one))),
             _ => Some(Err(NotKnown)),
         }
     }

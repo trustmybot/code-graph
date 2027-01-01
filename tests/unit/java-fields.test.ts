@@ -170,7 +170,8 @@ describe("every Java field is a node", () => {
   test("fields change no function and no call: each call keeps its owner, and no field owns an edge or is a call's target", () => {
     const { symbols, edges } = extract(JAVA);
     const fieldRows = new Set(symbols.flatMap((s, i) => (s.kind === "field" ? [i] : [])));
-    expect(edges.filter((e) => fieldRows.has(e.src) || (e.target !== undefined && fieldRows.has(e.target)))).toEqual([]);
+    const calls = edges.filter((e) => e.kind !== "reads_field" && e.kind !== "writes_field");
+    expect(calls.filter((e) => fieldRows.has(e.src) || (e.target !== undefined && fieldRows.has(e.target)))).toEqual([]);
     const callsOn = (line: number, name: string) => edges.filter((e) => e.kind === "calls" && e.line === line && e.dst_name === name).map((e) => symbols[e.src]!.qualified_name);
     expect(callsOn(13, "size")).toEqual(["Cart"]);
     expect(callsOn(16, "size")).toEqual(["function at line 16"]);

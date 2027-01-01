@@ -140,6 +140,7 @@ pub struct ExtractedSymbol {
     pub default_export: Option<u32>,
     /// A class's bases by the names its file gives them, '' for one no lookup follows
     /// (`bases`). In Python, a dotted one, `conf.Shop`, starts with a name the file's imports bind.
+    /// In Go, the types a struct embeds, whose fields it promotes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bases: Option<Vec<String>>,
     /// The names a class's own body binds to anything but a method (`fields`).
@@ -211,7 +212,7 @@ pub struct JavaFacts {
     /// 1 on a type with a syntax error in its declaration: what it does not show it may still have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<u32>,
-    /// 1 on a type or a constant that is public.
+    /// 1 on a type or a field that is public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<u32>,
     /// 1 on one that is protected, and on one that is private; with none of the three, its package
@@ -228,7 +229,8 @@ pub struct JavaFacts {
     /// the one of its name its type has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_type: Option<u32>,
-    /// 1 on such a method when it is static, and on a member type that is.
+    /// 1 on such a method when it is static, on a member type that is, and on a static field that is no
+    /// constant.
     #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
     pub is_static: Option<u32>,
 }
@@ -301,7 +303,7 @@ pub struct ExtractedEdge {
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,
-    /// On a constant, a method reference, a call or a use of a type that another Java file may
+    /// On a field, a method reference, a call or a use of a type that another Java file may
     /// declare: how the file names the type (`java`). `key` holds the canonical names its first
     /// name may have.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -351,7 +353,7 @@ pub enum JavaName {
     /// What is before a `.` or a `::` in an expression: a variable or a type.
     #[default]
     Value,
-    /// An expression's simple name: a variable, here a constant.
+    /// An expression's simple name, or the name after `this.` or `super.`: a variable, here a field.
     Constant,
     /// A type's: the edge goes to that type, not to a member of it.
     Type,

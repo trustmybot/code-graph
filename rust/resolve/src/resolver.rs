@@ -80,10 +80,10 @@ const JAVA_FILE: &str = ".java";
 /// How the name of a file Python imports ends.
 const PYTHON_FILE: &str = ".py";
 
-/// Whether a symbol of `file` has one edge to a field it reads, at its first read, and not one for
-/// each line that reads it.
-pub fn reads_field_once(file: &str) -> bool {
-    file.ends_with(JAVA_FILE)
+/// Whether a symbol has one edge to the field it reads, at its first read, and not one for each line
+/// that reads it: a constant of Java.
+pub fn reads_field_once(kind: &str, field: Option<&JavaFacts>) -> bool {
+    kind == FIELD_EDGES[0] && field.is_some_and(|facts| facts.through_type == Some(1))
 }
 
 /// The hint of the edge an import has to the definition a re-exporting file leads it to, beside its
