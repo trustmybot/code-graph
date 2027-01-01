@@ -189,7 +189,7 @@ describe("a Node too old for the compiler's process", () => {
   });
 
   test("the lowest version is documented as the note words it", () => {
-    for (const doc of ["README.md", "src/languages/typescript/README.md"]) {
+    for (const doc of ["docs/USAGE.md", "src/languages/typescript/README.md"]) {
       const text = readFileSync(path.join(REPO_ROOT, doc), "utf8").replace(/\s+/g, " ");
       expect(text).toContain("Node 22.15 or later (on Node 23, 23.5 or later)");
     }

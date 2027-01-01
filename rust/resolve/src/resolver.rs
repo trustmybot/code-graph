@@ -32,7 +32,8 @@ pub const NAME_ONLY_EDGES: [&str; 1] = ["covers"];
 /// (`references`). It ends at the variable, the function or the class it names.
 pub const VALUE_REFERENCE: &str = "references";
 /// Edges kept only on proof (`PROOF_ONLY_EDGES`): one the resolver cannot tie to a node is neither
-/// stored nor counted as unresolved, but for an `IMPLEMENTS` edge, which is stored with no end.
+/// stored nor counted as unresolved, but for an `IMPLEMENTS` edge and a run of an unknown script, which
+/// are stored with no end.
 pub const PROOF_ONLY_EDGES: [&str; 10] = [
     "reads_config",
     FIELD_EDGES[0],
@@ -1021,7 +1022,12 @@ impl Resolver {
         for (at, name) in path.iter().enumerate() {
             match self.origin_of(&module, name)? {
                 Some(Origin::Namespace(next)) => module = next,
-                Some(Origin::Symbol(id)) => return Ok(of_value.then_some(id)),
+                Some(Origin::Symbol(id)) => {
+                    let named = self.candidate(id).filter(|c| {
+                        of_value || c.kind == labels::TYPE && self.leads_to(c, &path[at + 1..])
+                    });
+                    return Ok(named.map(|c| c.id));
+                }
                 Some(Origin::Declared { path: file, name }) => {
                     return Ok(if of_value {
                         self.value_at(&file, &name)
@@ -1188,16 +1194,20 @@ impl Resolver {
     /// member is a type, and its use is the enum's. Declarations of one name are one type to an
     /// import: the first stands for them.
     fn type_at(&self, path: &str, name: &str, members: &[String]) -> Option<u64> {
-        let of_enum = |c: &Candidate| match members {
-            [] => true,
-            // A type of the file with the member's name may be one of a namespace merged with `name`.
-            [member] => !c.is_class() && !self.declares(path, member),
-            _ => false,
-        };
         self.at_top(path, name)
             .find(|c| c.kind == labels::TYPE)
-            .filter(|c| of_enum(c))
+            .filter(|c| self.leads_to(c, members))
             .map(|c| c.id)
+    }
+
+    /// Whether a use of `members` of the type `c`, as `Color.Red` is, is a use of the type itself.
+    fn leads_to(&self, c: &Candidate, members: &[String]) -> bool {
+        match members {
+            [] => true,
+            // A type of the file with the member's name may be one of a namespace merged with `c`.
+            [member] => !c.is_class() && !self.declares(&c.path, member),
+            _ => false,
+        }
     }
 
     /// The one type the Rust file `path` declares as `name`. None when it declares two, or a `use` of
@@ -1312,6 +1322,7 @@ impl Resolver {
         }
         Ok(match self.origin_of(&file, &original)? {
             Some(Origin::Declared { path, name }) => sole(&self.classes_at(&path, &name, None)),
+            Some(Origin::Symbol(id)) => self.candidate(id).filter(|c| c.is_class()),
             _ => None,
         })
     }
@@ -1499,6 +1510,10 @@ impl Resolver {
             .and_then(|bound| self.origin_of(bound.file.as_deref()?, &bound.name).ok()?);
         match origin {
             Some(Origin::Declared { path, name }) => self.types_at(&path, &name),
+            Some(Origin::Symbol(id)) => {
+                let named = self.candidate(id).filter(|c| c.kind == labels::TYPE);
+                named.into_iter().collect()
+            }
             _ => Vec::new(),
         }
     }

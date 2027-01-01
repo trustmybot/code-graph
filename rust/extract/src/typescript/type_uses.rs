@@ -9,7 +9,7 @@ use tree_sitter::Node;
 use super::scope::{binding as value_binding, binds_name, type_parameter};
 use super::{
     CLASS_DECLARATIONS, Walk, declaring_scope, field, innermost_declaration, line, named, scope_id,
-    text,
+    scope_path, text,
 };
 use crate::contract::{ExtractedEdge, ExtractedSymbol, TYPE_USE, TYPE_USE_OF_VALUE, labels};
 use crate::tree16::{Source16, ancestors, descendants_of_type};
@@ -104,7 +104,7 @@ fn dotted<'t>(node: Node<'t>) -> Vec<Node<'t>> {
 }
 
 /// The declarations written in a scope that holds statements.
-fn declarations_in(scope: Node<'_>) -> Vec<Node<'_>> {
+pub(super) fn declarations_in(scope: Node<'_>) -> Vec<Node<'_>> {
     let statements = match scope.kind() {
         "program" | "statement_block" => named(scope),
         "switch_body" => named(scope).into_iter().flat_map(named).collect(),
@@ -204,7 +204,10 @@ fn binding<'t>(
                     }
                 }
                 "enum_declaration" => found = found.or(Some(d)),
-                _ if space == Space::Type => found = found.or(Some(d)),
+                // A class merges with an interface of its name, and is the one that is a value.
+                _ if space == Space::Type => {
+                    found = found.filter(|f| names_value(*f)).or(Some(d));
+                }
                 _ => {}
             }
         }
@@ -252,13 +255,11 @@ struct Lookup<'t> {
 }
 
 impl<'t> Walk<'t, '_> {
-    /// Keeps `row` as the symbol the type declaration `node` is. Two types of one name outside every
-    /// function, as one of the file and one of a namespace, are one symbol: only those of one scope,
-    /// as a merged interface is, are the same type.
+    /// Keeps `row` as the symbol the type declaration `node` is.
     pub(super) fn keep_type_row(&mut self, node: Node<'t>, row: usize) {
-        let scope = declaring_scope(node);
-        if *self.type_scopes.entry(row).or_insert(scope) == scope {
-            self.type_rows.insert(node.id(), row);
+        self.type_rows.insert(node.id(), row);
+        if !scope_path(self.src, node).is_empty() {
+            self.types_below.insert(row);
         }
     }
 

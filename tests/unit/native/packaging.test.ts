@@ -14,6 +14,7 @@ import { BASE_LAYER, buildLayer, openGraphDb } from "../../../src/index.ts";
 import { addonCandidates, requirePlatformPackage } from "../../../src/native/index.ts";
 import { PLATFORM_TARGETS, platformPackage } from "../../../src/native/platform.ts";
 import { ensureCliBinary } from "./cli-binary.ts";
+import { CRATE_VERSION } from "./frozen-repos.ts";
 import { installPackage, SHOP_FILES } from "./installed-package.ts";
 import { ROOT } from "./parity.ts";
 import { gitRepo } from "../../lib/project.ts";
@@ -141,8 +142,7 @@ test.skipIf(process.platform === "win32")("--version through a symlink reads the
 });
 
 test("--version is the crate's version, marked a local build, with no platform package.json it can read beside the binary", () => {
-  const crate = /^version = "(.+)"$/m.exec(readFileSync(path.join(ROOT, "rust", "cli", "Cargo.toml"), "utf8"))![1]!;
-  const local = prints(`code-graph ${crate} (local build)`);
+  const local = prints(`code-graph ${CRATE_VERSION} (local build)`);
   withBinaryCopy((binary, folder) => {
     const manifest = path.join(folder, "package.json");
     expect(printed(binary, "--version")).toEqual(local);
@@ -163,6 +163,25 @@ test("--version is the crate's version, marked a local build, with no platform p
     rmSync(manifest);
     mkdirSync(manifest);
     expect(printed(binary, "--version")).toEqual(local);
+  });
+});
+
+test("the binary's MCP server reports the version --version prints, a local build's without its mark", () => {
+  withBinaryCopy((binary, folder) => {
+    const repo = path.join(path.dirname(folder), "shop");
+    gitRepo(repo, SHOP_FILES);
+    const served = (): unknown => {
+      const initialize = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "c", version: "1" } } };
+      const { stdout, stderr } = spawnSync(binary, ["mcp"], { cwd: repo, encoding: "utf8", input: `${JSON.stringify(initialize)}\n`, timeout: 60_000 });
+      if (stdout === "") throw new Error(`the server answered nothing; stderr: ${stderr}`);
+      return (JSON.parse(stdout) as { result: { serverInfo: unknown } }).result.serverInfo;
+    };
+    expect(served()).toEqual({ name: "code-graph", version: CRATE_VERSION });
+    for (const version of ["9.8.7-rc.2", "9.8.7"]) {
+      writeFileSync(path.join(folder, "package.json"), JSON.stringify({ name: "@trustmybot/code-graph-darwin-arm64", version }));
+      expect(printed(binary, "--version")).toEqual(prints(`code-graph ${version}`));
+      expect(served()).toEqual({ name: "code-graph", version });
+    }
   });
 });
 

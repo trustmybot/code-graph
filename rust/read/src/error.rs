@@ -7,7 +7,8 @@ use std::fmt;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphError {
     pub message: String,
-    /// SQLite's extended result code; `None` when the failure is not SQLite's.
+    /// SQLite's extended result code, `SQLITE_CORRUPT` too for a value only damage can have made;
+    /// `None` when the failure is not SQLite's.
     sqlite_code: Option<i32>,
 }
 
@@ -18,9 +19,19 @@ impl GraphError {
             rusqlite::Error::SqlInputError { error, .. } => Some(error),
             other => other.sqlite_error(),
         };
+        let sqlite_code = sqlite_code.map(|error| error.extended_code.get());
         Self {
             message: message.into(),
-            sqlite_code: sqlite_code.map(|error| error.extended_code.get()),
+            sqlite_code: sqlite_code
+                .or_else(|| is_no_text(error).then_some(rusqlite::ffi::SQLITE_CORRUPT)),
+        }
+    }
+
+    /// The failure `message`, of a stored value that only damage to the file can have made.
+    pub fn damage(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            sqlite_code: Some(rusqlite::ffi::SQLITE_CORRUPT),
         }
     }
 
@@ -50,6 +61,16 @@ impl GraphError {
     /// Whether the failure is SQLite's.
     pub fn is_sqlite(&self) -> bool {
         self.sqlite_code.is_some()
+    }
+}
+
+/// Whether a text read from the file is no UTF-8. SQLite does not check that, and a graph is only ever
+/// given UTF-8, so its bytes were overwritten.
+fn is_no_text(error: &rusqlite::Error) -> bool {
+    match error {
+        rusqlite::Error::Utf8Error(..) => true,
+        rusqlite::Error::FromSqlConversionFailure(_, _, cause) => cause.is::<std::str::Utf8Error>(),
+        _ => false,
     }
 }
 

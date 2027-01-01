@@ -58,9 +58,11 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/cli/src/main": ["cli/cli", "native/cli-parity", "cli/diff-interrupt"],
   "rust/cli/src/mcp": ["mcp/server", "native/mcp-parity", "cli/diff-interrupt"],
   "rust/cli/src/old_names": ["old-names"],
+  "rust/cli/src/repo": ["cli/cli", "native/cli-parity", "cli/checkout-layers"],
+  "rust/cli/src/version": ["native/packaging", "native/mcp-parity"],
   "rust/cli/src/tools.json": ["mcp/server", ...SAVED_TOOL_LIST],
 
-  "rust/core": ["package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
+  "rust/core": ["package-switch", "native/graph-session", "native/host-database", "native/layer-reads", "native/rest-tooling"],
   "rust/core/src/build": ["native/call-environment", "package-switch", "native/graph-session", "native/layer-reads", "native/rest-tooling"],
   "rust/core/src/handle": ["native/graph-database", "graph-read-only"],
   "rust/core/src/knowledge": ["native/knowledge-writes", "native/rest-knowledge", "knowledge-transfer"],
@@ -69,7 +71,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/bash": ["bash", "native/code-languages"],
   "rust/extract/src/c": ["constructors", "c", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
-  "rust/extract/src/cpp": ["cpp", "c-type-uses", "c-family-fields", "native/c-cpp"],
+  "rust/extract/src/cpp": ["constructors", "cpp", "c-type-uses", "c-family-fields", "native/c-cpp"],
   "rust/extract/src/css": ["stylesheets", "stylesheet-selectors"],
   "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go-type-uses", "go", "go-fields", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages"],
@@ -153,7 +155,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/resolve/src/rust_modules": ["rust-type-uses", "rust-type-sources", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
-  "rust/tools": ["native/build-installs", "tool-start-folder", "tool-cannot-run", "native/language-tools"],
+  "rust/tools": ["native/build-installs", "native/state-folder-names", "tool-start-folder", "tool-cannot-run", "native/language-tools"],
   "rust/tools/src/clangd": ["c-tool", "native/c-cpp-tools", "cpp-may-edges"],
   "rust/tools/src/environment": ["native/call-environment", "native/build-installs", "tool-cannot-run"],
   "rust/tools/src/go": [...GO_TOOL, "native/go-tools", "helper-failures"],
@@ -198,7 +200,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "src/linguist": ["linguist/detect-data", "linguist/detect-index"],
   "src/mcp": ["mcp/server"],
   "src/native/constants": ["package-switch", ...SAVED_VERSION],
-  "src/native": ["package-switch", "native/addon-path", "native/graph-database"],
+  "src/native": ["package-switch", "native/host-database", "native/addon-path", "native/graph-database"],
   "src/program": ["embedding-places"],
 
   ".github/ISSUE_TEMPLATE": ["release/labels"],
@@ -206,6 +208,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   ".github/labels.toml": ["release/labels"],
   ".github/workflows": ["release/workflows"],
   bin: ["release/package", "native/packaging", "cli/diff-interrupt"],
+  "docs/USAGE.md": ["cli/diff", "tool-cannot-run"],
   install: ["release/install-sh"],
   npm: ["release/package", "release/set-version"],
 
@@ -469,9 +472,9 @@ export function select(changed: readonly string[], root: string): Selection {
   const pickAll = (tests: readonly string[], why: string): boolean => tests.map((test) => pick(test, why)).some(Boolean);
 
   for (const file of changed) {
-    // The link check, a step of its own, checks prose.
+    // The link check, a step of its own, checks prose. A page that tests read has a row of its own.
     if (file.endsWith(".md") && !file.startsWith("tests/fixtures/")) {
-      selection.untested.push(file);
+      if (!pickAll((COVERS[file] ?? []).map(unit), `covers ${file}`)) selection.untested.push(file);
       continue;
     }
     let picked = false;

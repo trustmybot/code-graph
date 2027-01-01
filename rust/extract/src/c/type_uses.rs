@@ -8,14 +8,14 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::family::{
-    CONDITIONAL_GROUPS, DECLARATION_HOLDERS, TYPE_SPECIFIERS, declared, in_macro_arguments,
-    last_part, parts_of,
+    CONDITIONAL_GROUPS, DECLARATION_HOLDERS, MAY_COPY, TYPE_SPECIFIERS, declared,
+    in_macro_arguments, last_part, parts_of,
 };
 use super::parse::{Blank, kind_of};
 use crate::collector::Collector;
 use crate::contract::{
-    CDeclared, CInclude, CName, CNameIs, CUse, ExtractedEdge, ExtractedExport, HeaderFacts,
-    TYPE_USE,
+    CDeclared, CInclude, CName, CNameIs, CUse, Declares, ExtractedEdge, ExtractedExport,
+    HeaderFacts, TYPE_USE,
 };
 use crate::js::one_line;
 use crate::tree16::{
@@ -26,6 +26,21 @@ use crate::tree16::{
 pub(super) struct TypeUse<'t> {
     pub owner: usize,
     pub at: Node<'t>,
+}
+
+/// A construction written with no call expression, and the symbol that owns it.
+pub(super) struct Made<'t> {
+    pub owner: usize,
+    /// The name it writes, a type's or a constructor's initializer's.
+    pub name: Node<'t>,
+    /// The type's name that says what it constructs, where the file has it.
+    pub looked_up: Option<Node<'t>>,
+    /// Where a tool is asked what it constructs.
+    pub pos: usize,
+    pub declares: Declares,
+    pub may_copy: bool,
+    /// The class of the file it is proven to construct.
+    pub target: Option<usize>,
 }
 
 /// The nodes a name in a block is seen in, from where it is declared on.
@@ -515,6 +530,33 @@ impl<'t> Reader<'t, '_> {
             if seen.insert((edge.src, edge.target, edge.c.as_deref().cloned())) {
                 out.push_edge(edge);
             }
+        }
+    }
+
+    /// Writes a call for each construction, with the lookup of its type's name when a use of the type
+    /// there would have one.
+    pub fn write_made(&self, made: Vec<Made<'t>>, out: &mut Collector) {
+        let mut locals: HashMap<usize, Locals<'t>> = HashMap::new();
+        for one in made {
+            let named = one
+                .looked_up
+                .and_then(|at| self.edge_of(one.owner, at, &mut locals))
+                .map(|(edge, _)| edge)
+                .unwrap_or_default();
+            out.push_edge(ExtractedEdge {
+                src: one.owner,
+                kind: "calls".to_string(),
+                dst_name: self.text(one.looked_up.unwrap_or(one.name)),
+                line: start_line(one.name),
+                hint: one.may_copy.then(|| MAY_COPY.to_string()),
+                bound: Some("value".to_string()),
+                call: Some(1),
+                pos: Some(one.pos),
+                target: one.target.or(named.target),
+                c: named.c,
+                declares: Some(one.declares),
+                ..Default::default()
+            });
         }
     }
 

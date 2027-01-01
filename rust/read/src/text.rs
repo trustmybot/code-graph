@@ -425,14 +425,14 @@ fn file_use(callee: &Value) -> &'static str {
     }
 }
 
-/// The test files whose load of a module could not be followed.
+/// The test files whose load of a module, or start of a process, could not be followed.
 fn not_followed_lines(answer: &Value, tested: &str) -> Vec<String> {
     let Some(not_followed) = answer.get("notFollowed") else {
         return Vec::new();
     };
     let more = number(not_followed, "more");
     let mut lines = vec![format!(
-        "These test files load a module by a path the graph could not follow, so they may test {tested}:"
+        "These test files load a module or start a process by a path the graph could not follow, so they may test {tested}:"
     )];
     lines.extend(
         list(not_followed, "files")

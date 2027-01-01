@@ -210,7 +210,7 @@ function Install-CodeGraph {
       if ($tag -eq '') { Exit-Install "$CodeGraphRepo has no dev prerelease yet; give a version with -Version X" }
     } else {
       try { $latest = Get-Json "$ApiUrl/releases/latest" $tmp } catch {
-        Exit-Install "found no stable release of code-graph at $ApiUrl/releases/latest; until the first one, install the newest dev build with -Dev, or a release with -Version X"
+        Exit-Install "found no stable release of code-graph at $ApiUrl/releases/latest; install the newest dev build with -Dev, or a release with -Version X"
       }
       $tag = [string]$latest.tag_name
       if ($tag -eq '') { Exit-Install "the latest release at $ApiUrl/releases/latest names no tag; install with -Dev or -Version X instead" }

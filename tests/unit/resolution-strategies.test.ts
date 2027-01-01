@@ -258,8 +258,9 @@ describe("type-based resolution, the TypeScript compiler", () => {
     // `await f<T>()` and `a && b!.f()`: the language binds the call tighter than the operator around
     // it, and the built-in parser does not, so the two parsers start the call at other places.
     const { db, b } = await bothStrategies(APPLIANCES);
-    // A call has a state; the use of the type `Kettle` in the signature is no call and has none.
-    const calls = b.filter((r) => r.src === "src/morning.ts:brew" && r.call_state !== null).map((r) => ({ name: r.dst_name, dst: r.dst, call_state: r.call_state }));
+    // The use of the type `Kettle` in the signature is no call. The kind picks the calls, not the call
+    // state, so a wrong second target of a call that has no state would show here.
+    const calls = b.filter((r) => r.src === "src/morning.ts:brew" && r.kind === "calls").map((r) => ({ name: r.dst_name, dst: r.dst, call_state: r.call_state }));
     expect(calls.sort((x, y) => x.name.localeCompare(y.name))).toEqual([
       { name: "pour", dst: "src/appliances.ts:pour", call_state: "resolved" },
       { name: "switchOn", dst: "src/appliances.ts:Kettle.switchOn", call_state: "resolved" },

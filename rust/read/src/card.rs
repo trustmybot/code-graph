@@ -965,16 +965,14 @@ struct CalleeEdge {
     target_path: Option<String>,
     /// Whether it may copy an object where it constructs a class (`MAY_COPY`).
     may_copy: bool,
+    /// Whether it constructs a class by a constructor the graph does not name (`CONSTRUCTION`).
+    constructs: bool,
 }
 
 /// `edges` with, after each construction, one to each constructor it is proven to run: a further end
 /// of the one call, so with no call state.
 fn with_constructors(db: &Connection, edges: Vec<CalleeEdge>) -> rusqlite::Result<Vec<CalleeEdge>> {
-    let constructed = |e: &CalleeEdge| {
-        let call = ["calls", "instantiates"].contains(&e.kind.as_str());
-        e.dst_id
-            .filter(|_| call && e.call_state.as_deref() == Some("resolved"))
-    };
+    let constructed = |e: &CalleeEdge| e.dst_id.filter(|_| e.constructs);
     let classes: Vec<i64> = edges.iter().filter_map(constructed).collect();
     let runs = constructors::run_in(db, &classes)?;
     let named = constructors_named(db, runs.iter())?;
@@ -1004,7 +1002,7 @@ fn with_constructors(db: &Connection, edges: Vec<CalleeEdge>) -> rusqlite::Resul
 /// construction's class is followed by the constructor it is proven to run.
 fn callee_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<CalleeRow>> {
     let sql = format!(
-        "SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path, {MAY_COPY}
+        "SELECT e.dst_name, e.kind, e.line, e.resolution, e.call_state, e.reason, e.dst_id, d.qualified_name AS target_name, d.path AS target_path, {MAY_COPY}, e.call_state IS NOT NULL AND {CONSTRUCTION}
            FROM edges e LEFT JOIN symbols d ON d.id = e.dst_id
           WHERE (e.src_id = ? OR e.src_id IN (SELECT id FROM symbols WHERE named_id = ?)) AND e.kind NOT IN ('{SETTING_READ_EDGE}', '{FIELD_READ_EDGE}', '{FIELD_WRITE_EDGE}', '{TYPE_USE_EDGE}', '{RE_EXPORT_EDGE}', '{IMPLEMENTS_EDGE}') ORDER BY e.line"
     );
@@ -1022,6 +1020,7 @@ fn callee_rows(db: &Connection, row: &SymbolRow) -> rusqlite::Result<Vec<CalleeR
                 target_name: r.get(7)?,
                 target_path: r.get(8)?,
                 may_copy: r.get(9)?,
+                constructs: r.get(10)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1308,8 +1307,9 @@ pub(crate) fn listed_callers_and_importers(
 
 /// Whether an edge `e` is an unresolved reference to its name, as SQL: an unresolved import is not one,
 /// nor is the trait of a method's implementation block that nothing proves (`IMPLEMENTS_EDGE`), and
-/// neither is a call whose target is known, one proven external or resolved to code that has no node.
-pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind NOT IN ('imports', 'implements') AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
+/// neither is a call whose target is known, one proven external or resolved to code that has no node,
+/// or a run whose script cannot be known, which is no reference to a name.
+pub(crate) const UNRESOLVED_REFERENCE: &str = "e.resolution = 'unresolved' AND e.kind NOT IN ('imports', 'implements') AND e.hint IS NOT '<unknown path>' AND (e.call_state IS NULL OR e.call_state = 'unresolved')";
 
 /// The unresolved references on `layer` to the short name of `row`, each from the nearest named
 /// symbol around it, calls before reads, by path and line (`UNRESOLVED_REFERENCE`). A file has none, and
@@ -1503,6 +1503,7 @@ fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option
     let sql = format!(
         "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.call_state FROM edges e {NAMED_SOURCE}
           WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN ({}) AND e.kind <> 'references'
+            AND e.hint IS NOT '<unknown path>'
             AND (e.dst_name = ?{})
           ORDER BY s.path, e.line",
         placeholders(CALL_EDGES.len()),

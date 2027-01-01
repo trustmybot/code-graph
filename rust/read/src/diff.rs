@@ -718,7 +718,7 @@ mod tests {
 CREATE TABLE files (layer TEXT, path TEXT, lang TEXT, blob TEXT, lane TEXT, summary TEXT DEFAULT '');
 CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT,
   signature TEXT DEFAULT '', doc TEXT DEFAULT '', exported INTEGER DEFAULT 0, start_line INTEGER, end_line INTEGER, parent_id INTEGER, unnamed INTEGER DEFAULT 0, named_id INTEGER, marked_test INTEGER DEFAULT 0, makes_objects INTEGER DEFAULT 0, constructs INTEGER DEFAULT 0);
-CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, hint TEXT, line INTEGER, resolution TEXT DEFAULT 'exact', call_state TEXT);
+CREATE TABLE edges (layer TEXT, src_id INTEGER, dst_id INTEGER, dst_name TEXT, kind TEXT, hint TEXT, line INTEGER, resolution TEXT DEFAULT 'exact', call_state TEXT, pos INTEGER);
 CREATE TABLE may_edges (layer TEXT, src_id INTEGER, dst_id INTEGER, kind TEXT, line INTEGER, candidates INTEGER, rule TEXT);
 CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
 CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);

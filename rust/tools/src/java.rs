@@ -6,6 +6,7 @@
 //! nothing. For each call the built-in parser found, the declaration javac names is:
 //! - resolved, when it is in the repo and one node fits it by place: in its file, of its name, over
 //!   its lines; when two fit, the one that starts on its first line;
+//!   A construction goes to its class and, when a file writes it, to the constructor it runs;
 //! - external, when javac reads it from outside the repo: the JDK;
 //! - unresolved, otherwise.
 //!
@@ -58,6 +59,9 @@ pub struct Declaration {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct AdapterAnswer {
     pub repo: Option<Declaration>,
+    /// Beside the class a construction names, the constructor it runs, when a file writes it.
+    #[serde(default)]
+    pub constructor: Option<Declaration>,
     pub external: Option<String>,
     pub unresolved: Option<String>,
     pub reason: Option<UnresolvedReason>,
@@ -270,7 +274,7 @@ struct Place<'a> {
 }
 
 /// The node a declaration in the repo is, by place: of its name, in its file, over its lines; when
-/// two fit, the one that starts on its first line; or none.
+/// two fit, the one that starts on its first line, then the one over its very lines; or none.
 fn node_of(nodes: &[Place], decl: &Declaration) -> Option<usize> {
     let fit: Vec<&Place> = nodes
         .iter()
@@ -280,7 +284,12 @@ fn node_of(nodes: &[Place], decl: &Declaration) -> Option<usize> {
         return Some(fit[0].index);
     }
     let same_start: Vec<&&Place> = fit.iter().filter(|n| n.start == decl.start).collect();
-    (same_start.len() == 1).then(|| same_start[0].index)
+    if same_start.len() == 1 {
+        return Some(same_start[0].index);
+    }
+    // A class and its constructor have one name, and may start on one line.
+    let same_lines: Vec<&&&Place> = same_start.iter().filter(|n| n.end == decl.end).collect();
+    (same_lines.len() == 1).then(|| same_lines[0].index)
 }
 
 /// The nodes of each file.
@@ -398,10 +407,15 @@ pub fn answer_calls(
         };
         match node_at(repo) {
             None => unresolved(),
-            Some(node) => ToolAnswer::Resolved {
-                nodes: vec![node],
-                may: may_of(c, Some(node)),
-            },
+            Some(node) => {
+                // The constructor is a further end of the one call.
+                let constructor = c.answer.constructor.as_ref().and_then(node_at);
+                let nodes = std::iter::once(node).chain(constructor.filter(|n| *n != node));
+                ToolAnswer::Resolved {
+                    nodes: nodes.collect(),
+                    may: may_of(c, Some(node)),
+                }
+            }
         }
     };
     calls

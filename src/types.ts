@@ -901,7 +901,11 @@ export type Area = {
   builtin: boolean;
   status: AreaStatus;
   statusReason: string | null;
-  /** How many files of the layer it was last checked against it holds: `base`, or in a graph with none the checkout layer built last. */
+  /**
+   * How many files of the layer the declared rows are checked against it holds. In a graph a host
+   * uses that layer is `base`, or the checkout layer built last while it holds no `base`; in a graph
+   * no host uses, the layer built last, even when it holds a `base`.
+   */
   files: number;
   /** How many it held when it was last written; a move of more than a quarter marks it for review. */
   filesWhenWritten: number;
@@ -921,8 +925,12 @@ export type AreaRefusal = {
 };
 /**
  * Writes an area, replacing the one of the same name and the symbols it holds by name. Each include pattern must
- * match a file of the base branch and each symbol be one of it (in a graph with no `base`
- * layer, of the checkout layer built last); an area needs a pattern or a symbol. The parent must exist and be top-level, and "tests" keeps its built-in rule.
+ * match a file of the layer the declared rows are checked against (`Area.files` says which) and each
+ * symbol be one of it; an area needs a pattern or a symbol. The parent must exist and be top-level, and "tests" keeps its built-in rule.
+ * A new name that is blank or starts or ends with white space is refused.
+ *
+ * The whole entry is replaced: without `symbols`, the symbols the area holds by name are deleted. To keep
+ * them, pass those `listAreas` gives. `code-graph area set` without `--place` keeps them.
  */
 export declare function upsertArea(db: Database, actor: Actor, input: {
   name: string;
@@ -949,7 +957,7 @@ export declare function removeArea(db: Database, name: string): {
  */
 export declare function areasOf(db: Database, paths: readonly string[]): Map<string, string[]>;
 /**
- * The main area of each file of the base branch (in a graph with no `base` layer, of the checkout layer built last) that a path names, as the file itself or as a
+ * The main area of each file, of the layer the declared rows are checked against (`Area.files` says which), that a path names, as the file itself or as a
  * folder with files under it, each area once, in the order of the files' paths. A path the graph does not hold,
  * or one whose files are in no area, adds none.
  */
@@ -999,8 +1007,8 @@ export type Concept = {
 };
 export declare function parseAnchor(text: string): Anchor;
 /**
- * Writes a concept, replacing the one of the same name. Every anchor must be in the current
- * base graph (in a graph with no `base` layer, the checkout layer built last), and its design page, when it names one, in the base branch's commit: a concept is
+ * Writes a concept, replacing the one of the same name. Every anchor must be in the layer the
+ * declared rows are checked against (`Area.files` says which), and its design page, when it names one, in the commit `at` names: a concept is
  * anchored only on proof. Returns the concept, or the anchors not found and what of the page is not.
  */
 export declare function upsertConcept(db: Database, actor: Actor, input: {
@@ -1013,6 +1021,8 @@ export declare function upsertConcept(db: Database, actor: Actor, input: {
   concept: Concept | null;
   missing: string[];
   pageGone: string | null;
+  /** Why a new concept's name is refused: it is blank, or starts or ends with white space. */
+  reason?: string;
 };
 /** Removes a concept by name or id, with its anchors. */
 export declare function removeConcept(db: Database, name: string): {
@@ -1088,7 +1098,7 @@ export declare function getDatabase(db: Database, idOrName: string): NamedDataba
 /**
  * Writes a database, replacing the one of the same name. Its name is not blank, its purpose is one
  * line, and it includes at least one pattern, none blank. A write whose patterns hold a file of the
- * base branch (in a graph with no `base` layer, of the checkout layer built last) that another database holds is refused, naming both and the file.
+ * layer the declared rows are checked against (`Area.files` says which) that another database holds is refused, naming both and the file.
  */
 export declare function upsertDatabase(db: Database, actor: Actor, input: {
   name: string;
@@ -1647,6 +1657,7 @@ export type InputSchema = {
  * call(). By default it reads the repo's graph file (graphDbPath) at the checkout's layer or `base`, whichever is
  * at HEAD, else the checkout's own, else `base`; `source` names another
  * graph database, open or by path (an open one is never closed here), and the layer to answer from.
+ * The constructor throws a TypeError for a database that names no file (GraphSource).
  */
 export declare class GraphSession {
   readonly repo: string;
@@ -1795,10 +1806,13 @@ export type GraphRead = {
 /**
  * The graph a read answers from, when not the repo's own: `db`, a graph database the host opened or
  * the path of one, read in place of the repo's own (graphDbPath), and `layer`, the layer to answer
- * from in place of the one the session chooses, such as a task's or a feature's.
+ * from in place of the one the session chooses, such as a task's or a feature's. An open database is
+ * read through its file, which bun:sqlite's `Database` and a GraphDatabase name by `filename` and
+ * node:sqlite's `DatabaseSync` by `location()`. One in memory, a temporary one, an empty path and
+ * anything else that names no file are refused, never replaced by the repo's own graph.
  */
 export type GraphSource = {
-  db?: Database | string;
+  db?: Database | { location(): string | null } | string;
   layer?: string;
 };
 
@@ -1842,6 +1856,12 @@ export type CallState = (typeof CALL_STATES)[number];
 
 // ---- from the deleted src/tooling/tool-copy.ts
 
+/**
+ * Every name code-graph uses directly in a state folder (`programStateDir`, or the `stateDir` a host
+ * passes in its places): the folder of installed tools, the settings file the user edits and the
+ * folder of scratch folders. A host that removes its state folder knows code-graph's names by it.
+ */
+export declare const STATE_FOLDER_NAMES: readonly string[];
 /** Whether the setting turns installs off, for a machine that may not download programs. */
 export declare const installsOff: (stateDir: string) => boolean;
 

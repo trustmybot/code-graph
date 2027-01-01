@@ -492,8 +492,7 @@ fn blank(out: &mut Option<Vec<u8>>, text: &str, from: usize, to: usize) {
 }
 
 /// `text` as the parser may read it: a statement whose operands make a tree deeper than `MAX_DEPTH`
-/// is made unreadable from there and its rest blanked, as the parser takes time in the square of the
-/// tokens on a line. A function's body given as a string that holds such a statement is blanked
+/// is made unreadable from there and its rest blanked, which spares every dialect reading it. A function's body given as a string that holds such a statement is blanked
 /// alone. A `\copy` ends at its line's end, as psql reads it: it is left as a statement no dialect
 /// reads, and its data as none. Of the data of several COPYs on one line, all but the last `\.` is
 /// blanked, as the tokenizer takes the lines up to the first one for the data of the first COPY alone.

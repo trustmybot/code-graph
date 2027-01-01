@@ -44,8 +44,8 @@ const PATH_SEARCH_BUDGET: usize = 100_000;
 
 /// The most test files whose load could not be followed an answer names.
 const NOT_FOLLOWED_MAX: usize = 20;
-/// The hint of an `imports` edge whose module's path cannot be known from the file: `UNKNOWN_PATH` of
-/// the extractor's contract.
+/// The hint of an `imports` edge whose module's path cannot be known from the file, and of a `runs`
+/// edge whose process gets arguments that cannot: `UNKNOWN_PATH` of the extractor's contract.
 const UNKNOWN_PATH: &str = "<unknown path>";
 
 /// The edge kinds by which test code reaches a symbol it covers: `TEST_EDGES`.
@@ -286,7 +286,8 @@ pub struct TestsForAnswer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub possible_test_more: Option<f64>,
     pub misses: Vec<NameMiss>,
-    /// When a symbol has no test and test files load a module the graph could not follow: those files.
+    /// When a symbol has no test and test files load a module or start a process the graph could not
+    /// follow: those files.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub not_followed: Option<NotFollowed>,
 }
@@ -1333,7 +1334,8 @@ pub fn impact(
     Ok(Either::A(answer))
 }
 
-/// The test files that hold a load whose path cannot be known; None when there are none.
+/// The test files that hold a load whose path cannot be known, or start a process whose arguments
+/// cannot; None when there are none.
 pub(crate) fn not_followed(db: &Connection, layer: &str) -> rusqlite::Result<Option<NotFollowed>> {
     let mut files = db
         .prepare_cached(
@@ -1341,7 +1343,7 @@ pub(crate) fn not_followed(db: &Connection, layer: &str) -> rusqlite::Result<Opt
             "SELECT s.path, min(e.line) FROM files f
               CROSS JOIN symbols s ON s.layer = f.layer AND s.path = f.path AND s.kind = 'file'
               CROSS JOIN edges e ON e.src_id = s.id
-              WHERE f.layer = ? AND f.lane = 'test' AND e.kind = 'imports' AND e.hint = ?
+              WHERE f.layer = ? AND f.lane = 'test' AND e.kind IN ('imports', 'runs') AND e.hint = ?
               GROUP BY s.path ORDER BY s.path",
         )?
         .query_map([layer, UNKNOWN_PATH], |row| {

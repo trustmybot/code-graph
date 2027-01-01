@@ -6,7 +6,7 @@ use crate::card::{
     CALL_EDGES, IMPLEMENTS_EDGE, Judged, NAMED_SOURCE, TYPE_USE_EDGE, TestJudge, is_table_node,
     json_ids, placeholders, text,
 };
-use crate::constructors::classes_of_constructors;
+use crate::constructors::{classes_of_constructors, used_alone};
 use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::impact::page;
 use crate::js_number::{js_clamp, js_max};
@@ -313,7 +313,8 @@ pub(crate) struct DeclaredSymbol {
     makes_objects: i64,
     constructs: i64,
     parent_id: Option<i64>,
-    /// The class of a constructor, which in C++ may be defined apart from it.
+    /// The class whose uses are its own, of a constructor: in C++ it may be defined apart from it. None
+    /// for an overload the graph has the uses of (`used_alone`).
     constructed: Option<i64>,
     default_export: i64,
     /// Whether it is a member of a class under a computed name (`has_computed_name`).
@@ -361,7 +362,10 @@ fn named_symbols_of_kinds(
         .filter(|s| s.constructs == 1)
         .map(|s| s.row.id)
         .collect();
-    let classes = classes_of_constructors(db, &constructors)?;
+    let mut classes = classes_of_constructors(db, &constructors)?;
+    for alone in used_alone(db, layer, &classes)? {
+        classes.remove(&alone);
+    }
     for symbol in &mut symbols {
         symbol.constructed = classes.get(&symbol.row.id).copied();
     }
@@ -695,6 +699,12 @@ fn tokens_of(signature: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut rest = signature;
     while let Some(first) = rest.chars().next() {
+        // A line comment's end is not kept: it stays as its two slashes, and no `/*` starts in them.
+        if rest.starts_with("//") {
+            tokens.extend([&rest[..1], &rest[1..2]]);
+            rest = &rest[2..];
+            continue;
+        }
         let mut length = first.len_utf8();
         let mut kept = !first.is_whitespace();
         if let Some(comment) = rest.strip_prefix("/*") {

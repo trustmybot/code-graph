@@ -25,8 +25,8 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, SELECTOR_USE, UNBOUND_IMPORT,
-    UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, RUNS, SELECTOR_USE,
+    UNBOUND_IMPORT, UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -40,8 +40,9 @@ use crate::tree16::{
     end_point, normalized_hash, signature_of, start, start_point,
 };
 use data_members::{DataMembers, interface_bases};
+use files::FilesUsed;
 use function_values::FunctionValues;
-use load::{Loads, Taken};
+use load::{Loads, Taken, UNKNOWN_TEXT_MAX};
 pub(crate) use scope::local_binding;
 use scope::{
     Local, Member, ModuleBindings, Receiver, ReceiverTypes, file_var, loop_var_of_file, member_of,
@@ -436,45 +437,51 @@ fn is_default_export(node: Node<'_>) -> bool {
     })
 }
 
-/// Whether the class member `m` is `static` alone on its line, a modifier of the member below it
-/// that tree-sitter reads as a field named `static` (trustmybot/code-graph#9). The TypeScript
-/// compiler joins a lone `static` to the next member, unless a `;` or the class's `}` comes first,
-/// or this `static` is itself the name a lone `static` above it joins: `static\nstatic\nq` is a
-/// static field named `static`, then a field `q`. Every other modifier ends at the newline.
-fn static_modifier(src: &Source16, m: Node<'_>) -> bool {
-    let lone = |m: Node<'_>| {
-        (m.kind() == "public_field_definition" || m.kind() == "field_definition")
-            && text(src, m) == "static"
-    };
-    if !lone(m) {
-        return false;
+/// Whether `m` is a field written as the word `static` and nothing else.
+fn lone_static(src: &Source16, m: Node<'_>) -> bool {
+    (m.kind() == "public_field_definition" || m.kind() == "field_definition")
+        && end(m) - start(m) == "static".len()
+        && text(src, m) == "static"
+}
+
+/// The members of a class `body` that are `static` alone on their line, a modifier of the member
+/// below them that tree-sitter reads as a field named `static` (trustmybot/code-graph#9), by node.
+/// The TypeScript compiler joins a lone `static` to the next member, unless a `;` or the class's `}`
+/// comes first, or this `static` is itself the name a lone `static` above it joins:
+/// `static\nstatic\nq` is a static field named `static`, then a field `q`. Every other modifier ends
+/// at the newline. One walk of the body, so a long run of them takes time in line with its length.
+fn static_modifiers(src: &Source16, body: Node<'_>) -> HashSet<usize> {
+    let mut modifiers = HashSet::new();
+    let mut members = children(body)
+        .into_iter()
+        .filter(|c| c.kind() != "comment")
+        .peekable();
+    // Whether the member above is a modifier, so that this one is what it joins.
+    let mut joined = false;
+    while let Some(m) = members.next() {
+        joined = !joined && lone_static(src, m) && members.peek().is_some_and(|n| n.is_named());
+        if joined {
+            modifiers.insert(m.id());
+        }
     }
-    let members = m.parent().map(children).unwrap_or_default();
-    let Some(at) = members.iter().position(|c| *c == m) else {
-        return false;
-    };
-    let joins_next = |at: usize| {
-        lone(members[at])
-            && members[at + 1..]
-                .iter()
-                .find(|c| c.kind() != "comment")
-                .is_some_and(|n| n.is_named())
-    };
-    // Each one of a run of lone `static`s that joins its next member takes that one as its name.
-    let run = members[..at]
-        .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, c)| c.is_named() && c.kind() != "comment")
-        .take_while(|(i, _)| joins_next(*i))
-        .count();
-    joins_next(at) && run % 2 == 0
+    modifiers
+}
+
+/// Whether the class member `m` is one of its class's `static_modifiers`.
+fn static_modifier(src: &Source16, m: Node<'_>) -> bool {
+    lone_static(src, m)
+        && m.parent()
+            .is_some_and(|body| static_modifiers(src, body).contains(&m.id()))
 }
 
 /// The keyword alone on the line above `node` that the compiler joins to it: an `export` before a
 /// declaration, or a `static` before a class member.
-fn joined_keyword<'t>(src: &Source16, node: Node<'t>) -> Option<Node<'t>> {
-    lone_export(src, node).or_else(|| prev_past_comments(node).filter(|p| static_modifier(src, *p)))
+fn joined_keyword<'t>(
+    src: &Source16,
+    node: Node<'t>,
+    is_modifier: impl Fn(Node<'t>) -> bool,
+) -> Option<Node<'t>> {
+    lone_export(src, node).or_else(|| prev_past_comments(node).filter(|p| is_modifier(*p)))
 }
 
 /// The line a symbol starts on: its first decorator's, else the `export` it is declared in or the
@@ -483,6 +490,15 @@ fn joined_keyword<'t>(src: &Source16, node: Node<'t>) -> Option<Node<'t>> {
 /// (trustmybot/code-graph#9). An `export` that tree-sitter read only by recovering from an error,
 /// such as `export namespace` in JavaScript, holds more than the declaration and starts none.
 fn symbol_start(src: &Source16, node: Node<'_>) -> u32 {
+    symbol_start_after(src, node, |p| static_modifier(src, p))
+}
+
+/// `symbol_start`, `is_modifier` telling whether a class member is a `static_modifiers` one.
+fn symbol_start_after<'t>(
+    src: &Source16,
+    node: Node<'t>,
+    is_modifier: impl Fn(Node<'t>) -> bool,
+) -> u32 {
     let node = node
         .parent()
         .filter(|p| {
@@ -491,7 +507,7 @@ fn symbol_start(src: &Source16, node: Node<'_>) -> u32 {
                 && field(*p, "declaration").is_some_and(|d| d.id() == node.id())
         })
         .unwrap_or(node);
-    let mut first = joined_keyword(src, node).unwrap_or(node);
+    let mut first = joined_keyword(src, node, is_modifier).unwrap_or(node);
     let mut s = first.prev_named_sibling();
     while let Some(sib) = s.filter(|s| s.kind() == "decorator" || s.kind() == "comment") {
         if sib.kind() == "decorator" {
@@ -540,6 +556,66 @@ fn outermost_statement(decl: Node<'_>) -> Node<'_> {
 /// The id of the scope a declaration is written in.
 fn declaring_scope(decl: Node<'_>) -> usize {
     outermost_statement(decl).parent().map_or(0, scope_id)
+}
+
+/// What the declarations of a type named `name` in one scope share, and no other type of the file: they
+/// are one type. The blocks of a namespace written more than once are one scope for the types it
+/// exports, and so are those of `declare global`.
+fn type_place(src: &Source16, decl: Node<'_>, name: &str) -> String {
+    format!("type\u{0}{}\u{0}{name}", scope_path(src, decl))
+}
+
+/// The scope a declaration is written in, as `type_place` tells it from others: the namespaces around
+/// it by name, up to the file, whose own path is empty, or to another block.
+fn scope_path(src: &Source16, decl: Node<'_>) -> String {
+    let mut statement = outermost_statement(decl);
+    // A namespace with no `export` before it is read as an expression.
+    if let Some(up) = statement
+        .parent()
+        .filter(|up| up.kind() == "expression_statement")
+    {
+        statement = up;
+    }
+    let Some(scope) = statement.parent() else {
+        return String::new();
+    };
+    let shared = || {
+        decl.parent()
+            .is_some_and(|p| p.kind() == "export_statement")
+            || ancestors(decl).any(|a| a.kind() == "ambient_declaration")
+    };
+    match (scope.kind(), scope.parent()) {
+        ("program", _) => String::new(),
+        (_, Some(up)) if ["internal_module", "module"].contains(&up.kind()) && shared() => {
+            let name = field(up, "name").map(|n| text(src, n)).unwrap_or_default();
+            format!("{}\u{0}{name}", scope_path(src, up))
+        }
+        (_, Some(up)) if up.kind() == "ambient_declaration" => "global".to_string(),
+        _ => scope_id(scope).to_string(),
+    }
+}
+
+/// Each class the file declares, by its `type_place`; the first of those that share one.
+fn classes_by_place<'t>(src: &Source16, root: Node<'t>) -> HashMap<String, Node<'t>> {
+    let mut classes = HashMap::new();
+    for class in descendants_of_type(root, CLASS_DECLARATIONS) {
+        if let Some(name) = field(class, "name") {
+            classes
+                .entry(type_place(src, class, &text(src, name)))
+                .or_insert(class);
+        }
+    }
+    classes
+}
+
+/// Adds to `into` each of `names` it does not have.
+fn add_names(into: &mut Option<Vec<String>>, names: Vec<String>) {
+    for name in names {
+        let into = into.get_or_insert_default();
+        if !into.contains(&name) {
+            into.push(name);
+        }
+    }
 }
 
 /// The id of a scope that holds statements. The cases of a `switch` are one scope.
@@ -689,8 +765,9 @@ fn is_constructor(src: &Source16, m: Node<'_>) -> bool {
 /// The fields a class body declares, each with its name as written (`classFields`).
 fn class_fields<'t>(src: &Source16, body: Node<'t>) -> Vec<(Node<'t>, String)> {
     let mut out = Vec::new();
+    let modifiers = static_modifiers(src, body);
     for m in named(body) {
-        if static_modifier(src, m) {
+        if modifiers.contains(&m.id()) {
             continue;
         }
         if m.kind() == "public_field_definition" || m.kind() == "field_definition" {
@@ -763,9 +840,10 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
     // Each declared name, and whether on the class: `static open()` declares no `this.open` of an object.
     let mut places: HashSet<(String, bool)> = HashSet::new();
     let mut fields: HashSet<String> = HashSet::new();
+    let modifiers = static_modifiers(src, body);
     for m in named(body)
         .into_iter()
-        .filter(|m| !static_modifier(src, *m))
+        .filter(|m| !modifiers.contains(&m.id()))
     {
         let key = member_key(m);
         if let Some(k) = key {
@@ -1417,6 +1495,8 @@ struct Walk<'t, 's> {
     settings_data: HashMap<String, String>,
     made: HashMap<usize, usize>,
     around: HashMap<usize, Around>,
+    /// The `static_modifiers` of each class body met so far.
+    static_modifiers: HashSet<usize>,
     /// The names handed bare to a database call as its SQL.
     sql_bound: HashSet<String>,
     /// The lines a `language=` comment marks, each with whether it marks SQL.
@@ -1425,8 +1505,13 @@ struct Walk<'t, 's> {
     type_uses: Vec<TypeUse<'t>>,
     /// The row of each declaration of a type, by its node.
     type_rows: HashMap<usize, usize>,
-    /// The node of the scope each such row's type is declared in.
-    type_scopes: HashMap<usize, usize>,
+    /// The rows of the types a namespace or a block declares.
+    types_below: HashSet<usize>,
+    /// The rows of each name, of the first `rows_named` symbols (`file_symbol`).
+    rows_by_name: HashMap<String, Vec<usize>>,
+    rows_named: usize,
+    /// The first class each scope declares by each name, by its `type_place`.
+    classes: HashMap<String, Node<'t>>,
     /// The functions and classes met as values so far, joined at the end (`write_function_values`).
     function_values: FunctionValues<'t>,
 }
@@ -1640,9 +1725,21 @@ impl<'t> Walk<'t, '_> {
         }
     }
 
-    /// The files a call runs in a process of their own, or reads as text.
+    /// The files a call runs in a process of their own, or reads as text; and for a process whose
+    /// arguments cannot be known, one run that names no script.
     fn files_used(&mut self, call: Node<'t>, scope: usize) {
-        for used in self.loads.files_used(call, &self.types) {
+        let FilesUsed { files, unread } = self.loads.files_used(call, &self.types);
+        if let Some(list) = unread {
+            self.push_once(ExtractedEdge {
+                src: self.module,
+                kind: RUNS.to_string(),
+                dst_name: clip(&one_line(&self.text(list)), UNKNOWN_TEXT_MAX),
+                line: line(list),
+                hint: Some(UNKNOWN_PATH.to_string()),
+                ..Default::default()
+            });
+        }
+        for used in files {
             let name = if paths::is_made(&used.path) {
                 ""
             } else {
@@ -1826,7 +1923,9 @@ impl<'t> Walk<'t, '_> {
             qualified_name: name,
             signature: signature_of(node, self.src, COMMENT_TYPES),
             doc: doc_of(node, self.src),
-            start_line: symbol_start(self.src, node),
+            start_line: symbol_start_after(self.src, node, |p| {
+                self.static_modifiers.contains(&p.id())
+            }),
             end_line: end_line(node),
             body_hash: normalized_hash(node, self.src),
             exported: u32::from(
@@ -1842,10 +1941,34 @@ impl<'t> Walk<'t, '_> {
         self.out.symbol(symbol, key)
     }
 
-    /// What tells a type declared in a function from any other of its name in the file: the scope that
-    /// declares it. Declarations of one name in one scope are one type. None outside a function.
-    fn type_key(&self, node: Node<'_>, name: &str, container: usize) -> Option<String> {
-        (container != self.module).then(|| format!("type\u{0}{}\u{0}{name}", declaring_scope(node)))
+    /// The row of the class `node` named `name`, in `container`. It is made on the first call.
+    fn class_row(&mut self, node: Node<'_>, name: String, container: usize) -> usize {
+        let key = format!("class\u{0}{}", start(node));
+        let row = self.definition(node, labels::TYPE, name, container, Some(key));
+        self.out.symbol_mut(row).makes_objects = Some(1);
+        row
+    }
+
+    /// The first symbol of the file named `name`, those declared in a namespace or a block of it left
+    /// out, when a type there has that name too: a lookup by the name alone may find that one.
+    fn file_symbol(&mut self, name: &str) -> Option<usize> {
+        let symbols = self.out.symbols();
+        for (row, symbol) in symbols.iter().enumerate().skip(self.rows_named) {
+            let rows = self.rows_by_name.entry(symbol.qualified_name.clone());
+            rows.or_default().push(row);
+        }
+        self.rows_named = symbols.len();
+        let below = &self.types_below;
+        let of_file = |row: &&usize| {
+            symbols[**row].parent == Some(self.module) && symbols[**row].reach.is_none()
+        };
+        let mut named = self.rows_by_name.get(name)?.iter().filter(of_file);
+        named
+            .clone()
+            .any(|row| below.contains(row))
+            .then(|| named.find(|row| !below.contains(row)))
+            .flatten()
+            .copied()
     }
 
     /// What the types the file declares say of their members.
@@ -1858,9 +1981,12 @@ impl<'t> Walk<'t, '_> {
 
     /// Keeps the members of the type at `row` that hold no function.
     fn keep_data(&mut self, row: usize, members: Vec<String>) {
-        if !members.is_empty() {
-            self.out.symbol_mut(row).data = Some(members);
-        }
+        add_names(&mut self.out.symbol_mut(row).data, members);
+    }
+
+    /// Adds the bases one declaration of the type at `row` names.
+    fn keep_bases(&mut self, row: usize, bases: Vec<String>) {
+        add_names(&mut self.out.symbol_mut(row).bases, bases);
     }
 
     fn global_variable(
@@ -1918,17 +2044,12 @@ impl<'t> Walk<'t, '_> {
             self.function(node, at, &mut inner);
         } else if CLASS_DECLARATIONS.contains(&t) {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = format!("class\u{0}{}", start(node));
-                let row = self.definition(node, labels::TYPE, n.clone(), at.container, Some(key));
+                let row = self.class_row(node, n.clone(), at.container);
                 self.keep_type_row(node, row);
                 self.keep_declared(node, row);
-                let bases = bases_of(src, node);
+                self.keep_bases(row, bases_of(src, node));
                 let fields = fields_of(src, node);
                 let symbol = self.out.symbol_mut(row);
-                symbol.makes_objects = Some(1);
-                if !bases.is_empty() {
-                    symbol.bases = Some(bases);
-                }
                 if !fields.is_empty() {
                     symbol.fields = Some(fields);
                 }
@@ -1952,6 +2073,7 @@ impl<'t> Walk<'t, '_> {
         } else if t == "class" {
             inner.cls = None;
         } else if t == "class_body" {
+            self.static_modifiers.extend(static_modifiers(src, node));
             for (f, n) in class_fields(src, node) {
                 let qualified = at
                     .cls
@@ -1965,14 +2087,16 @@ impl<'t> Walk<'t, '_> {
             }
         } else if t == "interface_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = self.type_key(node, &n, at.container);
-                let row = self.definition(node, labels::TYPE, n, at.container, key);
+                let place = type_place(src, node, &n);
+                // A class and an interface of one name in one scope are one type: the class, which
+                // runs, with what the interface says of it.
+                let row = match self.classes.get(&place).copied() {
+                    Some(class) => self.class_row(class, n, at.container),
+                    None => self.definition(node, labels::TYPE, n, at.container, Some(place)),
+                };
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
-                let bases = interface_bases(src, node);
-                if !bases.is_empty() {
-                    self.out.symbol_mut(row).bases = Some(bases);
-                }
+                self.keep_bases(row, interface_bases(src, node));
                 inner.container = row;
                 inner.written_type = Some(row);
             }
@@ -1985,20 +2109,23 @@ impl<'t> Walk<'t, '_> {
                     at.container,
                     Some(key),
                 );
+                let of_class = kind_in(node.parent(), &["class_body"])
+                    || self.out.symbols()[at.container].makes_objects == Some(1);
                 let symbol = self.out.symbol_mut(row);
                 symbol.end_line = end_line(node);
                 symbol.getter = is_paired_getter(src, node).then_some(1);
-                // A class's member with no body has no code of its own, so no hash of it: that tells
-                // it from one the class runs. The word `abstract` says so already.
-                if node.kind() == "method_signature" && kind_in(node.parent(), &["class_body"]) {
+                // A class's member with no body, one of an interface merged with it too, has no code
+                // of its own, so no hash of it: that tells it from one the class runs. The word
+                // `abstract` says so already.
+                if node.kind() == "method_signature" && of_class {
                     symbol.body_hash = String::new();
                 }
                 inner.written_type = Some(row);
             }
         } else if t == "type_alias_declaration" || t == "enum_declaration" {
             if let Some(n) = name().filter(|n| !n.is_empty()) {
-                let key = self.type_key(node, &n, at.container);
-                let row = self.definition(node, labels::TYPE, n, at.container, key);
+                let place = type_place(src, node, &n);
+                let row = self.definition(node, labels::TYPE, n, at.container, Some(place));
                 self.keep_type_row(node, row);
                 self.keep_data(row, self.data_members().of_type(node));
                 if t == "type_alias_declaration" {
@@ -2060,6 +2187,23 @@ impl<'t> Walk<'t, '_> {
                     line: line(node),
                     hint: spec.clone(),
                     local: Some(text(src, local)),
+                    type_only: types_alone.then_some(1),
+                    ..Default::default()
+                });
+            }
+            // `import X = require("./m")` takes the module as a whole.
+            for clause in named(node)
+                .into_iter()
+                .filter(|c| c.kind() == "import_require_clause")
+            {
+                let module = field(clause, "source").map(|s| inner_text(src, s));
+                self.out.push_edge(ExtractedEdge {
+                    src: self.module,
+                    kind: "imports".to_string(),
+                    dst_name: WHOLE_MODULE.to_string(),
+                    line: line(node),
+                    hint: module,
+                    local: clause.named_child(0).map(|n| text(src, n)),
                     type_only: types_alone.then_some(1),
                     ..Default::default()
                 });
@@ -2215,7 +2359,9 @@ impl<'t> Walk<'t, '_> {
             } else {
                 doc_of(anchor, src)
             },
-            start_line: symbol_start(src, field_of(node).unwrap_or(node)),
+            start_line: symbol_start_after(src, field_of(node).unwrap_or(node), |p| {
+                self.static_modifiers.contains(&p.id())
+            }),
             end_line: end_line(node),
             body_hash: normalized_hash(node, src),
             exported: u32::from(exported),
@@ -2731,11 +2877,12 @@ impl<'t> Walk<'t, '_> {
                 target: None,
             });
         } else {
+            let target = self.file_symbol(&original);
             self.out.export(ExtractedExport::Name {
                 name,
                 original,
                 source: None,
-                target: None,
+                target,
             });
         }
     }
@@ -2746,16 +2893,20 @@ impl<'t> Walk<'t, '_> {
         let Some(row) = self.out.row_of(&function_key(at)) else {
             return;
         };
-        let symbol = self.out.symbol_mut(row);
-        if symbol.unnamed != Some(1) {
-            let original = symbol.qualified_name.clone();
-            self.out.export(ExtractedExport::Name {
-                name,
-                original,
-                source: None,
-                target: Some(row),
-            });
+        if self.out.symbol_mut(row).unnamed != Some(1) {
+            self.export_row(name, row);
         }
+    }
+
+    /// Records that the file exports the symbol at `row` as `name`.
+    fn export_row(&mut self, name: String, row: usize) {
+        let original = self.out.symbols()[row].qualified_name.clone();
+        self.out.export(ExtractedExport::Name {
+            name,
+            original,
+            source: None,
+            target: Some(row),
+        });
     }
 
     /// SQL in a string, read whole across the `+` that joins it, its constants filled in when it
@@ -2878,11 +3029,15 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         settings_data: json_imports(&text, root),
         made: HashMap::new(),
         around: HashMap::new(),
+        static_modifiers: HashSet::new(),
         sql_bound: sql_bound_names(root, &text),
         language_marked: language_marked_lines(src),
         type_uses: Vec::new(),
         type_rows: HashMap::new(),
-        type_scopes: HashMap::new(),
+        types_below: HashSet::new(),
+        rows_by_name: HashMap::new(),
+        rows_named: 0,
+        classes: classes_by_place(&text, root),
         function_values: FunctionValues::default(),
     };
     let top = Around {
@@ -2905,6 +3060,11 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         match own {
             exports::Own::Name(original) => walk.export_own(name, original),
             exports::Own::Function(at) => walk.export_in_place(name, at),
+            exports::Own::Type(node) => {
+                if let Some(&row) = walk.type_rows.get(&node) {
+                    walk.export_row(name, row);
+                }
+            }
             exports::Own::Module(original, source) => walk.out.export(ExtractedExport::Held {
                 name,
                 original,

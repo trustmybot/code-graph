@@ -165,7 +165,7 @@ fn main() -> ExitCode {
         "--version" | "-V" => Run::out(version::version_line(), 0),
         "mcp" => match mcp_repo(rest, &here) {
             Ok(None) => Run::out(usage::MCP_USAGE, 0),
-            Ok(Some(repo)) => match mcp::serve(repo, here.env) {
+            Ok(Some(repo)) => match mcp::serve(repo, here.env, None) {
                 Ok(()) => return ExitCode::SUCCESS,
                 Err(error) => Run::err(format!("{} mcp: {error}", repo::PROGRAM), 1),
             },

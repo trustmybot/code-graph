@@ -1,6 +1,6 @@
 {
   "name": "@trustmybot/code-graph",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Builds a code graph of a git repo and serves it on the command line and as MCP tools.",
   "license": "FSL-1.1-ALv2",
   "repository": {
@@ -65,11 +65,11 @@
     "web-tree-sitter": "^0.27.2"
   },
   "optionalDependencies": {
-    "@trustmybot/code-graph-darwin-arm64": "0.1.0",
-    "@trustmybot/code-graph-darwin-x64": "0.1.0",
-    "@trustmybot/code-graph-linux-x64-gnu": "0.1.0",
-    "@trustmybot/code-graph-linux-arm64-gnu": "0.1.0",
-    "@trustmybot/code-graph-linux-x64-musl": "0.1.0",
-    "@trustmybot/code-graph-win32-x64-msvc": "0.1.0"
+    "@trustmybot/code-graph-darwin-arm64": "0.2.0",
+    "@trustmybot/code-graph-darwin-x64": "0.2.0",
+    "@trustmybot/code-graph-linux-x64-gnu": "0.2.0",
+    "@trustmybot/code-graph-linux-arm64-gnu": "0.2.0",
+    "@trustmybot/code-graph-linux-x64-musl": "0.2.0",
+    "@trustmybot/code-graph-win32-x64-msvc": "0.2.0"
   }
 }

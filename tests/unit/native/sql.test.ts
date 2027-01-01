@@ -159,6 +159,24 @@ describe("every .sql file of this repo", () => {
   });
 });
 
+// The statements whose owner a rule of their dialect settles, as sql.test.ts reads them through the
+// WebAssembly parser: here the nodes and edges the program makes of them.
+describe("whose each statement is, by the rules of its dialect", () => {
+  const cases: { name: string; text: string; edges: string[] }[] = [
+    { name: "a trigger's AS with one statement", text: "CREATE TRIGGER tr ON a INSTEAD OF DELETE AS ROLLBACK TRANSACTION;\nDELETE FROM c;\n", edges: ["tr triggers_on a", "db/x.sql writes_data c"] },
+    { name: "a SQL Server procedure's parameters without parentheses", text: "CREATE PROC p @a INT AS BEGIN UPDATE b SET x = @a; DELETE FROM c; END;\nSELECT * FROM d;\n", edges: ["p writes_data b", "p writes_data c", "db/x.sql reads_data d"] },
+    { name: "a SQL Server body with no BEGIN and no GO", text: "CREATE PROC p AS UPDATE b SET x = 1; DELETE FROM c;\n", edges: ["p writes_data b", "db/x.sql writes_data c"] },
+    { name: "MySQL's DELIMITER", text: "DELIMITER $$\nCREATE TRIGGER tr BEFORE INSERT ON a FOR EACH ROW BEGIN DELETE FROM b; END$$\nCREATE PROCEDURE p() BEGIN DELETE FROM b; END$$\nDELIMITER ;\nDELETE FROM c;\n", edges: ["tr triggers_on a", "tr writes_data b", "db/x.sql writes_data c"] },
+    { name: "PostgreSQL's CREATE CONSTRAINT TRIGGER", text: "CREATE CONSTRAINT TRIGGER tr AFTER INSERT ON a DEFERRABLE FOR EACH ROW EXECUTE FUNCTION f();\nDELETE FROM c;\n", edges: ["tr triggers_on a", "db/x.sql writes_data c"] },
+  ];
+  for (const c of cases) {
+    test(c.name, () => {
+      const { symbols, edges } = expectFrozen(`its dialect's rule: ${c.name}`, "db/x.sql", c.text);
+      expect(edges.map((e) => `${symbols[e.src]!.qualified_name} ${e.kind} ${e.dst_name}`)).toEqual(c.edges);
+    });
+  }
+});
+
 describe("empty and broken files", () => {
   const cases: { name: string; text: string; notRead: number | undefined }[] = [
     { name: "an empty file", text: "", notRead: undefined },

@@ -13,6 +13,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import path from "node:path";
+import pkg from "../../../package.json" with { type: "json" };
 import { graphDbPath } from "../../../src/index.ts";
 import { createServerNative, GraphSessionNative, serveToolsNative, toolsNative } from "../../../src/native/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
@@ -160,7 +161,7 @@ describe("createServerNative and serveToolsNative serve MCP as createServer and 
   test("a client lists and calls the tools of createServerNative as of createServer", async () => {
     const rust = await clientOf((t) => createServerNative(repos.shop).connect(t));
     try {
-      frozen.expect("createServer version", rust.getServerVersion());
+      expect(rust.getServerVersion()).toEqual({ name: "code-graph", version: pkg.version });
       frozen.expect("createServer capabilities", rust.getServerCapabilities());
       frozen.expect("createServer tools/list", JSON.stringify(await rust.listTools()));
       for (const [name, args] of [["code_graph_find", { query: "total" }], ["code_graph_find", {}], ["code_graph_dead", { limit: 200 }], ["code_graph_nope", {}]] as const) {
@@ -202,6 +203,7 @@ describe("createServerNative and serveToolsNative serve MCP as createServer and 
     const rust = run(["bun", "-e", `const { serveToolsNative } = await import(${JSON.stringify(native)}); await serveToolsNative(process.cwd());`]);
     expect(rust.stderr.toString()).toBe("");
     expect(rust.exitCode).toBe(0);
+    expect(rust.stdout.toString()).toContain(`"serverInfo":{"name":"code-graph","version":"${pkg.version}"}`);
     frozen.expect("serveTools over stdio", neutral(rust.stdout.toString(), repos));
     expect(rust.stdout.toString()).toContain("src/shop.ts");
   });

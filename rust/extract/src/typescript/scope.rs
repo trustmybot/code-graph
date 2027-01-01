@@ -1,6 +1,7 @@
 //! How a TypeScript or JavaScript file binds its names, as src/languages/typescript/rules.ts reads
 //! them: the scopes around a reference (`localBinding`), the file's own names and string
 //! constants, a class's members, and the type of the object a method is called on (`receiverTypes`).
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -10,7 +11,7 @@ use super::load::Unfinished;
 use super::{
     CLASS_DECLARATIONS, DECLARATIONS, FUNCTION_NODES, FUNCTION_VALUES, METHOD_SIGNATURES,
     declaration_of, declares_type, field, innermost_declaration, is_constructor, key_text,
-    member_key, named, static_modifier, symbol_start, text, unwrapped,
+    member_key, named, static_modifiers, symbol_start, text, unwrapped,
 };
 use crate::tree16::{Source16, ancestors, descendants_of_type};
 
@@ -237,8 +238,10 @@ pub fn this_class(node: Node<'_>) -> Option<Node<'_>> {
 /// How a class's own body declares a member named `name` (`memberOf`).
 pub fn member_of(src: &Source16, cls: Node<'_>, name: &str) -> Option<Member> {
     let mut bound = None;
-    for m in named(field(cls, "body").unwrap_or(cls)) {
-        if static_modifier(src, m) || member_key(m).is_none_or(|k| key_text(src, k) != name) {
+    let body = field(cls, "body").unwrap_or(cls);
+    let modifiers = static_modifiers(src, body);
+    for m in named(body) {
+        if modifiers.contains(&m.id()) || member_key(m).is_none_or(|k| key_text(src, k) != name) {
             continue;
         }
         if m.kind() == "method_definition" || METHOD_SIGNATURES.contains(&m.kind()) {
@@ -438,10 +441,16 @@ pub struct ReceiverTypes<'t, 's> {
     src: &'s Source16,
     vars: HashMap<usize, Vec<Node<'t>>>,
     nested_classes: HashSet<String>,
+    /// What the statements of each scope already read declare, by the scope's node.
+    declared: RefCell<HashMap<usize, Rc<Declared<'t>>>>,
     /// Each declarator or parameter with a name it holds of a loaded module's export, which names a
     /// class as an import does.
     pub loaded: LoadedNames,
 }
+
+/// What the statements of one scope declare by each name: the declarators of its `let` and `const`,
+/// and whether a function, a class or another declaration has the name.
+type Declared<'t> = HashMap<String, (Vec<Node<'t>>, bool)>;
 
 /// The module each name of a load comes from, by the declarator or the parameter that binds it.
 #[derive(Default)]
@@ -529,6 +538,7 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             src,
             vars,
             nested_classes,
+            declared: RefCell::default(),
             loaded: LoadedNames::default(),
         }
     }
@@ -555,18 +565,9 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             if VAR_SCOPES.contains(&kind) {
                 bound.extend(self.hoisted(at, name));
             }
-            let blocks: Vec<Node<'t>> = match kind {
-                "switch_body" => named(at),
-                "statement_block" | "class_static_block" | "program" => vec![at],
-                _ => Vec::new(),
-            };
-            for statement in blocks.into_iter().flat_map(named) {
-                let declared = innermost_declaration(statement);
-                if declared.kind() == "lexical_declaration" {
-                    bound.extend(declarators_of(Some(declared), name, src));
-                } else if DECLARATIONS.contains(&declared.kind()) {
-                    other |= field(declared, "name").is_some_and(|n| text(src, n) == name);
-                }
+            if let Some((declarators, declaration)) = self.declared_in(at).get(name) {
+                bound.extend(declarators);
+                other |= declaration;
             }
             other |= match kind {
                 "for_statement" => !declarators_of(field(at, "initializer"), name, src).is_empty(),
@@ -591,6 +592,41 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
             }
         }
         Binder::Free
+    }
+
+    /// What the statements of `scope` declare, read once.
+    fn declared_in(&self, scope: Node<'t>) -> Rc<Declared<'t>> {
+        let blocks: Vec<Node<'t>> = match scope.kind() {
+            "switch_body" => named(scope),
+            "statement_block" | "class_static_block" | "program" => vec![scope],
+            _ => return Rc::default(),
+        };
+        if let Some(known) = self.declared.borrow().get(&scope.id()) {
+            return Rc::clone(known);
+        }
+        let mut found = Declared::new();
+        for statement in blocks.into_iter().flat_map(named) {
+            let declared = innermost_declaration(statement);
+            if declared.kind() == "lexical_declaration" {
+                for declarator in named(declared) {
+                    if declarator.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    for name in pattern_names(self.src, field(declarator, "name")) {
+                        found.entry(name).or_default().0.push(declarator);
+                    }
+                }
+            } else if DECLARATIONS.contains(&declared.kind())
+                && let Some(name) = field(declared, "name")
+            {
+                found.entry(text(self.src, name)).or_default().1 = true;
+            }
+        }
+        let found = Rc::new(found);
+        self.declared
+            .borrow_mut()
+            .insert(scope.id(), Rc::clone(&found));
+        found
     }
 
     /// The default value of the function's parameter the name at `node` is, a plain one that the

@@ -23,7 +23,7 @@ flowchart TD
 
 | Channel | Version | Made by | On GitHub | Install |
 |---|---|---|---|---|
-| dev | `X.Y.Z-dev.<n>.gh<PR>` | a push to `dev` (`dev-release.yml`) | a prerelease tagged `vX.Y.Z-dev.<n>.gh<PR>`, never marked latest | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0-dev.7.gh41/trustmybot-code-graph-0.2.0-dev.7.gh41.tgz` |
+| dev | `X.Y.Z-dev.<n>.gh<PR>`; after an rc of `X.Y.Z`, `X.Y.Z-rc.N.dev.<n>.gh<PR>` | a push to `dev` (`dev-release.yml`) | a prerelease tagged `v<version>`, never marked latest | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0-dev.7.gh41/trustmybot-code-graph-0.2.0-dev.7.gh41.tgz` |
 | rc | `X.Y.Z-rc.N` | a pushed tag `vX.Y.Z-rc.N` (`release.yml`) | a prerelease, never marked latest | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0-rc.1/trustmybot-code-graph-0.2.0-rc.1.tgz` |
 | stable | `X.Y.Z` | a pushed tag `vX.Y.Z` (`release.yml`) | a release, marked latest only when it is the highest version | `npm install -g https://github.com/trustmybot/code-graph/releases/download/v0.2.0/trustmybot-code-graph-0.2.0.tgz` |
 
@@ -86,17 +86,22 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 | Part | Means |
 |---|---|
 | `X.Y.Z` | The version in `package.json`. |
-| `<n>` | The count of first-parent commits on `dev` since the highest stable `vX.Y.Z` tag: one per merged pull request. rc and dev tags do not count. `n` orders builds. |
+| `rc.N` | The highest rc of `X.Y.Z` in the commit's history. Before the first one the version is `X.Y.Z-dev.<n>.gh<PR>`. |
+| `<n>` | The count of first-parent commits on `dev` since the highest stable `vX.Y.Z` tag in the commit's history: one per merged pull request. rc and dev tags do not restart it. When a stable tag set on an earlier commit would count a build lower than the last one of the same `X.Y.Z` or `X.Y.Z-rc.N`, `n` is one more than that build's. `n` orders builds. |
 | `gh<PR>` | The pull request whose merge produced the build, read from the commit subject. It is a label, not an order. |
 
-- **Example.** `0.2.0-dev.7.gh41` is the seventh merge to `dev` since the last stable tag, and pull request 41 produced it. It is valid SemVer and sorts below `0.2.0`. Its prerelease is tagged `v0.2.0-dev.7.gh41`.
+**By SemVer, a dev build sorts above every release in its commit's history and below the next one.** Only tags in that history count, not every tag of the repo.
+
+- **Example 1.** `0.2.0-dev.7.gh41` is the seventh merge to `dev` since the last stable tag, and pull request 41 produced it. No rc of `0.2.0` exists yet. Its prerelease is tagged `v0.2.0-dev.7.gh41`.
+- **Example 2.** `v0.2.0-rc.1` is tagged on that commit, and pull request 42 is merged next. Its build is `0.2.0-rc.1.dev.8.gh42`. The order is `0.2.0-dev.7.gh41`, `0.2.0-rc.1`, `0.2.0-rc.1.dev.8.gh42`, `0.2.0-rc.2`, `0.2.0`.
+- **Edge case.** `v0.2.0` is released and `package.json` still says `0.2.0`, or the history holds any release of a higher version. No build of `0.2.0` could sort above it, so the run fails and releases nothing: `package.json is at 0.2.0 but v0.2.0 is already released: move package.json to the next version`. Do that through a pull request.
 - **Edge case.** A commit subject names no pull request. The build omits `.gh<PR>`.
-- **Edge case.** The workflow's own token creates the dev tag, through `gh release create --target`, and GitHub starts no workflow from an event that token made, so a dev tag starts no `release.yml` run. Were one started, `release-rules.ts channel` would refuse the tag, which is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`; `release-rules.ts` and `dev-version.ts` ignore dev tags everywhere else too.
+- **Edge case.** The workflow's own token creates the dev tag, through `gh release create --target`, and GitHub starts no workflow from an event that token made, so a dev tag starts no `release.yml` run. `release.yml` leaves out tags of both dev forms too, so one pushed by hand starts none either. In a run, `release-rules.ts channel` would refuse the tag, which is neither `vX.Y.Z` nor `vX.Y.Z-rc.N`; `release-rules.ts` and `dev-version.ts` ignore dev tags everywhere else too.
 - **Edge case.** A run for a version whose prerelease already exists fails at `gh release create`: a released version is never replaced.
 
 ## 3. Tags: `vX.Y.Z-rc.N` and `vX.Y.Z`
 
-**`release.yml` runs on every pushed tag. The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had. A tag runs no check: it inherits the result and the packages of the run by hand that passed on its commit. Started by hand, `release.yml` runs every check and build and releases nothing.**
+**`release.yml` runs on every pushed tag but a dev build's (section 2). The tag names the version, without its `v`; package.json is set from it in the job, and nothing reads the version package.json had. A tag runs no check: it inherits the result and the packages of the run by hand that passed on its commit. Started by hand, `release.yml` runs every check and build and releases nothing.**
 
 | Job | Runs on | What it does |
 |---|---|---|
@@ -143,7 +148,7 @@ A crate or a language folder without a row fails `tests/lint`, so add the row wi
 | Job | What it does |
 |---|---|
 | `build` | `build-packages.yml`: one job per target, on the machine the table above names. It installs the Rust toolchain `rust/rust-toolchain.toml` pins and runs `bun scripts/build-package.ts <target>` (the addon, the binary and the script into `npm/<target>`). Where the package is run, it runs the binary's `--help`, then `bun scripts/smoke-package.ts <target>`: the binary indexes a one-file git repo it makes, and Node loads the package's addon and finds a function in that graph. It then uploads `npm/<target>` as an artifact, kept one day for `dev-release.yml` and 90 days for `release.yml`. |
-| `publish` | Needs every `build`, or in `release.yml` the packages of a passed run (section 3). Downloads the six folders into `npm/`, runs `bun scripts/set-version.ts <version>` (the version of the main package, of each `npm/<target>/package.json` and of each optional dependency), checks with `bun scripts/build-package.ts verify` that each folder holds its addon, binary and script, builds `dist/` with `bun scripts/build-package.ts dist`, then makes the assets and the GitHub release (section 3b). |
+| `publish` | Needs every `build`, or in `release.yml` the packages of a passed run (section 3). Downloads the six folders into `npm/`, runs `bun scripts/set-version.ts <version>` (the version of the main package, of each `npm/<target>/package.json` and of each optional dependency, there and in `bun.lock`), checks with `bun scripts/build-package.ts verify` that each folder holds its addon, binary and script, builds `dist/` with `bun scripts/build-package.ts dist`, then makes the assets and the GitHub release (section 3b). |
 
 The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` and the repo's own reusable workflows (`build-packages.yml`, `native-tests.yml`, `windows-tests.yml`) and composite actions (`test-tools`, `cargo-cache`), which the repo's Actions policy allows; Rust is installed with the runner's own `rustup`, and in the Alpine container with Alpine's.
 
@@ -158,7 +163,7 @@ The workflows use only GitHub-owned actions (`actions/*`), `oven-sh/setup-bun` a
 https://github.com/trustmybot/code-graph/releases/download/v<version>/trustmybot-code-graph-<target>-<version>.tgz
 ```
 
-The checked-in `package.json` keeps npm-style versions (`"@trustmybot/code-graph-darwin-arm64": "0.1.0"`); only the release job rewrites it.
+The checked-in `package.json` keeps npm-style versions (`"@trustmybot/code-graph-darwin-arm64": "0.2.0"`); only the release job rewrites it.
 
 The archives install the `code-graph` command without npm or Node. Their names carry no version, so each release's archive of a target is at `https://github.com/trustmybot/code-graph/releases/download/<tag>/code-graph-<target>.tar.gz` (`.zip` for Windows). Each holds one top folder, `code-graph-<target>/`, with every file of the platform package `npm/<target>/`:
 
@@ -171,7 +176,7 @@ code-graph-<target>/
   package.json                the platform package's, at the release's version
 ```
 
-The binary holds no release version, so that one build serves an rc and the stable release. `code-graph --version` reads it from the `package.json` in the binary's own folder, which `scripts/set-version.ts` sets, so the archives hold that file as the npm packages do. Without it, the binary prints its crate's version, marked `(local build)`.
+The binary holds no release version, so that one build serves an rc and the stable release. `code-graph --version` and the binary's MCP server (`serverInfo.version`) read it from the `package.json` in the binary's own folder, which `scripts/set-version.ts` sets, so the archives hold that file as the npm packages do. Without it, the binary prints its crate's version, marked `(local build)`, and its MCP server reports that version without the mark. The package's own server (`createServer`, `serveTools`) runs in the host's process and reports the version of the package's `package.json`.
 
 After `npm pack` writes the seven tarballs into one folder, `bun scripts/release-assets.ts archive <folder>` packs each verified `npm/<target>/` into it with `tar` or `zip`, keeping each file's mode, and `install/install.sh` and `install/install.ps1` are copied in beside them. Then `sha256sum` writes `SHA256SUMS` over the tarballs, the archives and both installers, `bun scripts/release-assets.ts check <version> <folder>` fails unless the folder holds exactly the sixteen assets, and `gh release create` attaches them all.
 
@@ -191,7 +196,7 @@ curl -fsSL https://github.com/trustmybot/code-graph/releases/latest/download/ins
 | Step | What it does |
 |---|---|
 | Target | `uname` picks `darwin-arm64`, `darwin-x64`, `linux-x64-gnu`, `linux-arm64-gnu` or `linux-x64-musl` (musl when `ldd --version` mentions musl or `/etc/alpine-release` exists); any other machine is refused, naming the five. |
-| Tag | `--version X` installs `vX`; `--dev` the newest prerelease the GitHub API lists at `repos/trustmybot/code-graph/releases`; neither, the API's `releases/latest`, which fails naming `--dev` while no stable release exists. |
+| Tag | `--version X` installs `vX`; `--dev` the newest prerelease the GitHub API lists at `repos/trustmybot/code-graph/releases`; neither, the API's `releases/latest`, which fails naming `--dev` when it finds no stable release. |
 | Download | `code-graph-<target>.tar.gz` and `SHA256SUMS` from `<base-url>/<tag>/`, with `curl`, or `wget` when `curl` is missing. |
 | Check | The archive's line in `SHA256SUMS`, with `sha256sum -c` or `shasum -a 256 -c`; a mismatch or a missing line stops it with nothing installed. |
 | Install | Unpacks into `<prefix>/lib/code-graph/<version>/`, replacing that folder whole, points `<prefix>/lib/code-graph/current` at it and links `<prefix>/bin/code-graph` to `current/code-graph`. Earlier version folders stay. |
@@ -210,7 +215,7 @@ irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps
 | Step | What it does |
 |---|---|
 | Target | Only `win32-x64-msvc`: a machine whose processor is not `AMD64` is refused, naming it. |
-| Tag | As `install.sh`: `-Version X`, `-Dev`, or the API's `releases/latest`, which fails naming `-Dev` while no stable release exists. |
+| Tag | As `install.sh`: `-Version X`, `-Dev`, or the API's `releases/latest`, which fails naming `-Dev` when it finds no stable release. |
 | Download | `code-graph-win32-x64-msvc.zip` and `SHA256SUMS` from `<BaseUrl>/<tag>/`; a `file:///` URL is read from disk. |
 | Check | The zip's line in `SHA256SUMS` against `Get-FileHash -Algorithm SHA256`; a mismatch or a missing line stops it with nothing installed. |
 | Install | Unpacks into `<InstallDir>\<version>\`, replacing that folder whole, points the directory junction `<InstallDir>\current` at it and writes `<InstallDir>\bin\code-graph.cmd`, which runs `current\code-graph.exe` with all its arguments. A junction and a cmd shim need no administrator or symbolic-link right. |
@@ -220,7 +225,7 @@ Its options: `-InstallDir DIR` (default `$env:LOCALAPPDATA\code-graph`), `-BaseU
 
 ## 4. Cut an rc, then stable
 
-**There is no rc branch: an rc is the tag `vX.Y.Z-rc.N` on a `dev` commit, and stable is the tag `vX.Y.Z` on a released rc's commit.** Before the first rc of a version, set `package.json`'s `version` to `X.Y.Z` on `dev` through a pull request, so dev builds carry the version being prepared.
+**There is no rc branch: an rc is the tag `vX.Y.Z-rc.N` on a `dev` commit, and stable is the tag `vX.Y.Z` on a released rc's commit.** Before the first rc of a version, run `bun scripts/set-version.ts X.Y.Z` on `dev` and merge the change through a pull request, so dev builds carry the version being prepared. The script sets every file that names the version, `bun.lock` included; nothing is edited by hand. After a stable release, dev builds fail until it names a later version (section 2).
 
 **Before an rc tag, run the release checks by hand on `dev`, wait for them to pass, and tag the commit they ran on, not a later one.** The tag is refused when no run passed on its commit (section 3).
 

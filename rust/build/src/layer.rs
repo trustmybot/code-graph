@@ -19,10 +19,11 @@ use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
 use code_graph_extract::c::family::MAY_COPY;
 use code_graph_extract::contract::{
-    ArgumentPlace, CNameIs, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS, JavaFacts,
-    ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem, UnfinishedPath,
-    WHOLE_READ, labels,
+    ArgumentPlace, CNameIs, Declares, ExtractedEdge, ExtractedExport, HERITAGE, IMPLEMENTS,
+    JavaFacts, ModuleItem, PassedString, PathConstant, RE_EXPORT, RUNS, TYPE_USE, TypeItem,
+    UNKNOWN_PATH, UnfinishedPath, WHOLE_READ, labels,
 };
+use code_graph_extract::java::{CONSTRUCTOR_REFERENCE, IMPLICIT_RUN};
 use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
@@ -185,8 +186,9 @@ fn cached_parse(
     Ok(Some((extraction, error)))
 }
 
-fn parse_extraction(text: &str) -> Result<Extraction, String> {
-    serde_json::from_str(text).map_err(|e| format!("a stored extraction is not readable: {e}"))
+fn parse_extraction(text: &str) -> Result<Extraction, GraphError> {
+    serde_json::from_str(text)
+        .map_err(|e| GraphError::damage(format!("a stored extraction is not readable: {e}")))
 }
 
 fn store_parse(
@@ -769,6 +771,8 @@ fn apply_layer(
     let mut pending: Vec<(&str, usize, &ExtractedEdge)> = Vec::new();
     let mut symbol_rows: Vec<(&str, &Symbol, usize)> = Vec::new();
     let mut exports: HashMap<String, Vec<ExtractedExport>> = HashMap::new();
+    // The names of C++'s classes, each without what it is declared in.
+    let mut cpp_classes: HashSet<&str> = HashSet::new();
     // The files in a programming language, which something can run.
     let mut programs: HashSet<&str> = HashSet::new();
     let mut statements_not_read = 0;
@@ -830,6 +834,9 @@ fn apply_layer(
         for s in &extraction.symbols {
             candidates.extend(candidate_of(file, extraction, s, offset, symbol_rows.len()));
             symbol_rows.push((file, s, offset));
+            if s.makes_objects == Some(1) && plan.lang == Some("cpp") {
+                cpp_classes.insert(s.qualified_name.rsplit('.').next().unwrap_or_default());
+            }
         }
         for edge in &extraction.edges {
             pending.push((file, offset + edge.src, edge));
@@ -1088,6 +1095,9 @@ fn apply_layer(
     // Each value read stored, by its source and target: a symbol has one edge to what it reads,
     // whether by `RATE` or by `conf.RATE`.
     let mut value_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each constructor's run with no call written stored, by its source and target. It is kept beside a
+    // read of the constructor, which does not say that the source runs it.
+    let mut implicit_runs: HashSet<(usize, u64)> = HashSet::new();
     // Each value read in a macro's input stored as a may edge, by its source and candidate.
     let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each value read of a name with several bindings stored as a may edge, by its source and candidate.
@@ -1105,6 +1115,52 @@ fn apply_layer(
         }
         let (plain, answer) = answered(index);
         let edge = plain.as_ref().unwrap_or(edge);
+        // A C++ construction with no call expression is a call where its target is a class. Where it
+        // names another type, or a tool does not find the class, the name is a use of what it means.
+        let use_of_type: ExtractedEdge;
+        let (edge, answer) = match edge.declares {
+            None => (edge, answer),
+            Some(declares) => {
+                let is_class = |dst: usize| symbol_rows[dst].1.makes_objects == Some(1);
+                let proof =
+                    || own_proof(*symbol_index, edge).or_else(|| resolver.resolve(file, edge));
+                let is_call = match (answer, declares) {
+                    (Some(ToolAnswer::Resolved { nodes, .. }), _) => {
+                        nodes.first().is_some_and(|dst| is_class(*dst))
+                    }
+                    (None, Declares::Object | Declares::Initializer) => {
+                        proof().is_some_and(|t| is_class(t.dst as usize))
+                    }
+                    _ => false,
+                };
+                if is_call {
+                    (edge, answer)
+                } else if declares == Declares::Initializer {
+                    continue;
+                } else if proof().is_some() {
+                    use_of_type = ExtractedEdge {
+                        kind: TYPE_USE.to_string(),
+                        call: None,
+                        pos: None,
+                        hint: None,
+                        bound: None,
+                        ..edge.clone()
+                    };
+                    (&use_of_type, None)
+                } else if declares == Declares::Object
+                    && !matches!(
+                        answer,
+                        Some(ToolAnswer::External { .. } | ToolAnswer::Resolved { .. })
+                    )
+                    && cpp_classes.contains(edge.dst_name.as_str())
+                {
+                    // It may be of the class of that name, and nothing proves it.
+                    (edge, answer)
+                } else {
+                    continue;
+                }
+            }
+        };
         let kind = edge.kind.as_str();
         // A name written as a call in a macro's input that its tool answers is no call is dropped.
         if edge.in_macro == Some(1) && answer == Some(&ToolAnswer::NotACall) {
@@ -1207,6 +1263,14 @@ fn apply_layer(
             };
             let unproven = match answer {
                 Some(answer) => matches!(answer, ToolAnswer::Unresolved { .. }),
+                // By name nothing says which constructor runs.
+                None if matches!(
+                    edge.hint.as_deref(),
+                    Some(IMPLICIT_RUN | CONSTRUCTOR_REFERENCE)
+                ) =>
+                {
+                    false
+                }
                 None => {
                     let called = ExtractedEdge {
                         kind: "calls".to_string(),
@@ -1228,8 +1292,13 @@ fn apply_layer(
                 ),
                 ..edge_row(*symbol_index, edge)
             };
+            let stored = if edge.hint.as_deref() == Some(IMPLICIT_RUN) {
+                &mut implicit_runs
+            } else {
+                &mut value_reads
+            };
             for target in targets {
-                if !value_reads.insert((*symbol_index, target.dst)) {
+                if !stored.insert((*symbol_index, target.dst)) {
                     continue;
                 }
                 written += 1;
@@ -1328,8 +1397,11 @@ fn apply_layer(
                         ..edge_row(*symbol_index, edge)
                     },
                 )?;
-            } else if kind == IMPLEMENTS {
-                // That the method is some trait's is known, so it is told apart from one of none.
+            } else if kind == IMPLEMENTS
+                || kind == RUNS && edge.hint.as_deref() == Some(UNKNOWN_PATH)
+            {
+                // That the method is some trait's is known, so it is told apart from one of none; and a
+                // process whose arguments are not known may run a script, which `tests_for` tells.
                 write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
             } else {
                 let may = resolver.possible(file, edge);

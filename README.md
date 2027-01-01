@@ -44,8 +44,8 @@ Windows, in PowerShell:
 irm https://github.com/trustmybot/code-graph/releases/latest/download/install.ps1 | iex
 ```
 
-Both install the newest stable release, and find nothing until `0.1.0` is out. Until then, take a
-release candidate from the [releases page](https://github.com/trustmybot/code-graph/releases):
+Both install the newest stable release. To install another one, such as a release candidate, take its
+version from the [releases page](https://github.com/trustmybot/code-graph/releases):
 
 ```sh
 curl -fsSL https://github.com/trustmybot/code-graph/releases/download/v<version>/install.sh | sh -s -- --version <version>

@@ -439,7 +439,8 @@ describe("a statement's tables, from the parser", () => {
   });
 
   test("a table's name is its last part, and one name is one node", () => {
-    expect(linksFrom("move_out")).toEqual([`move_out writes_data ${TABLE}shelves`]);
+    // The function of src/archive.py writes shelves; db/batches.sql's procedure of the same name writes crates.
+    expect(linksFrom("move_out")).toEqual([`move_out writes_data ${TABLE}crates`, `move_out writes_data ${TABLE}shelves`]);
     expect(linksFrom("countShelves")).toEqual([`countShelves reads_data ${TABLE}shelves`]);
     expect(nodeNames().filter((n) => n === `${TABLE}shelves`)).toHaveLength(1);
   });
@@ -618,15 +619,15 @@ describe("what the parser cannot read", () => {
     expect(linksFrom("db/legacy.sql")).toEqual([]);
     expect(nodeNames().some((n) => /crate_gone|crate_notes|ledger_lines/.test(n))).toBe(false);
     // db/legacy.sql's two, db/not-routines.sql's operator and DO block, and the routines read from
-    // their heads alone: db/mysql.sql's three, db/heads.sql's four, db/oracle.sql's, db/plsql.sql's and
-    // db/batches.sql's two each, and db/distributed.sql's two.
-    expect(stats.notRead.statements).toBe(19);
+    // their heads alone: db/mysql.sql's three, db/heads.sql's four, db/oracle.sql's and db/plsql.sql's two
+    // each, and db/distributed.sql's two.
+    expect(stats.notRead.statements).toBe(17);
   });
 
   test("the answer's freshness says how many statements were not read", async () => {
     const view = await openView(project, store);
     try {
-      expect(view.freshness.statementsNotRead).toBe(19);
+      expect(view.freshness.statementsNotRead).toBe(17);
     } finally {
       view.db.close();
     }
@@ -764,7 +765,7 @@ describe("routines no dialect parses: a node from the statement's head", () => {
       "function:procedure list_pallets @db/batches.sql:5-6 in db/batches.sql []",
       "function:procedure move_out @db/batches.sql:1-3 in db/batches.sql []",
     ]);
-    // The body's statements are not the file's: only the batch after them is.
+    // The body's statements are the procedure's, not the file's: only the batch after them is.
     expect(linksFrom("db/batches.sql")).toEqual([`db/batches.sql writes_data ${TABLE}crate_log`]);
   });
 
@@ -876,5 +877,93 @@ describe("whether a text is separated by GO or `/` lines: worked out from the te
       },
     ]);
     expect(read(`${body}\nGO\n`, false).map(([text]) => text)).toEqual(["CREATE PROCEDURE p AS\n  INSERT INTO bb VALUES(7)", "DELETE FROM cc"]);
+  });
+});
+
+describe("whose each statement is, by the rules of its dialect", () => {
+  /** Each statement's text, what it creates (`kind name`), and the tables that code and the file read and write. */
+  const read = (text: string) =>
+    readSql(text, "").map((s) => {
+      const tables = (refs: readonly { op: string; at: { to: string; name?: string } }[]) => refs.map((r) => `${r.op} ${r.at.name}`);
+      const routines = s.routines ?? [];
+      const code = s.read ? routines.map((r) => `${r.kind} ${r.name}`) : s.head ? [`${s.head.kind} ${s.head.name}`] : [];
+      return { text: text.slice(s.from, s.to), read: s.read, code, of: s.read ? tables(routines.flatMap((r) => r.refs)) : [], file: s.read ? tables(s.refs ?? []) : [] };
+    });
+
+  test("a body of one statement ends at its `;`: a trigger's AS opens no declarations, nor do two words that start a statement", () => {
+    for (const head of ["CREATE TRIGGER tr ON a INSTEAD OF DELETE AS ROLLBACK TRANSACTION", "CREATE TRIGGER tr ON a AFTER DELETE AS REVERT now", "CREATE PROCEDURE p AS COMMIT TRAN", "CREATE PROCEDURE p AS DROP TABLE b"]) {
+      expect(read(`${head};\nDELETE FROM c;\n`).map((s) => [s.text, s.file])).toEqual([[head, []], ["DELETE FROM c", ["write c"]]]);
+    }
+    // Oracle's declarations still hold their `;`.
+    expect(read("CREATE PROCEDURE p IS v NUMBER; BEGIN DELETE FROM b; END;\nDELETE FROM c;").map((s) => s.file)).toEqual([[], ["write c"]]);
+  });
+
+  test("a SQL Server procedure gives its body's tables whatever its parameters and options are written as", () => {
+    for (const header of [
+      "p @a INT",
+      "[dbo].[p] @a INT = 5, @b VARCHAR(10) = 'AS' OUTPUT, @c dbo.Ids READONLY",
+      "p @a AS INT WITH RECOMPILE, EXECUTE AS OWNER",
+      "p (@a DECIMAL(9, 2) = 5, @b INT OUTPUT)",
+      "p WITH RECOMPILE",
+    ]) {
+      const [body, after, ...rest] = read(`CREATE PROC ${header} AS BEGIN UPDATE b SET x = 1; DELETE FROM c; END;\nSELECT * FROM d;`);
+      expect(body).toMatchObject({ read: true, code: ["procedure p"], of: ["write b", "write c"], file: [] });
+      expect(after).toMatchObject({ file: ["read d"] });
+      expect(rest).toEqual([]);
+    }
+    // The last statement of a body may leave out its `;`.
+    for (const header of ["p @a INT", "p"]) expect(read(`CREATE PROC ${header} AS\nSELECT * FROM b\nGO\n`)).toMatchObject([{ read: true, of: ["read b"] }]);
+    // A body no dialect parses is still read from its head alone.
+    expect(read("CREATE PROC p @a INT AS BEGIN ((( END;")).toMatchObject([{ read: false, code: ["procedure p"] }]);
+  });
+
+  test("a SQL Server body with no BEGIN and no GO line ends at its first `;`: whose the rest is, the file does not say", () => {
+    expect(read("CREATE PROC p @a INT AS UPDATE b SET x = @a; DELETE FROM c;")).toMatchObject([
+      { of: ["write b"], file: [] },
+      { of: [], file: ["write c"] },
+    ]);
+  });
+
+  test("MySQL's DELIMITER: each delimiter ends a statement, the `;` of a body do not, and the command is no statement", () => {
+    for (const [name, end] of [["$$", "$$"], ["//", " //"], [";;", ";;"], ["|", "\n|"]] as const) {
+      const text = [
+        `DELIMITER ${name}`,
+        `CREATE TRIGGER tr BEFORE INSERT ON a FOR EACH ROW BEGIN INSERT INTO b (n) VALUES ('é ${name}'); DELETE FROM c; END${end}`,
+        `-- a comment with ${name}`,
+        `CREATE PROCEDURE p() BEGIN DELETE FROM b; END${end}`,
+        "delimiter ;",
+        "DELETE FROM d;",
+        "",
+      ].join("\n");
+      expect(read(text)).toMatchObject([
+        { text: `CREATE TRIGGER tr BEFORE INSERT ON a FOR EACH ROW BEGIN INSERT INTO b (n) VALUES ('é ${name}'); DELETE FROM c; END`, code: ["trigger tr"], of: ["write b", "write c"] },
+        { text: "CREATE PROCEDURE p() BEGIN DELETE FROM b; END", code: ["procedure p"] },
+        { text: "DELETE FROM d", file: ["write d"] },
+      ]);
+    }
+  });
+
+  test("a line that starts with the word delimiter inside a statement is no command", () => {
+    expect(read("CREATE TABLE a (\n  id INT,\n  delimiter CHAR(1)\n);\nDELETE FROM b;").map((s) => s.file)).toEqual([["write a"], ["write b"]]);
+  });
+
+  test("PostgreSQL's CREATE CONSTRAINT TRIGGER is a trigger, from its head when no dialect parses it", () => {
+    const head = "CREATE CONSTRAINT TRIGGER tr AFTER INSERT OR UPDATE OF n ON s.a FROM b NOT DEFERRABLE FOR EACH ROW WHEN (NEW.n IS DISTINCT FROM OLD.n) EXECUTE PROCEDURE f('a', 1)";
+    expect(read(`${head};\nDELETE FROM c;`)).toMatchObject([
+      { text: head, read: false, code: ["trigger tr"] },
+      { file: ["write c"] },
+    ]);
+    expect(read("CREATE TABLE a (id INT, CONSTRAINT trigger_id UNIQUE (id));")).toMatchObject([{ read: true, code: [] }]);
+  });
+
+  test("a long line is read in time in line with its length: each statement on it is where it says", () => {
+    const n = 4000;
+    const statements = Array.from({ length: n }, (_, i) => `INSERT INTO t (a, b) VALUES (${i}, 'é');`);
+    const text = statements.join(" ");
+    // In the square of the tokens this line took over 40 s; now it takes about one.
+    const started = performance.now();
+    const spans = readSql(text, "").map((s) => `${text.slice(s.from, s.to)};`);
+    expect(spans).toEqual(statements);
+    expect(performance.now() - started).toBeLessThan(20_000);
   });
 });

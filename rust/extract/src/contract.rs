@@ -23,8 +23,8 @@ pub const LOADED: &str = "loaded";
 /// The same, of a name a variable of the file itself holds, `local`: when the module gives no
 /// definition of the repo, the name is that variable.
 pub const LOADED_VARIABLE: &str = "loaded-variable";
-/// The hint of an `imports` edge whose module's path cannot be known from the file; its `dst_name`
-/// is the path's text. No package name or relative path is spelled so.
+/// The hint of an `imports` edge whose module's path cannot be known from the file, and of a `runs` edge
+/// whose process gets arguments that cannot; its `dst_name` is the text of the path or the arguments. No package name or relative path is spelled so.
 pub const UNKNOWN_PATH: &str = "<unknown path>";
 /// The kind of an edge to a script something runs in a process of its own. With a `hint`, the path
 /// of the script from the file's folder, it is made only when that file is a program of the repo;
@@ -309,6 +309,10 @@ pub struct ExtractedEdge {
     /// where it is written (`c`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub c: Option<Box<CUse>>,
+    /// On a `calls` edge of C++ that no call expression writes: what the syntax says of it. It is a
+    /// call only where its target is a class of the repo.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub declares: Option<Declares>,
     /// 1 on an `imports` or a `re_exports` edge whose statement says it takes a type alone and loads
     /// no code (`typeOnly`): `import type` in TypeScript, an import under `if TYPE_CHECKING:` in
     /// Python. It is read from the syntax, never from how the name is used.
@@ -323,6 +327,19 @@ pub struct ExtractedEdge {
     /// (`passed`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub passed: Option<Box<PassedString>>,
+}
+
+/// What the syntax says of a C++ construction with no call expression (rust/extract/src/cpp/constructions.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Declares {
+    /// An object of the type it names: `T x(3);`, `T x;`, `T{3}`. Where that is no class, it is a use of the type.
+    Object,
+    /// The same, or none: `T x(y);` is a function where `y` is a type, and in `T x(f());` the result
+    /// of `f` may be the object itself. Only a tool tells.
+    Maybe,
+    /// A constructor's initializer, `x(3)`, which writes no type.
+    Initializer,
 }
 
 /// What a name written in a Java file is by where it stands (JLS 6.5.1), which says what else of

@@ -19,7 +19,7 @@ import type { Hit, lookupSymbol, MapResult, NearName, ScopeResult } from "../typ
 import type { statsLines, statsOf } from "../types.ts";
 import type { Area, Concept } from "../types.ts";
 import type * as format from "../types.ts";
-import { ADDON_ENV, TOOL_ANSWER_CAP } from "./constants.ts";
+import { ADDON_ENV, SERVER_VERSION, TOOL_ANSWER_CAP } from "./constants.ts";
 import { AddonMissingError } from "./errors.ts";
 import type { notReadLines, notReadSummary } from "../types.ts";
 import { platformPackage, platformTarget, type PlatformTarget } from "./platform.ts";
@@ -859,12 +859,12 @@ export function languageNamedNative(name: string): { name: string; linguist: str
 
 /** The addon's exports for the MCP library and the reads of this section, their answers JSON text or plain objects. */
 type McpAddon = {
-  openGraphSession(repo: string, source?: { db?: string; layer?: string }): NativeGraphSession;
+  openGraphSession(repo: string, source?: { db?: string; layer?: string }, version?: string): NativeGraphSession;
   graphSessionListTools(session: NativeGraphSession): string;
   graphSessionCall(session: NativeGraphSession, name: string, args?: string, freshness?: boolean): string;
   graphSessionHandle(session: NativeGraphSession, line: string): string | null;
   toolsJson(): string;
-  serveStdio(repo: string): Promise<void>;
+  serveStdio(repo: string, version?: string): Promise<void>;
   unresolvedCallsOf(db: GraphArg, layer: string): import("../types.ts").UnresolvedCallCount[];
   callerFilesOf(db: GraphArg, layer: string, ids: number[], excluded: string[]): [number, import("../types.ts").CallerFile[]][];
   symbolCard(db: GraphArg, layer: string, row: string): import("../types.ts").SymbolCard;
@@ -892,6 +892,23 @@ type JSONRPCMessage = Parameters<Transport["send"]>[0];
 type GraphSource = import("../types.ts").GraphSource;
 type CallOptions = import("../types.ts").CallOptions;
 
+/** The name bun:sqlite gives a database in memory. */
+const IN_MEMORY = ":memory:";
+
+/**
+ * The file of the graph database a host gave, which the session answers from: a path as it is, an
+ * open database by the file it says it has, `filename` in bun:sqlite and `location()` in node:sqlite.
+ * One that names no file is refused, as the session would answer from another graph; undefined, no
+ * database given, stays undefined.
+ */
+function databaseFileOf(db: unknown): string | undefined {
+  if (db === undefined) return undefined;
+  const open = Object(db) as { filename?: unknown; location?: unknown };
+  const file = typeof db === "string" ? db : typeof open.filename === "string" ? open.filename : typeof open.location === "function" ? open.location() : undefined;
+  if (typeof file === "string" && file !== "" && file !== IN_MEMORY) return file;
+  throw new TypeError("the graph database given names no file, so the session cannot answer from it: give the path of a graph file, or a bun:sqlite or node:sqlite database open on one, not one in memory or a temporary one");
+}
+
 /**
  * `GraphSession` of src/mcp/server.ts in Rust: the tools of one repo, from its own graph at the
  * checkout's layer or `base`, chosen on each call, unless `source` names another graph database (open, or by path) and the layer to answer from. The
@@ -904,8 +921,7 @@ export class GraphSessionNative {
     readonly repo: string,
     readonly source: GraphSource = {},
   ) {
-    const db = source.db === undefined ? undefined : typeof source.db === "string" ? source.db : source.db.filename;
-    this.session = mcpAddon().openGraphSession(repo, { db, layer: source.layer });
+    this.session = mcpAddon().openGraphSession(repo, { db: databaseFileOf(source.db), layer: source.layer }, SERVER_VERSION);
   }
 
   /** The tools to list now, ordered by group, as `GraphSession.listTools` lists them. */
@@ -966,7 +982,7 @@ export function createServerNative(repo: string): NativeServer {
 
 /** `serveTools(repo, transport)` in Rust: serves the repo's tools on `transport`, on stdin and stdout from Rust unless given, until it closes. */
 export async function serveToolsNative(repo: string, transport?: Transport): Promise<void> {
-  if (transport === undefined) return mcpAddon().serveStdio(repo);
+  if (transport === undefined) return mcpAddon().serveStdio(repo, SERVER_VERSION);
   const server = createServerNative(repo);
   const closed = new Promise<void>((resolve) => {
     server.onclose = resolve;

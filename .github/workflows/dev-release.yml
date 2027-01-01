@@ -1,13 +1,13 @@
 name: dev release
 
-# Ships every push to dev as a GitHub prerelease of this repo, tagged v<X.Y.Z-dev.<n>[.gh<PR>]>
-# on the pushed commit and never marked latest, holding the `npm pack` tarballs of the six platform
+# Ships every push to dev as a GitHub prerelease of this repo, tagged v<dev version>
+# (scripts/dev-version.ts) on the pushed commit and never marked latest, holding the `npm pack` tarballs of the six platform
 # packages and of the main package, an archive of each platform package, install.sh, install.ps1, and SHA256SUMS
 # over them (docs/RELEASE.md). Nothing goes
 # to npm, so no npm account or token is needed. The run only builds and releases: a pull request's
 # own checks gate dev, and the whole suite runs in release.yml, started by hand before an rc tag.
 # The workflow's own token creates the tag through `gh release create --target`, and GitHub starts no
-# workflow from an event that token made, so the dev tag starts no release.yml run. Ported from
+# workflow from an event that token made, so the dev tag starts no release.yml run, and release.yml leaves dev tags out. Ported from
 # trustmybot/tmb's dev-release.yml.
 
 on:
@@ -42,12 +42,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # tags and full history to count commits since the last stable tag
+          fetch-depth: 0 # every tag and the full history: the version comes from the releases in it
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.4"
       - run: bun install --frozen-lockfile
-      # package.json's version is the dev version's base; the released one carries the dev suffix.
+      # package.json's version is the dev version's base; the released one carries the dev suffix. Fails
+      # when that version, or a later one, is already released.
       - id: version
         run: |
           version=$(bun scripts/dev-version.ts)

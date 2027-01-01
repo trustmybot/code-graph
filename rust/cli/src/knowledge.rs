@@ -12,7 +12,7 @@ use code_graph_knowledge::transfer::{
     ImportAnswer, Imported, Knowledge, declares_nothing, export_knowledge, import_knowledge,
     parse_knowledge, refusal_in_new_graph,
 };
-use code_graph_read::{Graph, GraphError, js_json};
+use code_graph_read::{GRAPH_SCHEMA_VERSION, Graph, GraphError, js_json};
 use code_graph_tools::ProcessEnv;
 use rusqlite::TransactionBehavior;
 use serde::Serialize;
@@ -80,9 +80,9 @@ fn export(values: &Parsed, here: &Here) -> Result<Out, Fail> {
             "{out} was left as it is: the graph of {top} declares no area, concept or database, so an export would replace that file with one that holds nothing; name another file, or remove that one first"
         )));
     }
-    replace_file(path, &text).map_err(|error| {
+    replace_file(path, &text).map_err(|reason| {
         Fail::Failure(format!(
-            "could not write {out}, which is left as it was: {error}"
+            "could not write {out}, which is left as it was: {reason}"
         ))
     })?;
     Ok(vec![if values.flag("json") {
@@ -97,7 +97,10 @@ fn exported(file: &str, top: &str, name_repo: bool) -> Result<(String, bool), Fa
     let failure =
         |error: rusqlite::Error| Fail::from(GraphError::of(format!("{file}: {error}"), &error));
     let mut graph = Graph::open(file)?;
-    repo::refuse_other_schema(&mut graph, file, top, "HEAD", name_repo)?;
+    // An older graph is exported as it is: `index` could not upgrade a damaged one first.
+    if !(1..=GRAPH_SCHEMA_VERSION).contains(&graph.schema_version()) {
+        repo::refuse_other_schema(&mut graph, file, top, "HEAD", name_repo)?;
+    }
     graph.begin_reading()?;
     let db = graph.connection();
     let text = export_knowledge(db).map_err(failure)?;
@@ -188,37 +191,55 @@ fn same_file(a: &Path, b: &Path) -> bool {
 
 /// Writes `text` to `path` whole or not at all: to a new file beside it, which then takes its name,
 /// so any failure leaves the file there with its old bytes. A symlink is followed and stays, and the
-/// file keeps its permissions. A pipe, a device or an open file descriptor is written as it is.
-fn replace_file(path: &Path, text: &str) -> io::Result<()> {
+/// file keeps its permissions. A pipe, a device or an open file descriptor is written as it is. The
+/// error is why it was not written: a file that could be written in its place, in a folder that takes no
+/// new file or mounted by itself, is still refused, as a write cut short would leave neither text.
+fn replace_file(path: &Path, text: &str) -> Result<(), String> {
+    let plain = |error: io::Error| error.to_string();
     let there = match fs::metadata(path) {
         Ok(there) if !there.is_file() || descriptor(path).is_some() => {
             // Added to the end: a descriptor may lead to a file that holds an earlier command's output,
             // which Linux opens anew, at its start.
             return OpenOptions::new()
                 .append(true)
-                .open(path)?
-                .write_all(text.as_bytes());
+                .open(path)
+                .and_then(|mut file| file.write_all(text.as_bytes()))
+                .map_err(plain);
         }
         Ok(there) => {
             // A file its owner made read-only is refused, as a write to it would be.
-            OpenOptions::new().write(true).open(path)?;
+            OpenOptions::new().write(true).open(path).map_err(plain)?;
             Some(there)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error),
+        Err(error) => return Err(plain(error)),
     };
     let target = link_target(path);
+    let folder = target.parent().unwrap_or(Path::new("/")).display();
+    let instead =
+        "name a file in another folder, or leave out --out and send the output to the file";
     // A process id alone comes back once its process has ended.
     let started = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_nanos());
     let run = format!("{}-{started}", std::process::id());
-    let (mut new, beside) = new_file_beside(&target, there.is_some(), &run)?;
+    let (mut new, beside) = new_file_beside(&target, there.is_some(), &run).map_err(|error| {
+        format!(
+            "an export is first written to a new file beside it, and the folder {folder} takes none ({error}); {instead}"
+        )
+    })?;
     let written = fill(&mut new, text, there.as_ref());
     // Closed before it is renamed, which Windows needs.
     drop(new);
     written
-        .and_then(|()| fs::rename(&beside, &target))
+        .map_err(plain)
+        .and_then(|()| {
+            fs::rename(&beside, &target).map_err(|error| {
+                format!(
+                    "a new file could not take its name, as when it is mounted by itself ({error}); {instead}"
+                )
+            })
+        })
         .inspect_err(|_| {
             let _ = fs::remove_file(&beside);
         })

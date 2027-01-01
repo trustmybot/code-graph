@@ -34,9 +34,9 @@ export type Answer =
   | { kind: "unknown" };
 
 /**
- * Where a use of a name is in a file: its line, and for a call its position, the offset where the
- * name it calls is written, else where the call starts (CODE_GRAPH.md, "Name-based and type-based resolution").
- * A use that is no call has no position.
+ * Where a use of a name is in a file: its line and its position. A call's position is the offset where
+ * the name it calls is written, else where the call starts (CODE_GRAPH.md, "Name-based and type-based resolution").
+ * A `references` or `instantiates` use has the offset of its name; any other use that is no call has none.
  */
 export type Place = { line: number; pos: number | null };
 

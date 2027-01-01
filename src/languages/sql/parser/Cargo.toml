@@ -1,5 +1,5 @@
 # The tables an SQL statement reads and writes, from sqlparser-rs (CODE_GRAPH.md, "Data sources").
-# Built to WebAssembly by scripts/build-sql-parser.sh at the versions pinned here and in
+# Built to WebAssembly by scripts/build-sql-parser.ts at the versions pinned here and in
 # rust-toolchain.toml; code-graph carries the built file, sql-tables.wasm, beside this folder.
 [package]
 name = "sql-tables"

@@ -606,7 +606,11 @@ function startsOnPush(workflow: Workflow, kind: "branches" | "tags", name: strin
   if (!("push" in workflow.on)) return false;
   const filter = (workflow.on.push ?? {}) as { branches?: string[]; tags?: string[] };
   if (!filter.branches && !filter.tags) return true;
-  return (filter[kind] ?? []).some((pattern) => new Bun.Glob(pattern).match(name));
+  // GitHub reads the patterns in order: one with `!` takes out what an earlier one let in.
+  return (filter[kind] ?? []).reduce((starts, pattern) => {
+    const without = pattern.startsWith("!");
+    return new Bun.Glob(without ? pattern.slice(1) : pattern).match(name) ? !without : starts;
+  }, false);
 }
 
 /** Every job an event starts, over all the workflows. */
@@ -943,6 +947,8 @@ describe("dev-release.yml", () => {
   test("releases the dev version from scripts/dev-version.ts", () => {
     const job = dev.jobs.publish!;
     expect(runs(job).some((command) => command.includes("bun scripts/dev-version.ts"))).toBe(true);
+    // The version is read from the tags in the commit's history.
+    expect(job.steps.find((step) => step.uses?.startsWith("actions/checkout@"))!.with).toEqual({ "fetch-depth": 0 });
     expect(stepContaining(job, "bun scripts/dev-version.ts")).toBeLessThan(stepRunning(job, 'bun scripts/set-version.ts "$VERSION"'));
     expect(text("dev-release.yml")).toContain("VERSION: ${{ steps.version.outputs.version }}");
   });
@@ -968,8 +974,10 @@ describe("release.yml", () => {
   const release = parse("release.yml");
   const raw = text("release.yml");
 
-  test("runs on every pushed tag, so a tag of another shape fails, by hand without inputs, and on nothing else", () => {
-    expect(release.on).toEqual({ push: { tags: ["**"] }, workflow_dispatch: null });
+  test("runs on every pushed tag but a dev build's, so a tag of another shape fails, by hand without inputs, and on nothing else", () => {
+    expect(release.on).toEqual({ push: { tags: ["**", "!v*-dev.*", "!v*-rc.*.dev.*"] }, workflow_dispatch: null });
+    for (const tag of ["v1.0.0", "v1.0.0-rc.1", "v1.0.0-rc.10", "v1.0", "release-1", "dev"]) expect(startsOnPush(release, "tags", tag), tag).toBe(true);
+    for (const tag of ["v0.1.0-dev.8", "v0.1.0-dev.8.gh44", "v0.1.0-rc.2.dev.60", "v0.1.0-rc.2.dev.60.gh217"]) expect(startsOnPush(release, "tags", tag), tag).toBe(false);
     expect(runs(release.jobs.version!)[0]).toBe('bun scripts/release-rules.ts channel "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"');
   });
 

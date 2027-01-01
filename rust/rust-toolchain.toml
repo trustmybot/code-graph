@@ -1,4 +1,5 @@
-# The toolchain of the Rust core; the SQL parser in src/languages/sql/parser keeps its own pin.
+# The toolchain of the Rust core. src/languages/sql/parser/rust-toolchain.toml pins the same version,
+# with the wasm target; tests/lint/sql-parser.test.ts compares them.
 [toolchain]
 channel = "1.100.1"
 components = ["clippy", "rustfmt"]

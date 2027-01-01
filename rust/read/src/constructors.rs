@@ -2,18 +2,25 @@
 //! and callees tie the two here: a constructor is run by what constructs its class, or a class below
 //! it with no constructor of its own. A use of the class as a type and an `extends` clause construct
 //! nothing. In Python the graph links a construction to the `__init__` it is proven to run, so
-//! nothing is added there.
-use crate::card::{TYPE_KIND, json_ids};
+//! nothing is added there. In any other language too, a construction the graph links to a constructor
+//! runs that one alone, and none of the class's others.
+use crate::card::{TYPE_KIND, TYPE_USE_EDGE, json_ids};
 use crate::dead_code::{IN_SCRIPT, extends_class};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
 /// The rule of a possible call into one constructor of a class with several.
 pub(crate) const SEVERAL_CONSTRUCTORS: &str = "several-constructors";
-/// Whether the edge `e` into a class constructs it, or is a constructor's call of its parent's: an
-/// `extends` clause and a use as a type have no call state, and a read of the class is no call.
+/// Whether the edge `e` into a class constructs it, or is a constructor's call of its parent's, and
+/// the graph does not say which constructor that runs: an `extends` clause and a use as a type have no
+/// call state, and a read of the class is no call. Where the language's tool names the constructor, the
+/// call has a further edge to it.
 pub(crate) const CONSTRUCTION: &str =
-    "e.kind IN ('calls', 'instantiates') AND e.call_state = 'resolved'";
+    "e.kind IN ('calls', 'instantiates') AND e.call_state = 'resolved' AND NOT EXISTS (
+      SELECT 1 FROM edges n JOIN symbols c ON c.id = n.dst_id WHERE n.src_id = e.src_id AND n.pos = e.pos AND n.kind = e.kind AND c.constructs = 1)";
+/// The hint of an edge to a constructor that runs with no call written: `IMPLICIT_RUN` in
+/// rust/extract/src/java/mod.rs.
+const IMPLICIT_RUN: &str = "<implicit>";
 /// Whether the may edge `e` into a class may construct it.
 pub(crate) const MAY_CONSTRUCTION: &str = "e.kind IN ('calls', 'instantiates')";
 /// Whether the edge `e` constructs by one argument that may be an object of the class, which C++
@@ -150,6 +157,77 @@ fn is_canonical(constructor: &str, record: &str) -> bool {
     !constructor.contains('(') || own.is_some() && own == parameters(record)
 }
 
+/// The constructor of a class above that the graph says each class of `classes` with none of its own runs.
+fn runs_named(db: &Connection, classes: &[i64]) -> rusqlite::Result<HashMap<i64, i64>> {
+    let named = pairs(
+        db,
+        &format!(
+            "SELECT e.src_id, e.dst_id FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols c ON c.id = e.dst_id
+            WHERE e.src_id IN (SELECT value FROM json_each(?)) AND e.hint = '{IMPLICIT_RUN}' AND s.kind = '{TYPE_KIND}' AND c.constructs = 1 AND c.parent_id IS NOT s.id"
+        ),
+        classes,
+    )?;
+    Ok(named.into_iter().collect())
+}
+
+/// Those of `constructors`, each with its class, that are used on their own and not with their class:
+/// its overloads, where the graph names the constructor of every construction of the class. One that no
+/// edge reaches is then run by nothing the graph knows of. An unresolved construction, `this(…)` or
+/// `super(…)` may run any.
+pub(crate) fn used_alone(
+    db: &Connection,
+    layer: &str,
+    constructors: &HashMap<i64, i64>,
+) -> rusqlite::Result<HashSet<i64>> {
+    let mut of: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (constructor, class) in constructors {
+        of.entry(*class).or_default().push(*constructor);
+    }
+    of.retain(|_, own| own.len() > 1);
+    let overloads: Vec<i64> = of.values().flatten().copied().collect();
+    let named: HashSet<i64> = pairs(
+        db,
+        &format!(
+            "SELECT DISTINCT s.parent_id, 0 FROM edges e JOIN symbols s ON s.id = e.dst_id
+            WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND NOT {LINKED_BY_THE_GRAPH}"
+        ),
+        &overloads,
+    )?
+    .into_iter()
+    .map(|(class, _)| class)
+    .collect();
+    of.retain(|class, _| named.contains(class));
+    let classes: Vec<i64> = of.keys().copied().collect();
+    let may_run: Vec<(i64, i64)> = pairs(
+        db,
+        &format!(
+            "SELECT e.dst_id, 0 FROM edges e WHERE e.dst_id IN (SELECT value FROM json_each(?1)) AND {CONSTRUCTION}
+            UNION SELECT e.dst_id, 0 FROM may_edges e WHERE e.dst_id IN (SELECT value FROM json_each(?1)) AND {MAY_CONSTRUCTION}"
+        ),
+        &classes,
+    )?;
+    for (class, _) in may_run {
+        of.remove(&class);
+    }
+    let mut unproven = db.prepare_cached(&format!(
+        "SELECT k.id FROM symbols k WHERE k.id IN (SELECT value FROM json_each(?1)) AND (
+          EXISTS (SELECT 1 FROM edges e JOIN symbols c ON c.parent_id = k.id AND c.constructs = 1
+            WHERE e.layer = ?2 AND e.dst_name = c.name AND e.dst_id IS NULL AND (e.call_state = 'unresolved' OR e.kind = 'references'))
+          OR EXISTS (SELECT 1 FROM edges e JOIN symbols c ON c.id = e.src_id WHERE c.parent_id = k.id AND c.constructs = 1
+            AND e.dst_name = 'this' AND e.call_state = 'unresolved')
+          OR EXISTS (SELECT 1 FROM edges h JOIN symbols c ON c.parent_id = h.src_id AND c.constructs = 1 JOIN edges e ON e.src_id = c.id
+            WHERE h.dst_id = k.id AND h.kind = '{TYPE_USE_EDGE}' AND e.dst_name = 'super' AND e.call_state = 'unresolved'))"
+    ))?;
+    let ids: Vec<i64> = of.keys().copied().collect();
+    let doubtful: Vec<i64> = unproven
+        .query_map((json_ids(&ids), layer), |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for class in doubtful {
+        of.remove(&class);
+    }
+    Ok(of.into_values().flatten().collect())
+}
+
 /// The constructors of each class of `classes` that has one, leaving out one C++ deletes, which
 /// nothing runs.
 fn own_constructors(db: &Connection, classes: &[i64]) -> rusqlite::Result<Constructors> {
@@ -276,12 +354,15 @@ pub(crate) fn run_by(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
     let mut constructed: HashMap<i64, Vec<i64>> = roots.iter().map(|id| (*id, vec![*id])).collect();
     let mut seen: HashSet<(i64, i64)> = roots.iter().map(|id| (*id, *id)).collect();
     let mut level: HashMap<i64, Vec<i64>> = constructed.clone();
+    // The constructor of a root that a class below is known to run, by the root and the class.
+    let mut known: HashMap<(i64, i64), i64> = HashMap::new();
     while !level.is_empty() {
         let above: Vec<i64> = level.keys().copied().collect();
         let clauses = extends(db, "dst_id", &above)?;
         let below: Vec<i64> = clauses.iter().map(|(below, _)| *below).collect();
         let with_own = own_constructors(db, &below)?;
         copy_declared.extend(&with_own.copy_declared);
+        let named = runs_named(db, &below)?;
         let mut next: HashMap<i64, Vec<i64>> = HashMap::new();
         for (below, above) in clauses {
             if with_own.of.contains_key(&below) {
@@ -289,6 +370,14 @@ pub(crate) fn run_by(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
             }
             for &root in &level[&above] {
                 if seen.insert((root, below)) {
+                    let runs = if above == root {
+                        named.get(&below)
+                    } else {
+                        known.get(&(root, above))
+                    };
+                    if let Some(runs) = runs.copied() {
+                        known.insert((root, below), runs);
+                    }
                     constructed.entry(root).or_default().push(below);
                     next.entry(below).or_default().push(root);
                 }
@@ -304,13 +393,19 @@ pub(crate) fn run_by(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
         let Some(own) = own.get(root).filter(|own| own.ids.contains(&constructor)) else {
             continue;
         };
-        runs.extend(constructed[root].iter().map(|&class| Run {
-            constructor,
-            class,
-            of: own.count,
-            copied: !copy_declared.contains(&class),
-            all_known: own.all_known,
-        }));
+        for &class in &constructed[root] {
+            let named = known.get(&(*root, class)).filter(|c| own.ids.contains(c));
+            if named.is_some_and(|named| *named != constructor) {
+                continue;
+            }
+            runs.push(Run {
+                constructor,
+                class,
+                of: named.map_or(own.count, |_| 1),
+                copied: !copy_declared.contains(&class),
+                all_known: own.all_known,
+            });
+        }
     }
     Ok(runs)
 }
@@ -332,6 +427,8 @@ pub(crate) fn run_in(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
     let mut seen: HashSet<(i64, i64)> = classes.iter().map(|id| (*id, *id)).collect();
     // Each class looked at, with the classes constructed that reach it.
     let mut level: HashMap<i64, Vec<i64>> = classes.iter().map(|id| (*id, vec![*id])).collect();
+    // The constructor that each class constructed is known to run of the class it has reached.
+    let mut known: HashMap<i64, i64> = HashMap::new();
     while !level.is_empty() {
         let at: Vec<i64> = level.keys().copied().collect();
         let found = own_constructors(db, &at)?;
@@ -339,10 +436,12 @@ pub(crate) fn run_in(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
         let own = found.of;
         for (holder, own) in &own {
             for &class in &level[holder] {
-                runs.extend(own.ids.iter().map(|&constructor| Run {
+                let named = known.get(&class).filter(|c| own.ids.contains(c));
+                let run = own.ids.iter().filter(|c| named.is_none_or(|n| n == *c));
+                runs.extend(run.map(|&constructor| Run {
                     constructor,
                     class,
-                    of: own.count,
+                    of: named.map_or(own.count, |_| 1),
                     // Each class is looked at itself first, before any above it.
                     copied: !copy_declared.contains(&class),
                     all_known: own.all_known,
@@ -351,8 +450,12 @@ pub(crate) fn run_in(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<Run>>
         }
         let without: Vec<i64> = at.into_iter().filter(|id| !own.contains_key(id)).collect();
         let mut next: HashMap<i64, Vec<i64>> = HashMap::new();
+        let named = runs_named(db, &without)?;
         for (below, above) in extends(db, "src_id", &without)? {
             for &class in &level[&below] {
+                if let Some(runs) = named.get(&below) {
+                    known.insert(class, *runs);
+                }
                 if seen.insert((class, above)) {
                     next.entry(above).or_default().push(class);
                 }
@@ -393,7 +496,7 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE files (layer TEXT, path TEXT, lang TEXT);
             CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT, name TEXT, signature TEXT, parent_id INTEGER, makes_objects INTEGER, constructs INTEGER);
-            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, hint TEXT, call_state TEXT);",
+            CREATE TABLE edges (src_id INTEGER, dst_id INTEGER, kind TEXT, hint TEXT, call_state TEXT, pos INTEGER);",
         )
         .unwrap();
         let path = format!("a.{lang}");
@@ -425,7 +528,7 @@ mod tests {
         }
         for edge in edges {
             db.execute(
-                "INSERT INTO edges VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO edges VALUES (?, ?, ?, ?, ?, NULL)",
                 rusqlite::params![edge.from, edge.to, edge.kind, edge.hint, edge.call_state],
             )
             .unwrap();
@@ -559,6 +662,35 @@ mod tests {
         );
         assert_eq!(sorted(run_by(&db, &[2]).unwrap()), [(2, 1, 2), (2, 4, 2)]);
         assert_eq!(run_in(&db, &[4]).unwrap(), [run(2, 4, 2), run(3, 4, 2)]);
+    }
+
+    #[test]
+    fn a_class_known_to_run_one_of_several_constructors_runs_that_one_alone() {
+        // 5 extends 4, which extends 1 and has no constructor, and is known to run 3.
+        let run_with_none = Edge {
+            from: 4,
+            to: 3,
+            kind: "references",
+            hint: Some(super::IMPLICIT_RUN),
+            call_state: None,
+        };
+        let db = graph(
+            "java",
+            &[
+                (1, "A", None, "class A"),
+                (2, "A.A", Some(1), "A(int n)"),
+                (3, "A.A", Some(1), "A()"),
+                (4, "B", None, "class B extends A"),
+                (5, "C", None, "class C extends B"),
+            ],
+            &[heritage(4, 1), heritage(5, 4), run_with_none],
+        );
+        assert_eq!(sorted(run_by(&db, &[2]).unwrap()), [(2, 1, 2)]);
+        assert_eq!(
+            sorted(run_by(&db, &[3]).unwrap()),
+            [(3, 1, 2), (3, 4, 1), (3, 5, 1)]
+        );
+        assert_eq!(run_in(&db, &[5]).unwrap(), [run(3, 5, 1)]);
     }
 
     #[test]

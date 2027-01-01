@@ -181,8 +181,8 @@ code-graph knowledge export --out ~/backups/shop.json   # without --out, to stan
 
 Keep the file outside the repo, as code-graph itself puts nothing in a repo's history.
 
-**When `graph.db` is damaged**, `index` and `knowledge import` stop with an error that names the file
-and prints these steps. Do them in this order, and keep the damaged file, as it may hold the only copy:
+**When `graph.db` is damaged**, any command or MCP tool that stops on the damage gives an error that
+names the file and prints these steps. Do them in this order, and keep the damaged file, as it may hold the only copy:
 
 ```sh
 code-graph knowledge export --out ~/backups/saved.json   # works when the damage is elsewhere in the file

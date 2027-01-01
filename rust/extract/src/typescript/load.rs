@@ -2,7 +2,7 @@
 //! path of each when the file itself gives it or names the constants of other files it is made of
 //! (paths.rs), and the names the file takes from the module. The same reading of paths serves the
 //! files it runs and reads (files.rs).
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -17,7 +17,7 @@ use crate::js::{clip, one_line};
 use crate::tree16::{Source16, children, descendants_of_type};
 
 /// The longest the text of a path that cannot be known is kept.
-const UNKNOWN_TEXT_MAX: usize = 80;
+pub(super) const UNKNOWN_TEXT_MAX: usize = 80;
 /// What a name of the file holds of a module it loads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Taken {
@@ -150,6 +150,7 @@ pub(super) fn arguments_of(call: Node<'_>) -> Vec<Node<'_>> {
 /// The loads of one file and the names it holds of them.
 pub struct Loads<'t, 's> {
     src: &'s Source16,
+    root: Node<'t>,
     /// Each load, by its call.
     by_call: HashMap<Node<'t>, Load>,
     /// What each name holds, by the declarator or the parameter that binds it.
@@ -165,6 +166,10 @@ pub struct Loads<'t, 's> {
     pub unfinished: Rc<Unfinished>,
     /// The value of each constant already read; none while it is being read.
     constants: RefCell<HashMap<usize, Option<Value>>>,
+    /// Whether the array each constant holds, by its declarator, stays as it is written (files.rs).
+    pub(super) unchanged: RefCell<HashMap<usize, bool>>,
+    /// The nodes that write each name, read once.
+    uses: OnceCell<HashMap<String, Vec<Node<'t>>>>,
 }
 
 impl<'t, 's> Loads<'t, 's> {
@@ -178,6 +183,7 @@ impl<'t, 's> Loads<'t, 's> {
     ) -> Self {
         let mut loads = Self {
             src,
+            root,
             by_call: HashMap::new(),
             held: HashMap::new(),
             names: HashSet::new(),
@@ -192,6 +198,8 @@ impl<'t, 's> Loads<'t, 's> {
                 .collect(),
             unfinished: Rc::default(),
             constants: RefCell::default(),
+            unchanged: RefCell::default(),
+            uses: OnceCell::new(),
         };
         let calls: Vec<(Node<'t>, Node<'t>, bool)> =
             descendants_of_type(root, &["call_expression"])
@@ -488,6 +496,20 @@ impl<'t, 's> Loads<'t, 's> {
         self.src
     }
 
+    /// The nodes of the file that write `name` as a value.
+    pub(super) fn uses_of(&self, name: &str) -> &[Node<'t>] {
+        let uses = self.uses.get_or_init(|| {
+            let mut uses: HashMap<String, Vec<Node<'t>>> = HashMap::new();
+            for node in
+                descendants_of_type(self.root, &["identifier", "shorthand_property_identifier"])
+            {
+                uses.entry(text(self.src, node)).or_default().push(node);
+            }
+            uses
+        });
+        uses.get(name).map_or(&[], Vec::as_slice)
+    }
+
     /// The load a call makes, when it makes one.
     pub fn of_call(&self, call: Node<'t>) -> Option<&Load> {
         self.by_call.get(&call)
@@ -660,6 +682,27 @@ impl<'t, 's> Loads<'t, 's> {
                     .borrow_mut()
                     .insert(declarator.id(), value.clone());
                 value
+            }
+            _ => None,
+        }
+    }
+
+    /// The declarator of the `const` of the file the name at `node` reads, and the value it is given.
+    pub(super) fn constant(
+        &self,
+        node: Node<'t>,
+        types: &ReceiverTypes<'t, 's>,
+    ) -> Option<(Node<'t>, Node<'t>)> {
+        if !matches!(node.kind(), "identifier" | "shorthand_property_identifier") {
+            return None;
+        }
+        let name = text(self.src, node);
+        match types.binder(node, &name) {
+            Binder::Node(declarator)
+                if is_const(self.src, declarator) && !self.modules.contains_key(&name) =>
+            {
+                field(declarator, "name").filter(|n| n.kind() == "identifier")?;
+                Some((declarator, bare(field(declarator, "value")?)))
             }
             _ => None,
         }

@@ -2,7 +2,7 @@
 // callers are its class's constructions"): symbol, impact, path and tests-for go through a
 // constructor to the code that constructs its class, or a class below it with no constructor of its
 // own. A use as a type and an extends clause are no caller, and one of several constructors is only
-// possible. Java's super(…) needs javac and C++ constructions across files need clangd: without them
+// possible, but where javac names the one that runs. Java's super(…) needs javac and C++ constructions across files need clangd: without them
 // those tests are skipped.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -120,6 +120,8 @@ const JAVA = {
     "  Kid makeKid() { return new Kid(); }",
     "  ManyKid makeMany() { return new ManyKid(); }",
     "  Own typed(Own own) { return own; }",
+    "  Many makeNone() { return new Many(); }",
+    "  Many makeOne() { return new Many(1); }",
     "  Object makeLocal() {",
     "    class Local {",
     "      Local() { Own.helper(); }",
@@ -131,8 +133,8 @@ const JAVA = {
 };
 
 over("Java", () => JAVA, "type-based", (db) => {
-  test("impact goes through a constructor, a super(…) and an inherited one", () => {
-    expect(callers(db(), "Own.Own")).toEqual({ "Grown.Grown": [1, "Own.Own"], "Use.makeOwn": [1, "Own.Own"], "Use.makeKid": [2, "Grown.Grown"] });
+  test("impact goes through a constructor, a super(…), one a class leaves out and an inherited one", () => {
+    expect(callers(db(), "Own.Own")).toEqual({ "Grown.Grown": [1, "Own.Own"], "Use.makeOwn": [1, "Own.Own"], Kid: [2, "Grown.Grown"], "Use.makeKid": [2, "Grown.Grown"] });
   });
 
   test("a local class's constructor has the creation in its method as its caller", () => {
@@ -140,17 +142,80 @@ over("Java", () => JAVA, "type-based", (db) => {
     expect(steps(db(), "Use.makeLocal", "Own.helper")).toEqual([["Use.makeLocal", "Local.Local", "Own.helper"]]);
   });
 
+  test("a construction of a class with several constructors is a caller of the one javac names, and of no other", () => {
+    const [none, one] = lookupSymbol(db(), LAYER, "Many.Many").cards.map((c) => [c.callers.map((r) => r.qualifiedName), c.possibleCallers.map((r) => r.qualifiedName)]);
+    expect(none).toEqual([["ManyKid", "Use.makeMany", "Use.makeNone"], []]);
+    expect(one).toEqual([["Use.makeOne"], []]);
+    expect(callers(db(), "Own.helper")).toMatchObject({ "Use.makeMany": [2, "Many.Many"], "Use.makeNone": [2, "Many.Many"] });
+    expect(callers(db(), "Own.helper")).not.toHaveProperty(["Use.makeOne"]);
+    expect(possible(db(), "Own.helper")).toEqual({});
+  });
+
+  test("the class's own count of constructions stays one a call", () => {
+    const many = card(db(), "Many");
+    expect(many.callers.map((c) => [c.qualifiedName, c.lines.length])).toEqual([["Use.makeNone", 1], ["Use.makeOne", 1]]);
+    const makes = card(db(), "Use.makeOne");
+    expect(makes.callees.map((c) => c.target?.qualifiedName)).toEqual(["Many", "Many.Many"]);
+    expect([makes.possibleCallees, makes.calls]).toEqual([[], { resolved: 1, external: 0, unresolved: 0 }]);
+  });
+}, jdkDescribe);
+
+over("Java by name", () => JAVA, "name-based", (db) => {
   test("a construction of a class with several constructors is a possible caller of each, never a proven one", () => {
     expect(callers(db(), "Own.helper")).not.toHaveProperty(["Use.makeMany"]);
-    expect(possible(db(), "Own.helper")).toEqual({ "Use.makeMany": "possible, 1 of 2" });
+    expect(possible(db(), "Own.helper")).toMatchObject({ "Use.makeMany": "possible, 1 of 2" });
     expect(steps(db(), "Use.makeMany", "Own.helper")).toEqual([]);
     for (const one of lookupSymbol(db(), LAYER, "Many.Many").cards) {
       expect(one.callers).toEqual([]);
-      expect(one.possibleCallers.map((c) => [c.qualifiedName, c.label, c.rule])).toEqual([["Use.makeMany", "possible, 1 of 2", "several-constructors"]]);
+      expect(one.possibleCallers.map((c) => [c.qualifiedName, c.label, c.rule])).toContainEqual(["Use.makeMany", "possible, 1 of 2", "several-constructors"]);
     }
     expect(card(db(), "Use.makeMany").possibleCallees.map((c) => c.qualifiedName)).toEqual(["Many.Many", "Many.Many"]);
   });
+});
+
+// Each overload is judged by its own uses where javac names the constructor of every construction.
+const OVERLOADS = {
+  "a/Over.java": lines("package a;", "class Over {", "  Over() { this(1); }", "  Over(int n) {}", "  Over(String idle) {}", "}"),
+  "a/Base.java": lines("package a;", "class Base {", "  Base() {}", "  Base(int idle) {}", "}"),
+  "a/Hue.java": lines("package a;", "enum Hue {", "  RED, BLUE(1);", "  Hue() {}", "  Hue(int n) {}", "  Hue(String idle) {}", "}"),
+  "a/Ref.java": lines("package a;", "class Ref {", "  Ref() {}", "  Ref(int n) {}", "  Ref(String idle) {}", "}"),
+  // One argument's type is missing, so nothing says which constructor runs.
+  "a/Unsure.java": lines("package a;", "class Unsure {", "  Unsure(int n) {}", "  Unsure(Object o) {}", "  Unsure(int n, int idle) {}", "}"),
+  // `super(gone)` may run either.
+  "a/Above.java": lines("package a;", "class Above {", "  Above(int n) {}", "  Above(Object o) {}", "}", "class Under extends Above {", "  Under(Gone gone) { super(gone); }", "  Under() { super(1); }", "}"),
+  // A class nothing constructs, used by its static method.
+  "a/Tool.java": lines("package a;", "class Tool {", "  private Tool() {}", "  static void run() {}", "}"),
+  "a/Main.java": lines(
+    "package a;",
+    "import java.util.function.*;",
+    "class Kid extends Base {}",
+    "class Main {",
+    "  public static void main(String[] args) {",
+    "    new Over(); new Kid(); new Ref(); new Unsure(1); new Under(); Tool.run();",
+    "    IntFunction<Ref> made = Ref::new;",
+    "    Hue hue = Hue.RED;",
+    "  }",
+    "  static void gone(Gone g) { new Unsure(g); }",
+    "}",
+  ),
+};
+const unusedOverloads = (db: Database) =>
+  deadCode(db, LAYER, { category: "unused", limit: 200 })
+    .rows.filter((r) => /^(\w+)\.\1$/.test(r.qualifiedName))
+    .map((r) => `${r.qualifiedName}@${r.line}`)
+    .sort();
+
+over("Java overloads", () => OVERLOADS, "type-based", (db) => {
+  test("one nobody calls is unused, and one that a this(…), an implicit super(), an enum constant or a reference runs is not, nor one an unproven construction may run", () => {
+    expect(unusedOverloads(db())).toEqual(["Base.Base@4", "Hue.Hue@6", "Over.Over@5", "Ref.Ref@5", "Tool.Tool@3", "Under.Under@7"]);
+  });
 }, jdkDescribe);
+
+over("Java overloads by name", () => OVERLOADS, "name-based", (db) => {
+  test("a constructor goes with its class", () => {
+    expect(unusedOverloads(db())).toEqual(["Tool.Tool@3"]);
+  });
+});
 
 const CPP = (project: string) => ({
   "own.h": lines(
@@ -232,6 +297,153 @@ if (HAS_CLANGD) {
     });
   });
 }
+
+// Every way C++ writes a construction with no `new T` and no `T()`, one function each, and what must give none.
+const FORMS = {
+  "shape.hpp": lines(
+    "struct T {",
+    "  T();",
+    "  T(int n);",
+    "  int v;",
+    "};",
+    "struct Plain {",
+    "  int z;",
+    "};",
+    "using Alias = T;",
+    "typedef T* Pointer;",
+    "enum Color { RED };",
+    "T made();",
+  ),
+  "forms.cc": lines(
+    '#include "shape.hpp"',
+    "T fileLevel(3);",
+    "static T fileStatic;",
+    "namespace n { T inNamespace{5}; }",
+    "void parens() { T x(3); }",
+    "void bare() { T x; }",
+    "void braces() { T x{5}; }",
+    "void equals(const T& a) { T b = a; }",
+    "void converts() { T b = 5; }",
+    "void variable(int y) { T x(y); }",
+    "void localStatic() { static T x; }",
+    "void array() { T xs[3]; }",
+    "void literal() { T{3}; }",
+    "void aliased() { Alias x(3); }",
+    "void plain() { Plain x; }",
+    "void aggregate() { Plain x{1}; }",
+    "struct Initialized {",
+    "  T inClass{4};",
+    "  int other;",
+    "};",
+  ),
+  "held.hpp": lines('#include "shape.hpp"', "class Held : public T {", " public:", "  Held(int n);", "  Held();", " private:", "  T member_;", "  Plain plain_;", "  T* pointer_;", "  int count_;", "};"),
+  "held.cc": lines('#include "held.hpp"', "Held::Held(int n)", "    : T(1),", "      member_(n),", "      plain_{2},", "      pointer_(nullptr),", "      count_(n) {}", "Held::Held()", "    : Held(3) {}"),
+  "one.cc": lines('#include "shape.hpp"', "class One : T {", "  T member_;", "  T given_;", "  T& reference_;", "  T* pointer_;", "  int count_;", "  One(T& r)", "      : T(1),", "        member_(2),", "        given_(made()),", "        reference_(r),", "        pointer_(nullptr),", "        count_(3) {}", "};"),
+  "none.cc": lines(
+    '#include "shape.hpp"',
+    "extern T elsewhere;",
+    "T prototype();",
+    "void functions() { T x(); T y(T); T z(int); }",
+    "void pointers() { T* p = nullptr; Pointer q; }",
+    "void references(T& a) { T& r = a; }",
+    "void deduced(T& a) { auto k = a; }",
+    "void scalars() { int i(3); Color c = RED; }",
+    "void elided() { T x = made(); T y(made()); T zs[] = {made(), made()}; }",
+    "void parameter(T a) {}",
+    "template <class X> void dependent() { X a(3); T b(3); }",
+    "struct Bare { T member; };",
+    "#define API",
+    "class API Macro : public std::exception { T member; };",
+  ),
+  "c.c": lines("struct T { int v; };", "void inC(void) { struct T x; x.v = 1; }"),
+};
+const FORMS_COMPILED = (project: string) => ({
+  ...FORMS,
+  "compile_commands.json": JSON.stringify(["forms.cc", "held.cc", "one.cc", "none.cc"].map((file) => ({ directory: project, file, command: `clang++ -std=c++17 -c ${file}` }))),
+});
+/** Who constructs a class, as `caller lines`. */
+const constructing = (db: Database, name: string) =>
+  db
+    .query("SELECT s.qualified_name || ' ' || group_concat(e.line) AS row FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE d.qualified_name = ? AND d.path <> 'c.c' AND e.kind = 'calls' GROUP BY s.id ORDER BY min(s.path), min(e.line), s.id")
+    .all(name)
+    .map((r) => (r as { row: string }).row);
+const usersOf = (db: Database, name: string) =>
+  db
+    .query("SELECT DISTINCT s.qualified_name AS name FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE d.qualified_name = ? AND e.kind = 'uses_type' ORDER BY 1")
+    .all(name)
+    .map((r) => (r as { name: string }).name);
+const IN_FORMS = ["fileLevel 2", "fileStatic 3", "n 4", "parens 5", "bare 6", "braces 7", "equals 8", "converts 9", "variable 10", "localStatic 11", "array 12", "literal 13", "aliased 14", "Initialized 18"];
+
+function writtenConstructions(db: () => Database, initializers: { T: string[]; Plain: string[] }): void {
+  test("each written form is a construction of its class", () => {
+    expect(constructing(db(), "T").filter((row) => !/^(Held|One)/.test(row))).toEqual(IN_FORMS);
+    expect(constructing(db(), "Plain").filter((row) => !row.startsWith("Held"))).toEqual(["plain 15", "aggregate 16"]);
+  });
+
+  test("a constructor's initializer constructs a base, a member and its own class", () => {
+    expect(constructing(db(), "T").filter((row) => /^(Held|One)/.test(row))).toEqual(initializers.T);
+    expect(constructing(db(), "Plain").filter((row) => row.startsWith("Held"))).toEqual(initializers.Plain);
+    expect(constructing(db(), "Held")).toEqual(["Held.Held 9"]);
+  });
+
+  test("a function, a pointer, a reference, auto, a scalar, a call's result, a parameter, a template and a C structure construct nothing", () => {
+    const rows = db().query("SELECT s.qualified_name AS name, e.dst_name AS called FROM edges e JOIN symbols s ON s.id = e.src_id WHERE s.path IN ('none.cc', 'c.c') AND e.kind = 'calls'").all();
+    expect(rows).toEqual(Array(3).fill({ name: "elided", called: "made" }));
+  });
+
+  test("a type's name that is a construction is no use of the type besides, and any other still is", () => {
+    const users = usersOf(db(), "T");
+    expect(users.filter((name) => ["parens", "bare", "braces", "converts", "variable", "aliased"].includes(name))).toEqual([]);
+    expect(users).toEqual(expect.arrayContaining(["elided", "equals", "parameter", "pointers", "references", "Bare", "dependent"]));
+    expect(usersOf(db(), "Color")).toEqual(["scalars"]);
+  });
+}
+
+over("C++ constructions by name", () => FORMS, "name-based", (db) => {
+  // held.cc does not say what the class in held.h holds, so only the constructor's own class is proven there.
+  writtenConstructions(db, { T: ["One.One 9,10"], Plain: [] });
+});
+if (HAS_CLANGD) {
+  over("C++ constructions by type", FORMS_COMPILED, "type-based", (db) => {
+    writtenConstructions(db, { T: ["Held.Held 3,4", "One.One 9,10"], Plain: ["Held.Held 5"] });
+  });
+}
+
+over("C++ reads", () => ({
+  "read.hpp": lines("class Shared {", " public:", "  int n;", "};"),
+  "read.cc": lines(
+    "class With {",
+    " public:",
+    "  With() {}",
+    "};",
+    "class Without {",
+    " public:",
+    "  int n;",
+    "};",
+    "class Never {",
+    " public:",
+    "  Never() {}",
+    "};",
+    "void makesWith() { With w; }",
+    "void makesWithout() { Without w; }",
+  ),
+  "tests/read.cc": lines('#include "../read.hpp"', "void opens() { Shared shared; }"),
+}), "name-based", (db) => {
+  test("dead lists no class a declaration constructs, with a constructor or without", () => {
+    const unused = deadCode(db(), LAYER, { category: "unused" }).rows.map((r) => r.qualifiedName);
+    expect(unused.filter((name) => /^(With|Without|Never)/.test(name)).sort()).toEqual(["Never", "Never.Never"]);
+  });
+
+  test("impact lists the construction as a caller of the class, and as a possible one of its constructor", () => {
+    expect(callers(db(), "Without")).toEqual({ makesWithout: [1, "Without"] });
+    expect(card(db(), "With").callers.map((c) => [c.qualifiedName, c.lines])).toEqual([["makesWith", [13]]]);
+    expect(possible(db(), "With.With")).toEqual({ makesWith: "possible, 1 of 2" });
+  });
+
+  test("tests-for finds the test that declares an object", () => {
+    expect(testsFor(db(), LAYER, ["Shared"]).tests.map((t) => t.test)).toEqual(["tests/read.cc"]);
+  });
+});
 
 over("Python", () => ({ "own.py": lines("def helper(): pass", "class Own:", "    def __init__(self): helper()", "def make_own(): return Own()") }), "name-based", (db) => {
   test("a construction is a caller of __init__ only where the graph links it", () => {

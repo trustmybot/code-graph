@@ -445,6 +445,54 @@ inBoth("java", JAVA, { runs: javaFound, required: jdkRequired, name: "JDK" }, (l
 
 // ---------------------------------------------------------------------------------------------------
 
+const JAVA_MEMBERS: Record<string, string> = {
+  "pad/Pad.java": lines("package pad;", "public interface Pad { void jot(String s); }"),
+  // The line comment hides `int n,`: the first `jot` takes one String.
+  "pad/Memo.java": lines("package pad;", "public class Memo implements Pad {", "  public void jot( //* was */ int n,", "      String s) {}", "  public void jot(String s, int idle) {}", "}"),
+  "deep/Base.java": lines("package deep;", "public class Base {", "  public abstract static class In {", "    abstract void go();", "  }", "}"),
+  "deep/Mid.java": lines("package deep;", "public class Mid extends Base {}"),
+  "deep/Outer.java": lines(
+    "package deep;",
+    "public class Outer extends Mid {",
+    "  class Kin extends In {",
+    "    void go() {}",
+    "    void idle() {}",
+    "  }",
+    "  static void all(In i) { i.go(); }",
+    "  void run() { all(new Kin()); }",
+    "}",
+  ),
+  "Main.java": lines("class Main {", "  static void all(pad.Pad p) { p.jot(\"x\"); }", "  public static void main(String[] a) { all(new pad.Memo()); new deep.Outer().run(); }", "}"),
+};
+
+inBoth("java member types and comments", JAVA_MEMBERS, { runs: javaFound, required: jdkRequired, name: "JDK" }, (layer, { unused, listed, db }) => {
+  test("a line comment that starts `//*` in a signature hides its line alone: the overload the interface's use runs is used", () => {
+    const lines = deadCode(db(), layer, { category: "unused", limit: 200 }).rows.filter((row) => row.qualifiedName === "Memo.jot").map((row) => row.line);
+    expect(lines).not.toContain(3);
+  });
+
+  test("a method of an inner class that extends a member type its outer class inherits is used through that type", () => {
+    expect(listed(layer)).not.toContain("Outer.Kin.go");
+    expect(unused(layer)).toContain("Outer.Kin.idle");
+  });
+});
+
+// A class may implement a class, whose methods have bodies: a use of one is a use of what stands for it.
+const TYPESCRIPT: Record<string, string> = {
+  "src/shelf.ts": lines("export class Shelf {", "  load() { return 1; }", "  rest() { return 1; }", "}"),
+  "src/held.ts": lines("export class Held {", "  load() { return 2; }", "  rest() { return 2; }", "}"),
+  "src/box.ts": lines('import { Held } from "./held.ts";', 'import { Shelf } from "./shelf.ts";', "export class Box extends Held implements Shelf {}", "function use(s: Shelf) { return s.load(); }", "use(new Box());"),
+};
+
+inBoth("typescript", TYPESCRIPT, { runs: true, required: false, name: "compiler" }, (layer, { unused, listed }) => {
+  test("a method a class inherits is used through the class it implements, whose method has a body", () => {
+    expect(listed(layer)).not.toContain("Held.load");
+    expect(unused(layer)).toContain("Held.rest");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------
+
 const GO: Record<string, string> = {
   "go.mod": lines("module example.test/m", "", "go 1.21"),
   "main.go": lines(

@@ -72,6 +72,11 @@ function repo(tags: Record<string, string>, published: string[]): ((call: Call) 
 }
 
 describe("check-stable", () => {
+  test("a dev build's tag on the commit is no rc of the version", () => {
+    const { run } = stub(repo({ "v1.2.0-rc.1": OTHER, "v1.2.0-rc.1.dev.9.gh4": SHA }, ["v1.2.0-rc.1", "v1.2.0-rc.1.dev.9.gh4"]));
+    expect(checkStable("v1.2.0", SHA, run).ok).toBe(false);
+  });
+
   test("passes a stable tag whose commit an rc of the same version passed", () => {
     const { run } = stub(repo({ "v1.2.0-rc.1": OTHER, "v1.2.0-rc.2": SHA }, ["v1.2.0-rc.1", "v1.2.0-rc.2"]));
     const verdict = checkStable("v1.2.0", SHA, run);
@@ -670,12 +675,12 @@ describe("tagChannel", () => {
   });
 
   test("a dev prerelease's tag is refused, so it releases nothing and is no previous tag of an rc or stable release", () => {
-    for (const tag of ["v0.1.0-dev.8.gh44", "v0.1.0-dev.8"]) {
+    for (const tag of ["v0.1.0-dev.8.gh44", "v0.1.0-dev.8", "v0.1.0-rc.2.dev.60.gh217", "v0.1.0-rc.2.dev.60"]) {
       expect(parseTag(tag)).toBeNull();
       expect(tagChannel(tag)).toEqual({ ok: false, message: expect.stringContaining("is neither vX.Y.Z nor vX.Y.Z-rc.N") });
     }
     expect(previousTag("v0.2.0", ["v0.1.0", "v0.1.1-dev.3.gh9", "v0.2.0-dev.12"])).toBe("v0.1.0");
-    expect(previousTag("v0.2.0-rc.2", ["v0.2.0-rc.1", "v0.2.0-dev.12.gh40"])).toBe("v0.2.0-rc.1");
+    expect(previousTag("v0.2.0-rc.2", ["v0.2.0-rc.1", "v0.2.0-dev.12.gh40", "v0.2.0-rc.1.dev.13.gh41"])).toBe("v0.2.0-rc.1");
   });
 
   test("any other tag is refused, naming the two shapes", () => {
