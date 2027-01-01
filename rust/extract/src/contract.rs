@@ -312,6 +312,10 @@ pub struct ExtractedEdge {
     /// where it is written (`c`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub c: Option<Box<CUse>>,
+    /// On a `reads_field` or a `writes_field` edge in C or C++: how the object whose field it names is
+    /// written (`field`). One with none is for a tool alone to answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<Box<CAccess>>,
     /// On a `calls` edge of C++ that no call expression writes: what the syntax says of it. It is a
     /// call only where its target is a class of the repo.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -550,6 +554,23 @@ pub struct HeaderFacts {
     pub nominated: Vec<(String, CName)>,
     /// The macros the file defines as something that may be a type.
     pub macros: Vec<String>,
+    /// The members of the file's types.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<CMember>,
+}
+
+/// A member of a type of a C or C++ file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CMember {
+    /// The type's row in the file, and its candidate's id once handed to the resolver, as `field`'s.
+    pub of: usize,
+    pub name: String,
+    /// The row of the field. None for a name that is no field's, kept for a class with a base: it
+    /// hides what the base has under that name.
+    pub field: Option<usize>,
+    /// The one type a field is declared with, looked up in its own, and how many pointers away.
+    pub is: Option<(CName, i32)>,
+    pub when: Vec<String>,
 }
 
 /// An `#include` of a path as the file writes it, in `<` and `>` when `system`.
@@ -612,6 +633,58 @@ pub struct CUse {
     pub scope: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when: Vec<String>,
+}
+
+/// How C or C++ code names a field, whose own name is the edge's: the object it starts at, the
+/// members read from there on the way, `at` in `p->at.x`, and how many pointers the field is away from
+/// the last of them. `scope` and `when` are where it is written, as on a `CUse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CAccess {
+    pub object: CObject,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<CStep>,
+    #[serde(default, skip_serializing_if = "is_at_hand")]
+    pub through: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<String>,
+}
+
+fn is_at_hand(n: &i32) -> bool {
+    *n == 0
+}
+
+/// One member read from an object, by its name, and how many pointers away it is from what is before
+/// it: 1 in `p->x` and in `a[0].x`, 0 in `v.x`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CStep(pub String, pub i32);
+
+/// What an access of a field starts at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CObject {
+    /// `this`.
+    This,
+    /// The first name, a step's or the field's, is written alone: a member of the class around or of
+    /// one around that; where none has it, the file's variable of that name, when one is declared with
+    /// a type.
+    Bare {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variable: Option<CTyped>,
+    },
+    /// A variable, a cast or a class's name, by its type.
+    Typed(CTyped),
+}
+
+/// A type's name, and how many pointers to it a value holds. `at` is where it is written, its scope
+/// and conditions, when not where the access is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CTyped {
+    pub name: CName,
+    pub pointers: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<(String, Vec<String>)>,
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).

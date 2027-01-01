@@ -23,9 +23,9 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use crate::contract::{
-    Answered, BuiltWith, FoundCopy, LanguageTool, MadeNode, MayEdgeGroup, Opened, OpenedTool,
-    ProgramCopy, ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput,
-    ToolRelease, ToolSink,
+    AccessAnswer, Answered, BuiltWith, FoundCopy, LanguageTool, MadeNode, MayEdgeGroup, Opened,
+    OpenedTool, ProgramCopy, ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy,
+    ToolField, ToolInput, ToolRelease, ToolSink,
 };
 use crate::environment::ProcessEnv;
 use crate::js_json;
@@ -1203,6 +1203,171 @@ fn files_to_ask(
     Ok(order)
 }
 
+/// How many questions about accesses clangd has before it at a time: each is answered from a syntax
+/// tree it holds, so the time is that of passing messages.
+const ACCESSES_IN_FLIGHT: usize = 64;
+
+/// The accesses of the repo clangd is asked about, and what it answered.
+struct Accesses<'a> {
+    all: &'a [ToolCall],
+    /// Those of each file whose name a field of the repo has: no other can reach one.
+    of: HashMap<&'a str, Vec<usize>>,
+    /// The field nodes of each file and name.
+    fields: HashMap<(&'a str, &'a str), Vec<(usize, &'a ToolField)>>,
+    answers: Vec<AccessAnswer>,
+    unanswered: BTreeSet<usize>,
+}
+
+impl<'a> Accesses<'a> {
+    fn new(input: &'a ToolInput) -> Self {
+        let all = input.accesses.as_deref().unwrap_or_default();
+        let mut fields: HashMap<_, Vec<_>> = HashMap::new();
+        for (i, field) in input.fields.iter().flatten().enumerate() {
+            let key = (field.path.as_str(), field.name.as_str());
+            fields.entry(key).or_default().push((i, field));
+        }
+        let names: HashSet<&str> = fields.keys().map(|(_, name)| *name).collect();
+        let mut of: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, access) in all.iter().enumerate() {
+            if names.contains(access.name.as_str()) {
+                of.entry(access.path.as_str()).or_default().push(i);
+            }
+        }
+        Self {
+            all,
+            unanswered: of.values().flatten().copied().collect(),
+            of,
+            fields,
+            answers: vec![AccessAnswer::default(); all.len()],
+        }
+    }
+
+    /// Asks about the accesses of a file, but where clangd reports an error.
+    fn ask(
+        &mut self,
+        server: &mut LanguageServer,
+        root: &str,
+        (file, uri, text): (&str, &str, &[u16]),
+        errors: &[Diagnostic],
+    ) {
+        let lines = Lines::of(text);
+        let mut asked = Vec::new();
+        let mut questions = Vec::new();
+        for &i in self.of.get(file).into_iter().flatten() {
+            let at = lines.position(i64::from(self.all[i].pos));
+            if !error_at(errors, at) {
+                asked.push(i);
+                questions.push(("textDocument/symbolInfo", at_json(uri, at)));
+            }
+        }
+        let answers = server.request_each(&questions, ACCESSES_IN_FLIGHT);
+        for (i, answer) in asked.into_iter().zip(answers) {
+            let symbols = answer.and_then(Result::ok).map(symbols_in);
+            // Code no build holds, or that depends on a template's argument, has no symbol.
+            let Some(symbols) = symbols.filter(|all| !all.is_empty()) else {
+                continue;
+            };
+            self.unanswered.remove(&i);
+            let field = match &symbols[..] {
+                [one] if one.name == self.all[i].name => self.field_at(root, one),
+                _ => None,
+            };
+            self.answers[i].fields.extend(field);
+        }
+    }
+
+    /// The field node of a data member clangd names: of its class, in the file and over the line it is
+    /// declared at.
+    fn field_at(&self, root: &str, symbol: &SymbolDetails) -> Option<usize> {
+        let holder = class_of_member(symbol)?;
+        let place = symbol.declaration_range.as_ref()?;
+        let file = repo_path(root, &place.uri)?;
+        let line = place.range.start.line + 1;
+        let own = self.fields.get(&(file.as_str(), symbol.name.as_str()))?;
+        let mut fit = own.iter().filter(|(_, field)| {
+            i64::from(field.start) <= line
+                && i64::from(field.end) >= line
+                && last_name(&field.holder) == holder
+        });
+        let (one, _) = fit.next()?;
+        fit.next().is_none().then_some(*one)
+    }
+}
+
+/// The last part of a node's qualified name.
+fn last_name(qualified: &str) -> &str {
+    qualified.rsplit('.').next().unwrap_or(qualified)
+}
+
+/// The own name of the class, structure or union a data member is of, by its USR; None for what is no
+/// data member of a class with a name. A member of an anonymous union or structure in it (`@Ua`, `@Sa`)
+/// is the class's ([class.union.anon]; C11 6.7.2.1 p13).
+fn class_of_member(symbol: &SymbolDetails) -> Option<&str> {
+    let usr = symbol.usr.as_deref()?;
+    let mut class = usr.strip_suffix(symbol.name.as_str())?.strip_suffix('@')?;
+    class = class.strip_suffix("@FI").unwrap_or(class);
+    let container = symbol.container_name.as_deref()?;
+    let mut parts = scope_parts(container);
+    while let Some(outer) = class.strip_suffix("@Ua").or(class.strip_suffix("@Sa")) {
+        class = outer;
+        parts.pop();
+    }
+    // `typedef struct { … } at;` names its structure by the typedef, in the USR alone.
+    if let Some((kind, name)) = class.rsplit_once('@')
+        && (kind.ends_with("@SA") || kind.ends_with("@UA"))
+    {
+        return Some(name);
+    }
+    // A specialization is named with its arguments, which its node's name leaves out.
+    let own = parts.pop()?.split('<').next()?;
+    (class_usr(Some(class)) && !own.is_empty() && !own.starts_with('(')).then_some(own)
+}
+
+/// The parts of a scope clangd names, `a::B<c::D>::`; what is in a template's arguments is of its part.
+fn scope_parts(scope: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut from, mut depth) = (0, 0);
+    for (i, c) in scope.char_indices() {
+        match c {
+            '<' => depth += 1,
+            '>' => depth -= 1,
+            ':' if depth == 0 && scope[i + 1..].starts_with(':') => {
+                parts.push(&scope[from..i]);
+                from = i + 2;
+            }
+            _ => {}
+        }
+    }
+    if from < scope.len() {
+        parts.push(&scope[from..]);
+    }
+    parts
+}
+
+/// Where each line of a text starts.
+struct Lines(Vec<i64>);
+
+impl Lines {
+    fn of(text: &[u16]) -> Self {
+        let breaks = text.iter().enumerate();
+        let after = breaks.filter(|(_, unit)| **unit == u16::from(b'\n'));
+        Self(
+            std::iter::once(0)
+                .chain(after.map(|(i, _)| i as i64 + 1))
+                .collect(),
+        )
+    }
+
+    /// As [`position_at`], for many places of one text.
+    fn position(&self, offset: i64) -> Position {
+        let line = self.0.partition_point(|start| *start <= offset) - 1;
+        Position {
+            line: line as i64,
+            character: offset - self.0[line],
+        }
+    }
+}
+
 /// What the TypeScript `macroFunctions` answers, as code-graph-extract gives it.
 #[derive(Deserialize)]
 struct MacroMade {
@@ -1245,6 +1410,7 @@ pub fn answer_calls(
     args.extend(CLANGD_FLAGS.iter().map(|f| (*f).to_string()));
     let mut server = LanguageServer::start(CLANGD, program, &args, Path::new(&root), env, &[])?;
     let mut progress = Progress::default();
+    let mut accesses = Accesses::new(input);
     let asked = ask_all(
         &mut server,
         &root,
@@ -1254,12 +1420,15 @@ pub fn answer_calls(
         &nodes,
         &parser_nodes,
         &mut answers,
+        &mut accesses,
         &mut progress,
         &mut external,
         sink,
     );
     let stopped = server.stopped_why().map(str::to_string);
     server.close();
+    sink.accessed(accesses.answers);
+    sink.unanswered(accesses.unanswered.into_iter().collect());
     match (asked, stopped) {
         // A server that ends midway leaves the answers it had given.
         (Err(_), Some(why)) if progress.answered > 0 => {
@@ -1309,6 +1478,7 @@ fn ask_all(
     nodes: &NodesByFile,
     parser_nodes: &HashMap<&str, Vec<Value>>,
     answers: &mut [ToolAnswer],
+    accesses: &mut Accesses,
     progress: &mut Progress,
     external: &mut BTreeSet<String>,
     sink: &mut dyn ToolSink,
@@ -1406,6 +1576,10 @@ fn ask_all(
             progress.left.remove(&i);
             progress.answered += 1;
         }
+        accesses.ask(server, root, (file, &uri, &text), &file_errors);
+        if let Some(why) = server.stopped_why() {
+            return Err(why.to_string());
+        }
     }
     if untagged {
         sink.note(UNTAGGED_NOTE);
@@ -1430,10 +1604,15 @@ fn ask_all(
 /// What clangd's symbolInfo gives at a place.
 fn symbols_at(server: &mut LanguageServer, place: &Value) -> Result<Vec<SymbolDetails>, String> {
     let found = server.request("textDocument/symbolInfo", place.clone())?;
-    Ok(items(Some(found))
+    Ok(symbols_in(found))
+}
+
+/// The symbols of a `textDocument/symbolInfo` answer.
+fn symbols_in(answer: Value) -> Vec<SymbolDetails> {
+    items(Some(answer))
         .into_iter()
         .filter_map(|s| serde_json::from_value(s).ok())
-        .collect())
+        .collect()
 }
 
 /// The one class among what clangd gives at a name, another name of it beside it or not.

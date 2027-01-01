@@ -290,6 +290,12 @@ fn exports_from(extraction: &Extraction, offset: usize) -> Vec<ExtractedExport> 
                     *row += offset;
                 }
             }
+            for member in &mut facts.members {
+                member.of += offset;
+                if let Some(row) = &mut member.field {
+                    *row += offset;
+                }
+            }
         }
         if let ExtractedExport::Name {
             target: Some(row), ..

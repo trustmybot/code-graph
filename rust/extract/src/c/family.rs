@@ -6,10 +6,11 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from};
 use super::parse::{Blank, ConditionalReading, kind_of};
 use super::type_uses::{Made, Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
-use crate::contract::{Declares, ExtractedSymbol, labels};
+use crate::contract::{Declares, ExtractedSymbol, HeaderFacts, labels};
 use crate::cpp::constructions::{self, Construction, Initialized, Names};
 use crate::js::{is_space, trim};
 use crate::kit::member_hint;
@@ -19,7 +20,7 @@ use crate::tree16::{
 };
 
 /// The nodes a declarator names its entity by (C11 6.7.6; [dcl.decl]).
-const NAME_TYPES: &[&str] = &[
+pub(super) const NAME_TYPES: &[&str] = &[
     "identifier",
     "field_identifier",
     "qualified_identifier",
@@ -30,7 +31,7 @@ const NAME_TYPES: &[&str] = &[
 ];
 
 /// The declarators that wrap a name (C11 6.7.6; [dcl.meaning]).
-const WRAPPERS: &[&str] = &[
+pub(super) const WRAPPERS: &[&str] = &[
     "function_declarator",
     "pointer_declarator",
     "reference_declarator",
@@ -280,6 +281,7 @@ struct ClassInfo<'t> {
     others: HashSet<String>,
     usings: HashSet<String>,
     nested: HashMap<String, Vec<usize>>,
+    has_base: bool,
 }
 
 /// The function a call is written in.
@@ -288,6 +290,11 @@ struct FnInfo<'t> {
     cls: Option<usize>,
     member: bool,
     ns: String,
+    /// Whether it is a member of a class of a function.
+    in_local_class: bool,
+    /// Whether its head states a type, as each function's does but a member's (C11 6.9.1; [dcl.fct]):
+    /// another's is a macro's.
+    has_type: bool,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -392,6 +399,16 @@ struct Family<'t, 's> {
     made: Vec<Written<'t>>,
     made_names: HashSet<usize>,
     names: Names<'t>,
+    macros: HashSet<String>,
+    /// The nodes around the one visited, outermost first. Inside a function none is left out but the
+    /// body of a class.
+    path: Vec<Node<'t>>,
+    field_uses: Vec<FieldUse<'t>>,
+    field_rows: Vec<FieldRow<'t>>,
+    /// Where the members of a type may have ended before the parser says, by its row.
+    misread: HashMap<usize, usize>,
+    /// The variables declared outside every function, by name.
+    variables: HashMap<String, Vec<Variable<'t>>>,
 }
 
 /// A construction written with no call expression, waiting for the rules.
@@ -429,6 +446,12 @@ pub fn extract_family(
         made: Vec::new(),
         made_names: HashSet::new(),
         names: Names::default(),
+        macros: HashSet::new(),
+        path: Vec::new(),
+        field_uses: Vec::new(),
+        field_rows: Vec::new(),
+        misread: HashMap::new(),
+        variables: HashMap::new(),
     };
     let ctx = Ctx {
         prefix: Vec::new(),
@@ -442,8 +465,9 @@ pub fn extract_family(
         local: false,
         type_owner: None,
     };
-    family.visit_children(root, &ctx, None);
     let macros = family.macros(root, &reading.dropped);
+    family.macros = macros.clone();
+    family.visit_children(root, &ctx, None);
     family.calls(&macros);
     let made = family.proven_made(&macros);
     let reader = Reader {
@@ -456,7 +480,23 @@ pub fn extract_family(
     };
     reader.write_made(made, family.out);
     reader.write_uses(family.type_uses, family.out);
-    reader.write_facts(family.out);
+    reader.write_fields(family.field_uses, &family.variables, family.out);
+    let mut facts = HeaderFacts::default();
+    let hiding = family
+        .class_infos
+        .iter()
+        .filter(|class| class.has_base)
+        .flat_map(|class| {
+            let names = class.functions.keys().chain(&class.others);
+            names
+                .chain(&class.usings)
+                .map(|name| (class.symbol, name.clone()))
+        });
+    let mut hiding: Vec<(usize, String)> = hiding.collect();
+    hiding.sort();
+    hiding.dedup();
+    reader.write_members(&family.field_rows, hiding, &mut facts);
+    reader.write_facts(facts, family.out);
 }
 
 impl<'t> Family<'t, '_> {
@@ -519,6 +559,15 @@ impl<'t> Family<'t, '_> {
             if parts.len() != 1 {
                 continue;
             }
+            if !fn_ {
+                let variable = Variable {
+                    scope: ctx.prefix.join("::"),
+                    declaration: decl,
+                    declarator: d,
+                };
+                let known = self.variables.entry(parts[0].clone()).or_default();
+                known.push(variable);
+            }
             let entry = NsEntry {
                 kind: if fn_ {
                     EntryKind::Declaration
@@ -564,7 +613,7 @@ impl<'t> Family<'t, '_> {
             let own = last_part(name, self.src);
             if !own.is_empty() {
                 let field = format!("{}.{own}", holder.0);
-                self.symbol_of(
+                let row = self.symbol_of(
                     labels::FIELD,
                     &field,
                     decl,
@@ -573,6 +622,17 @@ impl<'t> Family<'t, '_> {
                     exported,
                     None,
                 );
+                self.field_rows.push(FieldRow {
+                    of: holder.1,
+                    row,
+                    name: own,
+                    declaration: decl,
+                    declarator: d,
+                    is_held: self
+                        .misread
+                        .get(&holder.1)
+                        .is_none_or(|at| start(decl) < *at),
+                });
             }
         }
     }
@@ -629,6 +689,8 @@ impl<'t> Family<'t, '_> {
             reach,
         );
         self.type_rows.insert(node.id(), symbol);
+        self.misread
+            .extend(misread_from(body).map(|at| (symbol, at)));
         if self.cpp && node.kind() != "enum_specifier" {
             self.out.symbol_mut(symbol).makes_objects = Some(1);
         }
@@ -693,6 +755,7 @@ impl<'t> Family<'t, '_> {
             others: HashSet::new(),
             usings: HashSet::new(),
             nested: HashMap::new(),
+            has_base: named(node).iter().any(|c| c.kind() == "base_class_clause"),
         };
         self.class_infos.push(info);
         let index = self.class_infos.len() - 1;
@@ -983,6 +1046,8 @@ impl<'t> Family<'t, '_> {
             cls,
             member: kind == labels::METHOD,
             ns,
+            in_local_class: is_member && ctx.local,
+            has_type,
         });
         let inner = Ctx {
             prefix: Vec::new(),
@@ -1181,12 +1246,61 @@ impl<'t> Family<'t, '_> {
     }
 
     fn visit_children(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>) {
+        self.path.push(node);
         for c in named(node) {
             self.visit(c, ctx, access);
+        }
+        self.path.pop();
+    }
+
+    /// Keeps what `node` itself reads or writes that may be a field.
+    fn field_accesses(&mut self, node: Node<'t>, ctx: &Ctx) {
+        let within = ctx.fn_.map(|f| &self.fns[f]);
+        // A name alone is a member's only in a class and in its functions; what a macro writes the head
+        // of may be one.
+        let reads_bare =
+            self.cpp && (ctx.cls.is_some() || within.is_some_and(|f| f.member || !f.has_type));
+        let found = accesses_at(node, &self.path, self.cpp, reads_bare);
+        if found.is_empty() {
+            return;
+        }
+        let place = self
+            .path
+            .iter()
+            .position(|p| matches!(p.kind(), "function_definition" | "lambda_expression"));
+        let inside = &self.path[place.unwrap_or(0)..];
+        let calls_macro = |n: &Node<'t>| {
+            n.kind() == "call_expression"
+                && n.child_by_field_name("function").is_some_and(|f| {
+                    f.kind() == "identifier" && self.macros.contains(&self.text(f))
+                })
+        };
+        let is_plain = !self
+            .path
+            .iter()
+            .any(|p| p.kind() == "ERROR" || calls_macro(p));
+        let group = inside
+            .iter()
+            .rfind(|p| CONDITIONAL_GROUPS.contains(&p.kind()))
+            .copied();
+        let in_local_class =
+            ctx.local && ctx.cls.is_some() || within.is_some_and(|f| f.in_local_class);
+        for (name, written, is_write) in found {
+            self.field_uses.push(FieldUse {
+                owner: ctx.scope,
+                name,
+                written,
+                is_write,
+                function: place.map(|p| self.path[p]),
+                group,
+                is_plain,
+                in_local_class,
+            });
         }
     }
 
     fn visit(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>) {
+        self.field_accesses(node, ctx);
         match node.kind() {
             "namespace_definition" => {
                 // A namespace is a type-like container, named through the ones around it; an

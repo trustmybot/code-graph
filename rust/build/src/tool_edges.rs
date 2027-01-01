@@ -383,6 +383,7 @@ struct Heard<'a> {
     places: Vec<String>,
     made: Vec<MadeNode>,
     accesses: Vec<AccessAnswer>,
+    unanswered: HashSet<usize>,
 }
 
 impl Heard<'_> {
@@ -407,6 +408,10 @@ impl ToolSink for Heard<'_> {
     }
     fn accessed(&mut self, answers: Vec<AccessAnswer>) {
         self.accesses = answers;
+    }
+
+    fn unanswered(&mut self, accesses: Vec<usize>) {
+        self.unanswered = accesses.into_iter().collect();
     }
 }
 
@@ -822,6 +827,7 @@ pub(crate) fn tool_edges(
             places: Vec::new(),
             made: Vec::new(),
             accesses: Vec::new(),
+            unanswered: HashSet::new(),
         };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             opened.answer_beside(&input, &left_out, &mut heard)
@@ -831,6 +837,7 @@ pub(crate) fn tool_edges(
             places: read_places,
             made,
             accesses: access_answers,
+            unanswered,
             ..
         } = heard;
         // A tool that learned it cannot run only once asked is recorded as one that did not open.
@@ -915,7 +922,7 @@ pub(crate) fn tool_edges(
             }
         }
         for (i, answer) in access_answers.into_iter().enumerate() {
-            if let Some(&(row, kind)) = access_rows.get(i) {
+            if let Some(&(row, kind)) = access_rows.get(i).filter(|_| !unanswered.contains(&i)) {
                 // javac is given no library, so what it cannot tell is left to name-based resolution,
                 // and so is `Outer.Inner`, written as a field's read is, when it names a type. Python's
                 // tools answer for the methods read alone, and leave the rest to it. go/types names no

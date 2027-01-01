@@ -20,6 +20,7 @@ use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 use crate::rust_modules::{ModuleTree, RUST_FILE};
 
+mod c_fields;
 mod c_types;
 mod java;
 mod python_types;
@@ -2096,6 +2097,9 @@ impl Resolver {
         }
         if edge.java.is_some() {
             return Ok(exact(self.java_target(from, edge)));
+        }
+        if let Some(access) = edge.field.as_deref() {
+            return Ok(exact(self.c_field(from, &edge.dst_name, access)));
         }
         if FIELD_EDGES.contains(&kind) {
             return Ok(exact(self.field_target(from, edge)?));
