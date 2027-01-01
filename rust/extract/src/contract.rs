@@ -278,7 +278,8 @@ pub struct ExtractedEdge {
     /// module as an import writes it, then each name looked up from there; on an `import`
     /// statement's edge, the module the statement binds. On a use of a type, see `TYPE_USE`. On a
     /// call in Rust of a name the file's own scopes do not prove, the module that may declare it, as
-    /// `ModuleItem::Used` writes one, then its name there.
+    /// `ModuleItem::Used` writes one, then its name there. On a use of a field in Rust, the path of
+    /// the type that declares the field, with the `hint` and the `bound` a use of that type has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
     /// On a call of a holder, a parameter or a class's field, the default value the file gives it

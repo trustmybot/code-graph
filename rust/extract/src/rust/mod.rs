@@ -1,9 +1,10 @@
 //! Rust, read through tree-sitter-rust: its
 //! functions, the methods of its impl blocks and traits, its types, traits and inline modules, the
 //! closures in them, its global constants and statics, the fields of its structs, unions, modules,
-//! implementations and traits, the calls each makes and the types each names; each rule names the page of the Rust
+//! implementations and traits, the calls each makes, the types each names and the fields each uses; each rule names the page of the Rust
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
 mod conditions;
+mod field_uses;
 pub mod keywords;
 mod macro_calls;
 pub mod manifest;
@@ -26,6 +27,7 @@ use crate::tree16::{
     normalized_hash_with, signature_of, start, start_line,
 };
 use conditions::{file_included, is_conditional, is_there_with};
+use field_uses::{FieldUse, FieldsOfTypes, Of};
 use macro_calls::{Written, WrittenCall, names_written};
 use paths::used;
 use reads::is_read;
@@ -604,6 +606,9 @@ struct RustFile<'a, 't> {
     uses: Vec<Node<'t>>,
     /// The uses of a type, each with the node that writes it, looked up then too.
     type_uses: Vec<(Node<'t>, usize)>,
+    /// The uses of a field, looked up then too, among the fields of the file's types.
+    field_uses: Vec<FieldUse<'t>>,
+    type_fields: FieldsOfTypes<'t>,
     /// The modules a `use` path starts at by a name of its scope, each with the path it has in an
     /// edition before 2018, and the paths written in another way (`roots_given`).
     from_root: Vec<(String, String)>,
@@ -625,6 +630,8 @@ impl<'a, 't> RustFile<'a, 't> {
             reads: Vec::new(),
             uses: Vec::new(),
             type_uses: Vec::new(),
+            field_uses: Vec::new(),
+            type_fields: HashMap::new(),
             from_root: Vec::new(),
             not_from_root: Vec::new(),
             implementations: Vec::new(),
@@ -737,6 +744,7 @@ impl<'a, 't> RustFile<'a, 't> {
         }
         // After the heritage clauses: a type a symbol names both ways has the edge of one.
         self.write_type_uses();
+        self.write_field_uses();
         for declaration in std::mem::take(&mut self.uses) {
             self.use_given(declaration);
         }
@@ -938,7 +946,7 @@ impl<'a, 't> RustFile<'a, 't> {
                         };
                         let signature = clip(&one_line(&self.text(f)), SIGNATURE_MAX);
                         let pub_field = is_pub(f, self.src);
-                        self.symbol_of(
+                        let row = self.symbol_of(
                             labels::FIELD,
                             format!("{own}.{field}"),
                             f,
@@ -948,6 +956,8 @@ impl<'a, 't> RustFile<'a, 't> {
                             Some(signature),
                             at.in_test || marks_test(f, self.src),
                         );
+                        let declared = self.type_fields.entry((symbol, field)).or_default();
+                        declared.push((f, row));
                     }
                 }
                 // A module's items are named through it, as a type's members are; a trait's are its members.
@@ -1098,11 +1108,22 @@ impl<'a, 't> RustFile<'a, 't> {
                 for name in written.reads {
                     self.reads.push((name, at.scope, true));
                 }
+                // The tool alone says whether the macro reads the name as a field.
+                for (name, is_write) in written.fields {
+                    self.field_uses.push(FieldUse {
+                        name,
+                        owner: at.scope,
+                        is_write,
+                        of: Of::Object,
+                    });
+                }
             }
         } else if matches!(t, "identifier" | "scoped_identifier") && is_read(node) {
             self.reads.push((node, at.scope, false));
         } else if is_type_use(node) {
             self.type_uses.push((node, at.scope));
+        } else {
+            self.field_uses_at(node, at.scope);
         }
         // An item is in scope in its whole module or block, before its declaration too: the
         // implementations come after the types they are for.

@@ -217,6 +217,8 @@ export interface ExtractedEdge {
   // under `from pkg import conf`; on an `import` statement's edge, the module the statement binds.
   // On a call in Rust of a name the file's own scopes do not prove, the module that may declare it,
   // from the file's own module or the crate's root, `self::rates`, then its name there.
+  // On a use of a field in Rust, the path of the type that declares the field, with the `hint` and
+  // the `bound` a use of that type has.
   key?: string[];
   // On a call of a holder, a parameter or a class's field, the default value the file gives it: a
   // call that nothing resolves may run it, since the holder can be given another value. `value` is

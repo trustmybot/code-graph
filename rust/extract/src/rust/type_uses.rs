@@ -79,7 +79,7 @@ impl<'t> RustFile<'_, 't> {
 
     /// The edge from `owner` to the type the path `at` names: one of the file by its row, any other
     /// by the module it is in. None for a generic parameter, `Self`, and a name no scope proves.
-    fn type_named(&mut self, at: Node<'t>, owner: usize) -> Option<ExtractedEdge> {
+    pub(super) fn type_named(&mut self, at: Node<'t>, owner: usize) -> Option<ExtractedEdge> {
         let names = names_of(at, self.src)?;
         let first = names.first()?;
         if first == SELF_TYPE || self.generic_around(at, first) {

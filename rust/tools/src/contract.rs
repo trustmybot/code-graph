@@ -40,12 +40,14 @@ pub struct ToolCall {
 }
 
 /// A field node of the graph a tool may resolve an access to: its file, the qualified name of the
-/// class that holds it, and its own name.
+/// class that holds it, its own name and its lines.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ToolField {
     pub path: String,
     pub holder: String,
     pub name: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// The tool's answer for one access: the fields it proves the access reaches and the accessors it

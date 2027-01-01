@@ -2,7 +2,8 @@
 //! as values. The parser reads the input as tokens, not expressions, so a call is found by its
 //! shape: a name, then a group in parentheses. What the tokens before the name say decides whether
 //! a scope of the file may prove its target, as it does for a call written as code. A read is
-//! found by its shape too: a name the tokens around it make nothing else of.
+//! found by its shape too: a name the tokens around it make nothing else of. So is a use of a field:
+//! a name after a `.` that no call's group follows.
 use std::collections::HashSet;
 
 use tree_sitter::Node;
@@ -45,6 +46,10 @@ const NOT_READ_AFTER: &[&str] = &[MEMBER_ACCESS, PATH_SEPARATOR, "'", "as", "imp
 /// The keywords a whole pattern follows, each with the tokens that end the pattern
 /// (statements.html#let-statements, expressions/loop-expr.html#iterator-loops).
 const PATTERN_KEYWORDS: &[(&str, &[&str])] = &[("let", &["=", ":", ";"]), ("for", &["in"])];
+/// The tokens that write the place before them (expressions/operator-expr.html#assignment-expressions).
+const ASSIGNING: &[&str] = &[
+    "=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=",
+];
 /// The token a closure's parameters are written between (expressions/closure-expr.html).
 const CLOSURE_BAR: &str = "|";
 
@@ -77,6 +82,8 @@ pub struct MacroInput<'t> {
     /// makes it a macro's, a member, a path's segment, a type or a field's name, outside an
     /// attribute, and that the input itself does not declare or bind (`Names::may_be_bound`).
     pub reads: Vec<Node<'t>>,
+    /// The names written as a field's, `x` in `a.x`, each with whether it is assigned there.
+    pub fields: Vec<(Node<'t>, bool)>,
 }
 
 /// The calls and the value reads a macro's input writes. A name the input may declare or bind
@@ -223,7 +230,13 @@ fn read_tokens<'t>(
                 name: token,
                 written: how,
             });
-        } else if ![Some(MEMBER_ACCESS), Some(PATH_SEPARATOR)].contains(&before)
+        } else if before == Some(MEMBER_ACCESS) {
+            // `a.f::<T>(…)` calls a method.
+            if !in_attribute && kind_at(i + 1) != Some(PATH_SEPARATOR) {
+                let is_write = kind_at(i + 1).is_some_and(|next| ASSIGNING.contains(&next));
+                written.fields.push((token, is_write));
+            }
+        } else if before != Some(PATH_SEPARATOR)
             && ![Some(MACRO_MARK), Some(PATH_SEPARATOR)].contains(&kind_at(i + 1))
         {
             names.alone.insert(src.text(token));

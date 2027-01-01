@@ -273,12 +273,13 @@ describe("every Rust field is a node", () => {
     expect(sig.startsWith("pub w: (u8, u8")).toBe(true);
   });
 
-  test("a field of function type is a field and no callable; fields change no function and no call", () => {
+  test("a field of function type is a field and no callable; a field has no edge but its reads and writes", () => {
     const { symbols, edges } = extract(RUST);
     const callables = symbols.filter((s) => (s.kind === "function" || s.kind === "method") && !s.unnamed).map((s) => s.qualified_name);
     expect(callables.sort()).toEqual(["Cart.fire", "Cart.price", "Priced.price", "len", "local", "store.Shelf.new"].sort());
     const fieldRows = new Set(symbols.flatMap((s, i) => (s.kind === "field" ? [i] : [])));
-    expect(edges.filter((e) => fieldRows.has(e.src) || (e.target !== undefined && fieldRows.has(e.target)))).toEqual([]);
+    expect(edges.filter((e) => fieldRows.has(e.src))).toEqual([]);
+    expect(edges.filter((e) => e.target !== undefined && fieldRows.has(e.target)).map((e) => `${e.line} ${e.kind} ${symbols[e.target!]!.qualified_name}`)).toEqual(["45 writes_field store.Shelf.slots", "59 reads_field Cart.on_change"]);
     // A call in an associated constant's value still belongs to the type.
     const callsOn = (line: number, name: string) => edges.filter((e) => e.kind === "calls" && e.line === line && e.dst_name === name).map((e) => symbols[e.src]!.qualified_name);
     expect(callsOn(57, "len")).toEqual(["Cart"]);

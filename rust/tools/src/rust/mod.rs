@@ -35,7 +35,8 @@ use crate::running::output_of;
 use crate::scratch::{ScratchPlace, folder_to_ask_in};
 use crate::spawn::{command_on, program_path, spawn_failure};
 
-pub use answers::answer_calls;
+use answers::Answers;
+pub use answers::{answer_calls, answer_fields};
 use scip::{ScipDocument, read_scip};
 use vendored::Vendored;
 
@@ -829,7 +830,11 @@ impl OpenedTool for OpenedRustAnalyzer {
         if out.workspaces.is_empty() && out.failed.is_empty() {
             sink.note("no Cargo.toml: rust-analyzer loads no file");
         }
-        Ok(Answered::Answers(answer_calls(input, &out)))
+        let answers = Answers::new(&input.files, &out);
+        if let (Some(fields), Some(accesses)) = (&input.fields, &input.accesses) {
+            sink.accessed(answer_fields(fields, accesses, &answers));
+        }
+        Ok(Answered::Answers(answer_calls(input, &answers)))
     }
 }
 

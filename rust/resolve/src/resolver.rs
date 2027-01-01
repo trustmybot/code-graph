@@ -1591,6 +1591,12 @@ impl Resolver {
             return Ok(None);
         }
         let name = edge.dst_name.as_str();
+        if from.ends_with(RUST_FILE) {
+            let of = self
+                .rust_holder(from, edge)?
+                .and_then(|id| self.candidate(id));
+            return Ok(of.and_then(|of| self.own_field(of, name)));
+        }
         if let Some(held) = self.receiver(from, edge)? {
             // What a module holds under a name is no field, whatever class shares the module's name.
             let cls = self.held_class(&held);
@@ -1607,6 +1613,19 @@ impl Resolver {
             None => self.own_field(cls, name),
             Some(_) => None,
         })
+    }
+
+    /// The type of another file that declares the field a Rust use names, found as a use of the type is.
+    fn rust_holder(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
+        let Some(name) = edge.key.as_ref().and_then(|path| path.last()) else {
+            return Ok(None);
+        };
+        let of_type = ExtractedEdge {
+            kind: TYPE_USE.to_string(),
+            dst_name: name.clone(),
+            ..edge.clone()
+        };
+        self.type_target(from, &of_type)
     }
 
     /// The method an attribute of a Python object read with no call gives, `self.handler`, on the
