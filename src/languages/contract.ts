@@ -586,8 +586,15 @@ export interface ToolField {
 // fields it proves the access reaches, by index in ToolInput.fields, and the accessors it proves the
 // access runs instead, a property's methods, by index in ToolInput.nodes. `methods`, absent when there
 // are none, lists the methods, no accessors, it proves a read in Python gives as a value, by index in
-// ToolInput.nodes. All empty when the tool proves none: the access makes no edge.
-export type AccessAnswer = { fields: readonly number[]; accessors: readonly number[]; methods?: readonly number[] };
+// ToolInput.nodes. All empty when the tool proves none: the access makes no edge. `outside` is set when
+// the tool finds that all a read in Python reaches is outside the repo, and absent when it does not
+// state that.
+export type AccessAnswer = {
+  fields: readonly number[];
+  accessors: readonly number[];
+  methods?: readonly number[];
+  outside?: true;
+};
 
 // The tool's answer for one call (CODE_GRAPH.md, "Name-based and type-based resolution"): resolved to each node, by
 // its index in ToolInput.nodes, of the declarations the language proves the call can go to, one or
