@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use super::declarators::{HiddenNames, hidden_in, names_of, type_names};
+use super::declarators::{HiddenNames, called, hidden_in, names_of, type_names};
 use super::family::{
     CONDITIONAL_GROUPS, NAME_TYPES, TYPE_SPECIFIERS, WRAPPERS, declared, last_part, parts_of,
 };
@@ -123,13 +123,28 @@ struct Shared<'t> {
 }
 
 /// Whether the access `node` writes: it is what an assignment, one with an operator included, or an
-/// increment changes. `parents` are the nodes around it, innermost first.
-pub(super) fn is_written<'t>(node: Node<'t>, parents: impl Iterator<Item = Node<'t>>) -> bool {
+/// increment changes. `parents` are the nodes around it, innermost first. What is done to `p->*m` is
+/// done to the member `m` points to: both operands are read ([expr.mptr.oper]).
+pub(super) fn is_written<'t>(node: Node<'t>, mut parents: impl Iterator<Item = Node<'t>>) -> bool {
+    // `p->*o->m` is `p->*(o->m)`, which the grammar reads as `(p->*o)->m`.
+    let mut operand = Some(node);
+    while let Some(part) = operand {
+        if part.kind() == "field_expression" && member_pointer_operator(part).is_some() {
+            return false;
+        }
+        operand = called(part);
+    }
     let mut at = node;
-    for parent in parents {
+    while let Some(parent) = parents.next() {
         match parent.kind() {
+            "parenthesized_expression" if member_pointer_operator(parent).is_some() => {
+                return false;
+            }
             "parenthesized_expression" => at = parent,
-            "assignment_expression" => return parent.child_by_field_name("left") == Some(at),
+            "assignment_expression" => {
+                return parent.child_by_field_name("left") == Some(at)
+                    && !parents.next().is_some_and(is_split_member_pointer);
+            }
             "update_expression" => return true,
             _ => return false,
         }
@@ -586,8 +601,17 @@ impl<'t> Reader<'t, '_> {
                 let name = self.type_named(ty.child_by_field_name("type")?)?;
                 Some(from(self.typed(name, pointers, one, shared)?))
             }
-            "field_expression" if !is_through_member_pointer(node) => {
+            "field_expression" => {
                 let field = node.child_by_field_name("field")?;
+                match member_pointer_operator(node) {
+                    // The `m` of `p->*m` is a value, no member of `*p`.
+                    Some("*" | ".*") if self.src.text(field) == "this" => {
+                        return Some(from(CObject::This));
+                    }
+                    Some("*" | ".*") => return self.value(field, one, variables, shared),
+                    Some(_) => return None,
+                    None => {}
+                }
                 match field.kind() {
                     "field_identifier" => {
                         let arrow = node.child_by_field_name("operator")?;
@@ -624,7 +648,8 @@ impl<'t> Reader<'t, '_> {
                 };
                 Some(from(self.typed(name, 0, one, shared)?).member(member))
             }
-            "identifier" => {
+            // A `field_identifier` is the `m` of `p->*m`.
+            "identifier" | "field_identifier" => {
                 let name = self.src.text(node);
                 if self.macros.contains(&name) || self.is_hidden(one, &name, shared) {
                     return None;
@@ -952,7 +977,7 @@ pub(super) fn accesses_at<'t>(
         |name: Node<'t>| vec![(name, Written::Expression(node), is_written(node, around()))];
     match node.kind() {
         "field_expression" => {
-            let is_member = |o: Node<'t>| matches!(o.kind(), "." | "->");
+            let is_member = |o: Node<'t>| matches!(o.kind(), "." | "->" | ".*");
             if !node.child_by_field_name("operator").is_some_and(is_member) {
                 return Vec::new();
             }
@@ -961,10 +986,6 @@ pub(super) fn accesses_at<'t>(
                 field = at.child_by_field_name("name");
             }
             match field.filter(|f| matches!(f.kind(), "field_identifier" | "identifier")) {
-                // What `p->*m` changes is the member `m` points to, not `m`.
-                Some(name) if is_through_member_pointer(node) => {
-                    vec![(name, Written::Expression(node), false)]
-                }
                 Some(name) => expression(name),
                 None => Vec::new(),
             }
@@ -1020,14 +1041,35 @@ pub(super) fn accesses_at<'t>(
     }
 }
 
-/// Whether the access `p->x` is `p->*x`, whose `x` is no member of `*p` but a value ([expr.mptr.oper]):
-/// the grammar takes the `*` for an error.
-fn is_through_member_pointer(access: Node<'_>) -> bool {
-    access.has_error()
-        && children(access)
-            .into_iter()
-            .filter(Node::is_error)
-            .any(|error| children(error).first().is_some_and(|c| c.kind() == "*"))
+/// The operator right in `node` that goes through a pointer to a member ([expr.mptr.oper]). The grammar
+/// has `.*`, and takes the `*` of `p->*m`, or the `->*` with what is beside it, for an error.
+fn member_pointer_operator(node: Node<'_>) -> Option<&'static str> {
+    let operator = node.child_by_field_name("operator");
+    if operator.is_some_and(|o| o.kind() == ".*") {
+        return Some(".*");
+    }
+    if !node.has_error() {
+        return None;
+    }
+    let errors = children(node).into_iter().filter(Node::is_error);
+    errors.map(children).find_map(|parts| {
+        if parts.iter().any(|c| c.kind() == "->*") {
+            return Some("->*");
+        }
+        let is_arrow = operator.is_some_and(|o| o.kind() == "->");
+        let is_star = parts.first().is_some_and(|c| c.kind() == "*");
+        (is_arrow && is_star).then_some("*")
+    })
+}
+
+/// Whether `product` is `p->*(m) = v`, which the grammar reads as `p->` with no name times `(m) = v`.
+fn is_split_member_pointer(product: Node<'_>) -> bool {
+    product.kind() == "binary_expression"
+        && product
+            .child_by_field_name("left")
+            .filter(|left| left.kind() == "field_expression")
+            .and_then(|left| left.child_by_field_name("field"))
+            .is_some_and(|field| field.is_missing())
 }
 
 /// Whether the node `path` leads to is in the condition of an `#if`, which the preprocessor reads.

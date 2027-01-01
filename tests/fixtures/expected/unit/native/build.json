@@ -202,7 +202,7 @@
   "leveldb: rows of layers": {"rows":1,"sha256":"770a0a890aac5e0f5763fe40c281d72aa24bbd3668b9b7daa3c8db96cc0f28b2"},
   "leveldb: rows of may_edges": {"rows":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
   "leveldb: rows of misses": {"rows":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
-  "leveldb: rows of parsed": {"rows":137,"sha256":"c1fe3d2ec40608b0cedaf9d7dfb5e9d38f64d06881d73d90d504d6dce4078565"},
+  "leveldb: rows of parsed": {"rows":137,"sha256":"e3421ccb9f116d25dcae2d1f6b8eb3fedbd93e3c0b7e7cbcab3fbf3e902953d2"},
   "leveldb: rows of shape_columns": {"rows":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
   "leveldb: rows of shape_foreign_keys": {"rows":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
   "leveldb: rows of symbols": {"rows":3171,"sha256":"a041792f0b963584ef89729286c9cd1fa2047bf39f562dc92192d8975f7ad3aa"},
