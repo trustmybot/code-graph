@@ -188,7 +188,7 @@ function holds(strategy: "name-based" | "type-based"): void {
     const [card] = lookupSymbol(db, strategy, "Cart.count", "shop/Cart.java").cards;
     const lineOf = (site: string): number => siteOf(site).line;
     const byName = (refs: { qualifiedName: string; lines: number[] }[]) => refs.map((r) => [r.qualifiedName, r.lines] as const).sort();
-    const through = strategy === "type-based" ? [["Cart.over", [lineOf("through-value")]] as const] : [];
+    const through: [string, number[]][] = strategy === "type-based" ? [["Cart.over", [lineOf("through-value")]]] : [];
     expect(byName(card!.fieldReaders)).toEqual([
       ["Cart.Line.of", [lineOf("inner")]],
       ["Cart.Line.outer", [lineOf("outer-this")]],

@@ -233,7 +233,7 @@ function holds(strategy: "name-based" | "type-based"): void {
     const lineOf = (site: string): number => siteOf(site).line;
     const byName = (refs: { qualifiedName: string; lines: number[] }[]) => refs.map((r) => [r.qualifiedName, r.lines] as const).sort();
     const count = card("Cart.count", "shop/cart.go");
-    const over = strategy === "type-based" ? [["over", [lineOf("parameter")]] as const] : [];
+    const over: [string, number[]][] = strategy === "type-based" ? [["over", [lineOf("parameter")]]] : [];
     expect(byName(count.fieldReaders)).toEqual([
       ["Cart.Add", [lineOf("assigned"), lineOf("address")]],
       // A card names a function literal by the function around it.
