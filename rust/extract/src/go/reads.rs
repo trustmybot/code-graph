@@ -57,6 +57,21 @@ pub fn is_read(node: Node<'_>) -> bool {
     }
 }
 
+/// Whether a selector is written, in parentheses or not: a target of an assignment, `x.f += 1` among
+/// them, of a range clause or of a receive, and what `++` or `--` steps ("Assignment statements",
+/// "IncDec statements", "For statements"). An element written into `x.f[i]` reads `x.f`.
+pub fn is_written(node: Node<'_>) -> bool {
+    let mut at = node;
+    while let Some(parent) = at.parent() {
+        match parent.kind() {
+            "parenthesized_expression" => at = parent,
+            "expression_list" | "range_clause" | "receive_statement" => return !is_read(at),
+            kind => return matches!(kind, "inc_statement" | "dec_statement"),
+        }
+    }
+    false
+}
+
 /// Whether an identifier is a key that names a struct's field or is read, by the literal's type, which
 /// is not written there.
 pub fn may_be_read(node: Node<'_>) -> bool {

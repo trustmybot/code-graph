@@ -235,7 +235,7 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
 
   test("a file's package and its imports are stored as no edge", () => {
     const kinds = read((db) => db.query("SELECT DISTINCT kind FROM edges WHERE layer = ? ORDER BY 1").all(MAIN_LAYER)) as { kind: string }[];
-    expect(kinds.map((k) => k.kind)).toEqual(["calls", "references", "uses_type"]);
+    expect(kinds.map((k) => k.kind)).toEqual(["calls", "references", "uses_type", "writes_field"]);
   });
 
   test("the card lists the readers of both files", () => {

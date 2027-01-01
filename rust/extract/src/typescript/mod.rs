@@ -5,6 +5,7 @@
 //! of repair.ts.
 mod data_members;
 mod exports;
+mod field_uses;
 mod files;
 mod function_values;
 pub mod globals;
@@ -40,6 +41,7 @@ use crate::tree16::{
     end_point, normalized_hash, signature_of, start, start_point,
 };
 use data_members::{DataMembers, interface_bases};
+use field_uses::{FieldTypes, FieldUse, NamespaceFields, may_use_field};
 use files::FilesUsed;
 use function_values::FunctionValues;
 use load::{Loads, Taken, UNKNOWN_TEXT_MAX};
@@ -836,7 +838,6 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
     let Some(body) = field(cls, "body") else {
         return Vec::new();
     };
-    let mut declared: Vec<String> = Vec::new();
     // Each declared name, and whether on the class: `static open()` declares no `this.open` of an object.
     let mut places: HashSet<(String, bool)> = HashSet::new();
     let mut fields: HashSet<String> = HashSet::new();
@@ -847,22 +848,19 @@ fn fields_of(src: &Source16, cls: Node<'_>) -> Vec<String> {
     {
         let key = member_key(m);
         if let Some(k) = key {
-            let name = key_text(src, k);
-            places.insert((name.clone(), is_static(m)));
-            if !declared.contains(&name) {
-                declared.push(name);
-            }
+            places.insert((key_text(src, k), is_static(m)));
         }
         if key.is_none() || !is_constructor(src, m) {
             continue;
         }
         fields.extend(parameter_properties(src, m).into_iter().map(|(_, n)| n));
     }
-    for n in &declared {
-        if member_of(src, cls, n) == Some(Member::Value) {
-            fields.insert(n.clone());
-        }
-    }
+    let members = scope::members_of(src, cls).into_iter();
+    fields.extend(
+        members
+            .filter(|(_, member)| *member == Member::Value)
+            .map(|(name, _)| name),
+    );
     for a in descendants_of_type(body, &["assignment_expression"]) {
         let left = field(a, "left");
         let object = left
@@ -1507,6 +1505,8 @@ struct Walk<'t, 's> {
     type_rows: HashMap<usize, usize>,
     /// The rows of the types a namespace or a block declares.
     types_below: HashSet<usize>,
+    /// The declarations of the type at each row.
+    types_written: HashMap<usize, Vec<Node<'t>>>,
     /// The rows of each name, of the first `rows_named` symbols (`file_symbol`).
     rows_by_name: HashMap<String, Vec<usize>>,
     rows_named: usize,
@@ -1514,6 +1514,14 @@ struct Walk<'t, 's> {
     classes: HashMap<String, Node<'t>>,
     /// The functions and classes met as values so far, joined at the end (`write_function_values`).
     function_values: FunctionValues<'t>,
+    /// The accesses of a field met so far, looked up once every symbol is made (`write_field_uses`).
+    field_uses: Vec<FieldUse<'t>>,
+    namespace_fields: NamespaceFields,
+    field_types: FieldTypes<'t>,
+    /// The names the class merged with an interface declares, by its body.
+    merged_names: HashMap<usize, HashSet<String>>,
+    /// Whether the file declares a namespace, whose variables a bare name may read.
+    has_namespace: bool,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -2028,6 +2036,12 @@ impl<'t> Walk<'t, '_> {
                 heritage: in_heritage(node) && (at.written_type.is_some() || at.cls.is_some()),
             });
         }
+        if may_use_field(t) && (self.has_namespace || !t.contains("identifier")) {
+            self.field_uses.push(FieldUse {
+                scope: at.scope,
+                at: node,
+            });
+        }
         if t == "jsx_attribute" {
             for used in selectors::selector_uses(src, node) {
                 self.push_once(ExtractedEdge {
@@ -2081,8 +2095,10 @@ impl<'t> Walk<'t, '_> {
                     .map_or_else(|| n.clone(), |c| format!("{c}.{n}"));
                 let key = format!("field\u{0}{}", start(f));
                 let row = self.definition(f, labels::FIELD, qualified, at.container, Some(key));
+                let symbol = self.out.symbol_mut(row);
+                symbol.on_type = is_static(f).then_some(1);
                 if at.cls.is_none() {
-                    self.out.symbol_mut(row).reach = Some("member".to_string());
+                    symbol.reach = Some("member".to_string());
                 }
             }
         } else if t == "interface_declaration" {
@@ -2100,6 +2116,10 @@ impl<'t> Walk<'t, '_> {
                 inner.container = row;
                 inner.written_type = Some(row);
             }
+        } else if t == "property_signature" {
+            self.property_field(node, at.container);
+        } else if t == "internal_module" || t == "module" {
+            self.namespace(node);
         } else if METHOD_SIGNATURES.contains(&t) {
             if let Some((owner, method, key)) = bodiless_method(src, node) {
                 let row = self.definition(
@@ -2536,7 +2556,7 @@ impl<'t> Walk<'t, '_> {
                 let of = this_class(object);
                 let own = of.and_then(|c| field(c, "name")).map(|n| text(src, n));
                 if let (Some(of), Some(_)) = (of, &own) {
-                    bound = Some(if member_of(src, of, member) == Some(Member::Value) {
+                    bound = Some(if self.class_member(of, member) == Some(Member::Value) {
                         "value"
                     } else {
                         "self"
@@ -2627,7 +2647,7 @@ impl<'t> Walk<'t, '_> {
         let own_field = object.kind() == "this"
             && this_class(object)
                 .and_then(|c| field(c, "body"))
-                .is_some_and(|body| class_fields(src, body).iter().any(|(_, n)| *n == name));
+                .is_some_and(|body| self.has_own_field(body, &name));
         if own_field {
             return None;
         }
@@ -3035,10 +3055,16 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         type_uses: Vec::new(),
         type_rows: HashMap::new(),
         types_below: HashSet::new(),
+        types_written: HashMap::new(),
         rows_by_name: HashMap::new(),
         rows_named: 0,
         classes: classes_by_place(&text, root),
         function_values: FunctionValues::default(),
+        field_uses: Vec::new(),
+        namespace_fields: NamespaceFields::default(),
+        field_types: FieldTypes::default(),
+        merged_names: HashMap::new(),
+        has_namespace: !descendants_of_type(root, &["internal_module", "module"]).is_empty(),
     };
     let top = Around {
         scope: 0,
@@ -3049,6 +3075,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     };
     walk.visit(root, &top);
     walk.write_type_uses(root);
+    walk.write_field_uses();
     walk.keep_sql_params(root);
     let own_exports = exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads);
     let in_place = own_exports.iter().filter_map(|(_, own)| match own {

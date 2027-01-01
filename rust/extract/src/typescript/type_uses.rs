@@ -6,7 +6,9 @@ use std::collections::hash_map::Entry;
 
 use tree_sitter::Node;
 
-use super::scope::{binding as value_binding, binds_name, type_parameter};
+use super::scope::{
+    binding as value_binding, binds_name, exported_in, type_parameter, unwrapped_namespace,
+};
 use super::{
     CLASS_DECLARATIONS, Walk, declaring_scope, field, innermost_declaration, line, named, scope_id,
     scope_path, text,
@@ -42,14 +44,14 @@ pub(super) struct TypeUse<'t> {
 
 /// What a name in a type position is looked up as.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Space {
+pub(super) enum Space {
     Type,
     /// The name before the dot of `ns.Row` and `Color.Red`: a namespace or an enum.
     Qualifier,
 }
 
 /// What the scopes around a use bind its name to.
-enum Binding<'t> {
+pub(super) enum Binding<'t> {
     Declared(Node<'t>),
     /// A type parameter, or a declaration that is no node of the graph.
     Hidden,
@@ -152,10 +154,24 @@ fn declared_name<'t>(declaration: Node<'t>) -> Option<Node<'t>> {
 }
 
 /// Each scope read so far, with its declarations of a type or a namespace by name.
-type Scopes<'t> = HashMap<usize, HashMap<String, Vec<Node<'t>>>>;
+#[derive(Default)]
+pub(super) struct Scopes<'t> {
+    read: HashMap<usize, HashMap<String, Vec<Node<'t>>>>,
+    /// The other blocks of each namespace (`ReceiverTypes::blocks`).
+    blocks: HashMap<usize, Vec<Node<'t>>>,
+}
+
+impl<'t> Scopes<'t> {
+    pub(super) fn new(blocks: HashMap<usize, Vec<Node<'t>>>) -> Self {
+        Self {
+            blocks,
+            ..Default::default()
+        }
+    }
+}
 
 /// What binds `name`, written at `node`, in the scopes around it.
-fn binding<'t>(
+pub(super) fn binding<'t>(
     node: Node<'t>,
     name: &str,
     space: Space,
@@ -183,9 +199,14 @@ fn binding<'t>(
                 return Binding::Hidden;
             }
         }
-        let declared = scopes.entry(at.id()).or_insert_with(|| {
+        let others = scopes.blocks.get(&at.id());
+        let declared = scopes.read.entry(at.id()).or_insert_with(|| {
             let mut by_name: HashMap<String, Vec<Node<'t>>> = HashMap::new();
-            for d in declarations_in(at) {
+            let others = others.into_iter().flatten();
+            let shared = others
+                .flat_map(|block| exported_in(*block))
+                .map(|s| unwrapped_namespace(innermost_declaration(s)));
+            for d in declarations_in(at).into_iter().chain(shared) {
                 if let Some(n) = declared_name(d) {
                     by_name.entry(text(src, n)).or_default().push(d);
                 }
@@ -258,6 +279,7 @@ impl<'t> Walk<'t, '_> {
     /// Keeps `row` as the symbol the type declaration `node` is.
     pub(super) fn keep_type_row(&mut self, node: Node<'t>, row: usize) {
         self.type_rows.insert(node.id(), row);
+        self.types_written.entry(row).or_default().push(node);
         if !scope_path(self.src, node).is_empty() {
             self.types_below.insert(row);
         }
@@ -287,7 +309,7 @@ impl<'t> Walk<'t, '_> {
         let mut lookup = Lookup {
             namespaces: namespace_imports(self.src, root),
             values,
-            scopes: HashMap::new(),
+            scopes: Scopes::new(self.types.blocks().clone()),
         };
         // The place in `edges` of each use kept.
         let mut seen: HashMap<(usize, Option<usize>, String), usize> = HashMap::new();

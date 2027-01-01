@@ -383,6 +383,7 @@ struct Heard<'a> {
     places: Vec<String>,
     made: Vec<MadeNode>,
     accesses: Vec<AccessAnswer>,
+    unanswered: HashSet<usize>,
 }
 
 impl Heard<'_> {
@@ -407,6 +408,10 @@ impl ToolSink for Heard<'_> {
     }
     fn accessed(&mut self, answers: Vec<AccessAnswer>) {
         self.accesses = answers;
+    }
+
+    fn unanswered(&mut self, accesses: Vec<usize>) {
+        self.unanswered = accesses.into_iter().collect();
     }
 }
 
@@ -489,6 +494,7 @@ fn make_nodes(
             fields: None,
             data: None,
             getter: None,
+            on_type: None,
             sql_params: None,
             java: None,
         });
@@ -758,6 +764,8 @@ pub(crate) fn tool_edges(
                         path: file.clone(),
                         holder: holder.to_string(),
                         name: own_name(&s.qualified_name).to_string(),
+                        start: s.start_line as u32,
+                        end: s.end_line as u32,
                     });
                     field_rows.push(symbol_offset + i);
                 }
@@ -820,6 +828,7 @@ pub(crate) fn tool_edges(
             places: Vec::new(),
             made: Vec::new(),
             accesses: Vec::new(),
+            unanswered: HashSet::new(),
         };
         let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             opened.answer_beside(&input, &left_out, &mut heard)
@@ -829,6 +838,7 @@ pub(crate) fn tool_edges(
             places: read_places,
             made,
             accesses: access_answers,
+            unanswered,
             ..
         } = heard;
         // A tool that learned it cannot run only once asked is recorded as one that did not open.
@@ -913,16 +923,21 @@ pub(crate) fn tool_edges(
             }
         }
         for (i, answer) in access_answers.into_iter().enumerate() {
-            if let Some(&(row, kind)) = access_rows.get(i) {
+            if let Some(&(row, kind)) = access_rows.get(i).filter(|_| !unanswered.contains(&i)) {
                 // javac is given no library, so what it cannot tell is left to name-based resolution,
                 // and so is `Outer.Inner`, written as a field's read is, when it names a type. Python's
-                // tools answer for the methods read alone, and leave the rest to it.
+                // tools answer for the methods read alone, and leave the rest to it. go/types names no
+                // field in a file it does not check, and rust-analyzer none in a file it does not load
+                // nor in code it finds an error in. Only Java's tool is asked for a use of a type.
                 let named = if kind == TYPE_USE {
                     &answer.accessors
                 } else {
                     &answer.fields
                 };
-                let by_name = langs.contains(&"java") || langs.contains(&"python");
+                let by_name = kind == TYPE_USE
+                    || ["java", "python", "go", "rust"]
+                        .iter()
+                        .any(|l| langs.contains(l));
                 if named.is_empty() && answer.methods.is_empty() && by_name {
                     continue;
                 }

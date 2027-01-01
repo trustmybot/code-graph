@@ -23,6 +23,9 @@ pub const LOADED: &str = "loaded";
 /// The same, of a name a variable of the file itself holds, `local`: when the module gives no
 /// definition of the repo, the name is that variable.
 pub const LOADED_VARIABLE: &str = "loaded-variable";
+/// The `bound` of an access of a field on a class or a namespace itself, `Cart.count`, in TypeScript
+/// and JavaScript: `hint` names it, and its members are its `on_type` ones.
+pub const ON_TYPE: &str = "type";
 /// The hint of an `imports` edge whose module's path cannot be known from the file, and of a `runs` edge
 /// whose process gets arguments that cannot; its `dst_name` is the text of the path or the arguments. No package name or relative path is spelled so.
 pub const UNKNOWN_PATH: &str = "<unknown path>";
@@ -140,6 +143,7 @@ pub struct ExtractedSymbol {
     pub default_export: Option<u32>,
     /// A class's bases by the names its file gives them, '' for one no lookup follows
     /// (`bases`). In Python, a dotted one, `conf.Shop`, starts with a name the file's imports bind.
+    /// In Go, the types a struct embeds, whose fields it promotes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bases: Option<Vec<String>>,
     /// The names a class's own body binds to anything but a method (`fields`).
@@ -153,6 +157,10 @@ pub struct ExtractedSymbol {
     /// 1 on the getter of an accessor that has a setter too (`getter`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// 1 on a TypeScript or JavaScript field of the type itself and not of its objects: a `static`
+    /// one, or a namespace's variable (`onType`).
+    #[serde(rename = "onType", skip_serializing_if = "Option::is_none")]
+    pub on_type: Option<u32>,
     /// The parameters a function hands unchanged to a database call as its SQL (`sqlParams`).
     #[serde(rename = "sqlParams", skip_serializing_if = "Option::is_none")]
     pub sql_params: Option<Vec<ArgumentPlace>>,
@@ -211,7 +219,7 @@ pub struct JavaFacts {
     /// 1 on a type with a syntax error in its declaration: what it does not show it may still have.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broken: Option<u32>,
-    /// 1 on a type or a constant that is public.
+    /// 1 on a type or a field that is public.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public: Option<u32>,
     /// 1 on one that is protected, and on one that is private; with none of the three, its package
@@ -228,7 +236,8 @@ pub struct JavaFacts {
     /// the one of its name its type has.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub through_type: Option<u32>,
-    /// 1 on such a method when it is static, and on a member type that is.
+    /// 1 on such a method when it is static, on a member type that is, and on a static field that is no
+    /// constant.
     #[serde(default, rename = "static", skip_serializing_if = "Option::is_none")]
     pub is_static: Option<u32>,
 }
@@ -278,7 +287,8 @@ pub struct ExtractedEdge {
     /// module as an import writes it, then each name looked up from there; on an `import`
     /// statement's edge, the module the statement binds. On a use of a type, see `TYPE_USE`. On a
     /// call in Rust of a name the file's own scopes do not prove, the module that may declare it, as
-    /// `ModuleItem::Used` writes one, then its name there.
+    /// `ModuleItem::Used` writes one, then its name there. On a use of a field in Rust, the path of
+    /// the type that declares the field, with the `hint` and the `bound` a use of that type has.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key: Option<Vec<String>>,
     /// On a call of a holder, a parameter or a class's field, the default value the file gives it
@@ -300,7 +310,7 @@ pub struct ExtractedEdge {
     /// types a class implements from those it only names.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub heritage: Option<u32>,
-    /// On a constant, a method reference, a call or a use of a type that another Java file may
+    /// On a field, a method reference, a call or a use of a type that another Java file may
     /// declare: how the file names the type (`java`). `key` holds the canonical names its first
     /// name may have.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -309,6 +319,10 @@ pub struct ExtractedEdge {
     /// where it is written (`c`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub c: Option<Box<CUse>>,
+    /// On a `reads_field` or a `writes_field` edge in C or C++: how the object whose field it names is
+    /// written (`field`). One with none is for a tool alone to answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<Box<CAccess>>,
     /// On a `calls` edge of C++ that no call expression writes: what the syntax says of it. It is a
     /// call only where its target is a class of the repo.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,7 +364,7 @@ pub enum JavaName {
     /// What is before a `.` or a `::` in an expression: a variable or a type.
     #[default]
     Value,
-    /// An expression's simple name: a variable, here a constant.
+    /// An expression's simple name, or the name after `this.` or `super.`: a variable, here a field.
     Constant,
     /// A type's: the edge goes to that type, not to a member of it.
     Type,
@@ -547,6 +561,23 @@ pub struct HeaderFacts {
     pub nominated: Vec<(String, CName)>,
     /// The macros the file defines as something that may be a type.
     pub macros: Vec<String>,
+    /// The members of the file's types.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<CMember>,
+}
+
+/// A member of a type of a C or C++ file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CMember {
+    /// The type's row in the file, and its candidate's id once handed to the resolver, as `field`'s.
+    pub of: usize,
+    pub name: String,
+    /// The row of the field. None for a name that is no field's: it hides what a base, or the class
+    /// around, has under that name. With no name, the class may have a member of any name.
+    pub field: Option<usize>,
+    /// The one type a field is declared with, looked up in its own, and how many pointers away.
+    pub is: Option<(CName, i32)>,
+    pub when: Vec<String>,
 }
 
 /// An `#include` of a path as the file writes it, in `<` and `>` when `system`.
@@ -573,7 +604,9 @@ pub enum CNameIs {
     /// A type with a body: its row in the file, and its candidate's id once handed to the resolver.
     /// `tag` when the name is written after `struct`, `union`, `enum` or `class`, and not given by a
     /// `typedef` (C11 6.2.3). `internal` in an unnamed namespace, whose names no other file means.
-    /// `bases` are a class's, None for one no lookup follows.
+    /// `bases` are a class's, None for one no lookup follows. `open` when it may have a member of any
+    /// name: a template's parameter makes one more base, which `bases` leaves out, or a macro is called
+    /// among its members.
     Type {
         row: usize,
         tag: bool,
@@ -581,6 +614,8 @@ pub enum CNameIs {
         internal: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bases: Vec<Option<CName>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        open: bool,
     },
     /// A type declared with no body, `struct foo;`.
     Forward,
@@ -609,6 +644,61 @@ pub struct CUse {
     pub scope: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when: Vec<String>,
+}
+
+/// How C or C++ code names a field, whose own name is the edge's: the object it starts at, the
+/// members read from there on the way, `at` in `p->at.x`, and how many pointers the field is away from
+/// the last of them. `scope` and `when` are where it is written, as on a `CUse`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CAccess {
+    pub object: CObject,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<CStep>,
+    #[serde(default, skip_serializing_if = "is_at_hand")]
+    pub through: i32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub when: Vec<String>,
+}
+
+fn is_at_hand(n: &i32) -> bool {
+    *n == 0
+}
+
+/// One member read from an object, by its name, and how many pointers away it is from what is before
+/// it: 1 in `p->x` and in `a[0].x`, 0 in `v.x`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CStep(pub String, pub i32);
+
+/// What an access of a field starts at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CObject {
+    /// `this`.
+    This,
+    /// The first name, a step's or the field's, is written alone: a member of the class around or of
+    /// one around that; where none has it, the file's variable of that name, when one is declared with
+    /// a type. `until` is the scope of the innermost class around whose template has a parameter of the
+    /// name: nothing around that class is meant ([temp.local]).
+    Bare {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        variable: Option<CTyped>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
+    },
+    /// A variable, a cast or a class's name, by its type.
+    Typed(CTyped),
+}
+
+/// A type's name, and how many pointers to it a value holds. `at` is where it is written, its scope
+/// and conditions, when not where the access is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CTyped {
+    pub name: CName,
+    pub pointers: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<(String, Vec<String>)>,
 }
 
 /// What a name of a Rust module is (`ExtractedExport::Item`).

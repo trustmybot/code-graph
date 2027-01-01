@@ -8,7 +8,10 @@
 //! - unresolved, otherwise, with the reason rust-analyzer's facts give.
 //!
 //! A name written as a call in a macro's input is a call when the symbol at it is a function or a
-//! method, and is then answered as above; any other name there is dropped. The files are parsed
+//! method, and is then answered as above; any other name there is dropped.
+//!
+//! A use of a field is answered with the field's node where the symbol at its name is a field
+//! defined in the repo at one place, in a macro's input too. The files are parsed
 //! over their UTF-16 text, as web-tree-sitter parses them, so every offset is the TypeScript one's.
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -19,11 +22,13 @@ use tree_sitter::{Node, Parser, Tree};
 
 use super::RustAnalyzerOutput;
 use super::scip::{
-    ENCODING_UTF16, KIND_ENUM_MEMBER, ROLE_DEFINITION, ScipDocument, VALUE_KINDS,
+    ENCODING_UTF16, KIND_ENUM_MEMBER, KIND_FIELD, ROLE_DEFINITION, ScipDocument, VALUE_KINDS,
     is_builtin_derive, is_free_function, is_function, is_local, owner_of_type, package_of,
     trait_impl_method, trait_impl_method_descriptor,
 };
-use crate::contract::{MayEdgeGroup, ToolAnswer, ToolInput, UnresolvedReason};
+use crate::contract::{
+    AccessAnswer, MayEdgeGroup, ToolAnswer, ToolCall, ToolField, ToolInput, UnresolvedReason,
+};
 
 /// PositionEncoding in scip.proto: a character is a UTF-8 byte.
 pub const ENCODING_UTF8: u64 = 1;
@@ -692,6 +697,45 @@ impl<'a> Answers<'a> {
         Answer::Unresolved(Some(UnresolvedReason::NoDeclaration))
     }
 
+    /// Where the field the name at a place uses is defined in the repo; None when rust-analyzer names
+    /// no one field of it there, or reports an error inside the field's object. The short form of a
+    /// struct expression or pattern, `T { x }`, names a local variable too.
+    pub fn field_at(&self, file: &str, pos: usize, length: usize) -> Option<&Definition> {
+        let (doc, scip) = self.document(file)?;
+        let text = self.texts.get(file)?;
+        let (line, column) = place_of(&text.units, &text.starts, pos, scip.encoding);
+        let mut fields = self
+            .symbols_at(doc, line, column)?
+            .iter()
+            .filter(|s| !is_local(s));
+        let (Some(symbol), None) = (fields.next(), fields.next()) else {
+            return None;
+        };
+        if self.kinds.get(symbol) != Some(&KIND_FIELD)
+            || self.twice.contains(symbol)
+            || self.in_error_before(file, pos, length)
+        {
+            return None;
+        }
+        self.defined.get(symbol)
+    }
+
+    /// Whether rust-analyzer reports an error in the field expression that ends with the name at
+    /// `pos`, its object included; for a field named any other way, at the name.
+    fn in_error_before(&self, file: &str, pos: usize, length: usize) -> bool {
+        let Some(here) = self.errors.get(file) else {
+            return false;
+        };
+        let Some(tree) = self.tree_of(file) else {
+            return true;
+        };
+        let from = descendant(tree.root_node(), pos, pos + length)
+            .and_then(|name| name.parent())
+            .filter(|parent| parent.kind() == "field_expression")
+            .map_or(pos, start);
+        here.iter().any(|(s, e)| *s < pos + length && *e > from)
+    }
+
     /// A name written as a call in a macro's input: a call when the one symbol at it is a function
     /// or a method, and no call when its symbols are anything else. With no symbol at it, it is a
     /// call rust-analyzer does not resolve when rust-analyzer names the macro, and unread when it
@@ -844,8 +888,54 @@ impl<'a> Answers<'a> {
     }
 }
 
+/// The answers for the graph's uses of a field, one for each, in order: the field node the definition
+/// rust-analyzer gives is, in its file, of its name, its lines holding the definition's; when two hold
+/// it, the one that starts on its line. Empty when it proves none, and for a use of a type.
+pub fn answer_fields(
+    fields: &[ToolField],
+    accesses: &[ToolCall],
+    answers: &Answers,
+) -> Vec<AccessAnswer> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, field) in fields.iter().enumerate() {
+        let name = identifier_name(&field.name);
+        by_name.entry(name).or_default().push(index);
+    }
+    let field_of = |used: &ToolCall| -> Option<usize> {
+        // No lookup for the name of no field of the repo.
+        let named = by_name.get(identifier_name(&used.name))?;
+        let length = used.name.encode_utf16().count();
+        let d = answers.field_at(&used.path, used.pos as usize, length)?;
+        let holding: Vec<usize> = named
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let f = &fields[i];
+                f.path == d.file
+                    && identifier_name(&f.name) == d.name
+                    && (f.start..=f.end).contains(&d.line)
+            })
+            .collect();
+        match holding[..] {
+            [] => None,
+            [one] => Some(one),
+            _ => {
+                let mut there = holding.iter().filter(|&&i| fields[i].start == d.line);
+                there.next().filter(|_| there.next().is_none()).copied()
+            }
+        }
+    };
+    accesses
+        .iter()
+        .map(|used| AccessAnswer {
+            fields: field_of(used).into_iter().collect(),
+            ..Default::default()
+        })
+        .collect()
+}
+
 /// The answers for the graph's calls, one per call, in order.
-pub fn answer_calls(input: &ToolInput, out: &RustAnalyzerOutput) -> Vec<ToolAnswer> {
+pub fn answer_calls(input: &ToolInput, answers: &Answers) -> Vec<ToolAnswer> {
     let mut nodes_by_file: HashMap<&str, Vec<usize>> = HashMap::new();
     for (index, node) in input.nodes.iter().enumerate() {
         nodes_by_file
@@ -892,7 +982,6 @@ pub fn answer_calls(input: &ToolInput, out: &RustAnalyzerOutput) -> Vec<ToolAnsw
             _ => unresolved(Some(UnresolvedReason::Ambiguous)),
         }
     };
-    let answers = Answers::new(&input.files, out);
     input
         .calls
         .iter()

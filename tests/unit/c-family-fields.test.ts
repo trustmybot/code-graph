@@ -218,6 +218,31 @@ describe("every C++ field is a node", () => {
   });
 });
 
+describe("a macro the grammar does not know takes no name away and makes none up", () => {
+  test("a function with a macro between its type and its name keeps its node and its calls", () => {
+    const text = `static const char *msg(int err) { return err ? "e" : ""; }
+const char * ZEXPORT zError(int err) { return msg(err); }
+int user(void) { return zError(1) != 0; }
+`;
+    const { symbols, edges } = extractFile(parsers, "lib/z.c", "c", text);
+    const named = (row: number | undefined) => (row === undefined ? undefined : symbols[row]!.qualified_name);
+    expect(symbols.filter((s) => s.kind === "function").map((s) => s.qualified_name)).toEqual(["msg", "zError", "user"]);
+    expect(edges.filter((e) => e.kind === "calls").map((e) => [named(e.src), named(e.target)])).toEqual([["zError", "msg"], ["user", "zError"]]);
+  });
+
+  test("the parameters of a function template on the lines after a macro are no fields of the namespace", () => {
+    const text = `namespace lib {
+NS_BEGIN
+template <typename T>
+bool P(const std::string& input, std::vector<T>* out);
+int after;
+}
+`;
+    const { symbols } = extractFile(parsers, "lib/p.cc", "cpp", text);
+    expect(fieldsOf(symbols).map((s) => s.qualified_name)).toEqual(["lib.after"]);
+  });
+});
+
 describe("every C field is a node", () => {
   test("each member of a struct or union with a tag or a typedef name is one field; an anonymous union's members are the struct's", () => {
     const fields = fieldsOf(extractC().symbols);

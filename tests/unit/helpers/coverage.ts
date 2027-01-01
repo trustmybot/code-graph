@@ -92,9 +92,11 @@ export function compilerFunctions(relPath: string, text: string): string[] {
 }
 
 /**
- * Each class field the TypeScript compiler finds, as `start-end` lines (CODE_GRAPH.md, "Kinds of
- * symbol": Field): each property declaration of a class whose value is no function, and each
- * parameter property of a constructor. A property declaration whose value is a function is a
+ * Each field the TypeScript compiler finds, as `start-end` lines (CODE_GRAPH.md, "Kinds of
+ * symbol": Field): each property declaration of a class whose value is no function, each
+ * parameter property of a constructor, each property of an interface or of an alias of an object
+ * type, once for the declarations of one interface and none for one its class declares too, and each
+ * variable of a namespace that holds no function. A property declaration whose value is a function is a
  * function, listed by {@link compilerFunctions} instead.
  */
 export function compilerFields(relPath: string, text: string): string[] {
@@ -106,7 +108,33 @@ export function compilerFields(relPath: string, text: string): string[] {
     while (v !== undefined && (ts.isParenthesizedExpression(v) || ts.isAsExpression(v) || ts.isSatisfiesExpression(v) || ts.isNonNullExpression(v) || ts.isTypeAssertionExpression(v))) v = v.expression;
     return v !== undefined && (ts.isArrowFunction(v) || ts.isFunctionExpression(v));
   };
+  /** The names of the properties a class or an interface of this name declares in the same scope. */
+  const seen = new Set<string>();
+  const ownedByClass = (holder: ts.InterfaceDeclaration, name: string): boolean =>
+    (ts.isSourceFile(holder.parent) || ts.isBlock(holder.parent) || ts.isModuleBlock(holder.parent)) &&
+    holder.parent.statements.some((s) => ts.isClassDeclaration(s) && s.name?.text === holder.name.text && s.members.some((m) => m.name?.getText(file) === name));
+  const property = (node: ts.PropertySignature): void => {
+    const holder = ts.isInterfaceDeclaration(node.parent) ? node.parent : ts.isTypeAliasDeclaration(node.parent.parent) ? node.parent.parent : undefined;
+    if (holder === undefined) return;
+    const name = node.name.getText(file);
+    const key = `${holder.parent.pos} ${holder.name.text} ${name}`;
+    if (seen.has(key) || (ts.isInterfaceDeclaration(holder) && ownedByClass(holder, name))) return;
+    seen.add(key);
+    out.push(lines(node));
+  };
+  /** The names a variable's own name or pattern binds. */
+  const bound = (name: ts.BindingName): number => (ts.isIdentifier(name) ? 1 : name.elements.reduce((n, e) => n + (ts.isBindingElement(e) ? bound(e.name) : 0), 0));
+  const variable = (node: ts.VariableDeclaration): void => {
+    if (!ts.isVariableDeclarationList(node.parent) || (ts.isIdentifier(node.name) && isFunction(node.initializer))) return;
+    const statement = ts.isVariableStatement(node.parent.parent) ? node.parent.parent : node.parent;
+    let scope: ts.Node = statement.parent;
+    if ((node.parent.flags & ts.NodeFlags.BlockScoped) === 0) while (!ts.isSourceFile(scope) && !ts.isFunctionLike(scope) && !ts.isClassStaticBlockDeclaration(scope) && !ts.isModuleBlock(scope)) scope = scope.parent;
+    if (!ts.isModuleBlock(scope) || !ts.isIdentifier(scope.parent.name) || (scope.parent.flags & ts.NodeFlags.GlobalAugmentation) !== 0) return;
+    for (let n = bound(node.name); n > 0; n--) out.push(lines(statement));
+  };
   const visit = (node: ts.Node): void => {
+    if (ts.isPropertySignature(node)) property(node);
+    if (ts.isVariableDeclaration(node)) variable(node);
     if (ts.isPropertyDeclaration(node) && ts.isClassLike(node.parent) && !isFunction(node.initializer)) out.push(lines(node));
     if (ts.isParameter(node) && ts.isParameterPropertyDeclaration(node, node.parent)) out.push(lines(node));
     ts.forEachChild(node, visit);
@@ -115,7 +143,7 @@ export function compilerFields(relPath: string, text: string): string[] {
   return out.sort();
 }
 
-/** Each TypeScript or JavaScript class field the code graph's extractor finds, as `start-end` lines. */
+/** Each TypeScript or JavaScript field the code graph's extractor finds, as `start-end` lines. */
 export function graphFields(parsers: Parsers, relPath: string, text: string): string[] {
   const lang = coveredLanguage(relPath);
   if (lang === null) throw new Error(`${relPath} is not TypeScript or JavaScript`);

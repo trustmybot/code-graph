@@ -6,10 +6,12 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use super::declarators::{hidden_by_member, is_misread_width};
+use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from, unread_names};
 use super::parse::{Blank, ConditionalReading, kind_of};
 use super::type_uses::{Made, Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
-use crate::contract::{Declares, ExtractedSymbol, labels};
+use crate::contract::{Declares, ExtractedSymbol, HeaderFacts, labels};
 use crate::cpp::constructions::{self, Construction, Initialized, Names};
 use crate::js::{is_space, trim};
 use crate::kit::member_hint;
@@ -19,7 +21,7 @@ use crate::tree16::{
 };
 
 /// The nodes a declarator names its entity by (C11 6.7.6; [dcl.decl]).
-const NAME_TYPES: &[&str] = &[
+pub(super) const NAME_TYPES: &[&str] = &[
     "identifier",
     "field_identifier",
     "qualified_identifier",
@@ -30,10 +32,11 @@ const NAME_TYPES: &[&str] = &[
 ];
 
 /// The declarators that wrap a name (C11 6.7.6; [dcl.meaning]).
-const WRAPPERS: &[&str] = &[
+pub(super) const WRAPPERS: &[&str] = &[
     "function_declarator",
     "pointer_declarator",
     "reference_declarator",
+    "variadic_declarator",
     "array_declarator",
     "init_declarator",
     "attributed_declarator",
@@ -82,6 +85,14 @@ pub(crate) const DECLARATION_HOLDERS: &[&str] = &[
     "for_range_loop",
     "condition_clause",
 ];
+
+/// Whether an enumeration's enumerators are named through it alone ([dcl.enum] p2).
+pub(super) fn is_scoped_enum(node: Node<'_>) -> bool {
+    node.kind() == "enum_specifier"
+        && children(node)
+            .iter()
+            .any(|c| matches!(c.kind(), "class" | "struct"))
+}
 
 /// The nodes that hold declarations in sequence and add no scope of their own: a conditional group
 /// and a linkage specification's body.
@@ -279,6 +290,11 @@ struct ClassInfo<'t> {
     functions: HashMap<String, Vec<Node<'t>>>,
     others: HashSet<String>,
     usings: HashSet<String>,
+    /// The functions it names as friends, which are no members of it ([class.friend]).
+    friends: HashSet<String>,
+    /// The names it may have by what the parser could not read ([`unread_names`]), and by its
+    /// declarators ([`hidden_by_member`]). They only hide a field from an access.
+    unread: HashSet<String>,
     nested: HashMap<String, Vec<usize>>,
 }
 
@@ -288,6 +304,11 @@ struct FnInfo<'t> {
     cls: Option<usize>,
     member: bool,
     ns: String,
+    /// Whether it is a member of a class of a function.
+    in_local_class: bool,
+    /// Whether its head states a type, as each function's does but a member's (C11 6.9.1; [dcl.fct]):
+    /// another's is a macro's.
+    has_type: bool,
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -392,6 +413,16 @@ struct Family<'t, 's> {
     made: Vec<Written<'t>>,
     made_names: HashSet<usize>,
     names: Names<'t>,
+    macros: HashSet<String>,
+    /// The nodes around the one visited, outermost first. Inside a function none is left out but the
+    /// body of a class.
+    path: Vec<Node<'t>>,
+    field_uses: Vec<FieldUse<'t>>,
+    field_rows: Vec<FieldRow<'t>>,
+    /// Where the members of a type may have ended before the parser says, by its row.
+    misread: HashMap<usize, usize>,
+    /// The variables declared outside every function, by name.
+    variables: HashMap<String, Vec<Variable<'t>>>,
 }
 
 /// A construction written with no call expression, waiting for the rules.
@@ -429,6 +460,12 @@ pub fn extract_family(
         made: Vec::new(),
         made_names: HashSet::new(),
         names: Names::default(),
+        macros: HashSet::new(),
+        path: Vec::new(),
+        field_uses: Vec::new(),
+        field_rows: Vec::new(),
+        misread: HashMap::new(),
+        variables: HashMap::new(),
     };
     let ctx = Ctx {
         prefix: Vec::new(),
@@ -442,8 +479,9 @@ pub fn extract_family(
         local: false,
         type_owner: None,
     };
-    family.visit_children(root, &ctx, None);
     let macros = family.macros(root, &reading.dropped);
+    family.macros = macros.clone();
+    family.visit_children(root, &ctx, None);
     family.calls(&macros);
     let made = family.proven_made(&macros);
     let reader = Reader {
@@ -456,7 +494,20 @@ pub fn extract_family(
     };
     reader.write_made(made, family.out);
     reader.write_uses(family.type_uses, family.out);
-    reader.write_facts(family.out);
+    reader.write_fields(family.field_uses, &family.variables, family.out);
+    let mut facts = HeaderFacts::default();
+    let hiding = family.class_infos.iter().flat_map(|class| {
+        let names = class.functions.keys().chain(&class.others);
+        names
+            .chain(&class.usings)
+            .chain(&class.unread)
+            .map(|name| (class.symbol, name.clone()))
+    });
+    let mut hiding: Vec<(usize, String)> = hiding.collect();
+    hiding.sort();
+    hiding.dedup();
+    reader.write_members(&family.field_rows, hiding, &mut facts);
+    reader.write_facts(facts, family.out);
 }
 
 impl<'t> Family<'t, '_> {
@@ -519,6 +570,15 @@ impl<'t> Family<'t, '_> {
             if parts.len() != 1 {
                 continue;
             }
+            if !fn_ {
+                let variable = Variable {
+                    scope: ctx.prefix.join("::"),
+                    declaration: decl,
+                    declarator: d,
+                };
+                let known = self.variables.entry(parts[0].clone()).or_default();
+                known.push(variable);
+            }
             let entry = NsEntry {
                 kind: if fn_ {
                     EntryKind::Declaration
@@ -564,7 +624,7 @@ impl<'t> Family<'t, '_> {
             let own = last_part(name, self.src);
             if !own.is_empty() {
                 let field = format!("{}.{own}", holder.0);
-                self.symbol_of(
+                let row = self.symbol_of(
                     labels::FIELD,
                     &field,
                     decl,
@@ -573,6 +633,39 @@ impl<'t> Family<'t, '_> {
                     exported,
                     None,
                 );
+                self.field_rows.push(FieldRow {
+                    of: holder.1,
+                    row,
+                    name: own,
+                    declaration: decl,
+                    declarator: d,
+                    is_held: self
+                        .misread
+                        .get(&holder.1)
+                        .is_none_or(|at| start(decl) < *at),
+                });
+            }
+        }
+    }
+
+    /// Records what the enumeration of `body` declares in the scope around it, for the lookup rules: a
+    /// scoped one declares nothing there ([dcl.enum] p11).
+    fn enumerators(&mut self, body: Node<'t>, ctx: &Ctx) {
+        if body.parent().is_some_and(is_scoped_enum) {
+            return;
+        }
+        for e in named(body) {
+            let name = (e.kind() == "enumerator")
+                .then(|| e.child_by_field_name("name"))
+                .flatten()
+                .map(|n| self.text(n));
+            let Some(name) = name.filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            if let Some(cls) = ctx.cls {
+                self.class_infos[cls].others.insert(name);
+            } else if !ctx.local {
+                self.add_entry(&ctx.ns, &name, Self::other_entry(e));
             }
         }
     }
@@ -602,6 +695,9 @@ impl<'t> Family<'t, '_> {
             }
         }
         let (Some(body), Some(own)) = (body, own.filter(|o| !o.is_empty())) else {
+            if let Some(body) = body.filter(|_| node.kind() == "enum_specifier") {
+                self.enumerators(body, ctx);
+            }
             self.visit_children(node, ctx, None);
             return;
         };
@@ -629,6 +725,8 @@ impl<'t> Family<'t, '_> {
             reach,
         );
         self.type_rows.insert(node.id(), symbol);
+        self.misread
+            .extend(misread_from(body).map(|at| (symbol, at)));
         if self.cpp && node.kind() != "enum_specifier" {
             self.out.symbol_mut(symbol).makes_objects = Some(1);
         }
@@ -646,27 +744,7 @@ impl<'t> Family<'t, '_> {
             ..ctx.clone()
         };
         if node.kind() == "enum_specifier" {
-            let scoped = children(node)
-                .iter()
-                .any(|c| matches!(c.kind(), "class" | "struct"));
-            for e in named(body) {
-                let n = if e.kind() == "enumerator" {
-                    e.child_by_field_name("name").map(|n| self.text(n))
-                } else {
-                    None
-                };
-                let Some(n) = n.filter(|n| !n.is_empty()) else {
-                    continue;
-                };
-                if scoped {
-                    continue;
-                }
-                if let Some(cls) = ctx.cls {
-                    self.class_infos[cls].others.insert(n);
-                } else if !ctx.local {
-                    self.add_entry(&ctx.ns, &n, Self::other_entry(e));
-                }
-            }
+            self.enumerators(body, ctx);
             if let Some(base) = node.child_by_field_name("base") {
                 self.visit(base, &inner, None);
             }
@@ -692,6 +770,8 @@ impl<'t> Family<'t, '_> {
             functions: HashMap::new(),
             others: HashSet::new(),
             usings: HashSet::new(),
+            friends: HashSet::new(),
+            unread: HashSet::new(),
             nested: HashMap::new(),
         };
         self.class_infos.push(info);
@@ -761,6 +841,10 @@ impl<'t> Family<'t, '_> {
             return;
         }
         let public = access == "public";
+        let unread = unread_names(m, &self.class_infos[cls].own, self.src);
+        self.class_infos[cls].unread.extend(unread);
+        let hidden = hidden_by_member(m, &self.class_infos[cls].own, self.src);
+        self.class_infos[cls].unread.extend(hidden);
         match m.kind() {
             "function_definition" => self.visit_function(m, ctx, Some(access), false),
             "field_declaration" | "declaration" => {
@@ -812,7 +896,7 @@ impl<'t> Family<'t, '_> {
                     };
                     if let Some((name, _)) = f {
                         let own = last_part(name, self.src);
-                        self.class_infos[cls].others.insert(own);
+                        self.class_infos[cls].friends.insert(own);
                     }
                     if c.kind() == "function_definition" {
                         self.visit_function(c, ctx, Some(access), true);
@@ -983,6 +1067,8 @@ impl<'t> Family<'t, '_> {
             cls,
             member: kind == labels::METHOD,
             ns,
+            in_local_class: is_member && ctx.local,
+            has_type,
         });
         let inner = Ctx {
             prefix: Vec::new(),
@@ -1181,12 +1267,61 @@ impl<'t> Family<'t, '_> {
     }
 
     fn visit_children(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>) {
+        self.path.push(node);
         for c in named(node) {
             self.visit(c, ctx, access);
+        }
+        self.path.pop();
+    }
+
+    /// Keeps what `node` itself reads or writes that may be a field.
+    fn field_accesses(&mut self, node: Node<'t>, ctx: &Ctx) {
+        let within = ctx.fn_.map(|f| &self.fns[f]);
+        // A name alone is a member's only in a class and in its functions; what a macro writes the head
+        // of may be one.
+        let reads_bare =
+            self.cpp && (ctx.cls.is_some() || within.is_some_and(|f| f.member || !f.has_type));
+        let found = accesses_at(node, &self.path, self.cpp, reads_bare);
+        if found.is_empty() {
+            return;
+        }
+        let place = self
+            .path
+            .iter()
+            .position(|p| matches!(p.kind(), "function_definition" | "lambda_expression"));
+        let inside = &self.path[place.unwrap_or(0)..];
+        let calls_macro = |n: &Node<'t>| {
+            n.kind() == "call_expression"
+                && n.child_by_field_name("function").is_some_and(|f| {
+                    f.kind() == "identifier" && self.macros.contains(&self.text(f))
+                })
+        };
+        let is_plain = !self
+            .path
+            .iter()
+            .any(|p| p.kind() == "ERROR" || calls_macro(p) || is_misread_width(*p));
+        let group = inside
+            .iter()
+            .rfind(|p| CONDITIONAL_GROUPS.contains(&p.kind()))
+            .copied();
+        let in_local_class =
+            ctx.local && ctx.cls.is_some() || within.is_some_and(|f| f.in_local_class);
+        for (name, written, is_write) in found {
+            self.field_uses.push(FieldUse {
+                owner: ctx.scope,
+                name,
+                written,
+                is_write,
+                function: place.map(|p| self.path[p]),
+                group,
+                is_plain,
+                in_local_class,
+            });
         }
     }
 
     fn visit(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>) {
+        self.field_accesses(node, ctx);
         match node.kind() {
             "namespace_definition" => {
                 // A namespace is a type-like container, named through the ones around it; an
@@ -1491,6 +1626,7 @@ impl<'t> Family<'t, '_> {
             if decls.len() == 1
                 && !cls.usings.contains(&text)
                 && !cls.others.contains(&text)
+                && !cls.friends.contains(&text)
                 && compiled_with(decls[0], call, self.kept)
             {
                 if let Some(&in_body) = self.symbol_by_node.get(&decls[0].id()) {

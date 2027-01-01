@@ -2,6 +2,7 @@
 //! function literals in them, the calls each makes and the types each names; each rule names the part of the Go spec
 //! (https://go.dev/ref/spec) it reads.
 pub mod builtins;
+mod fields;
 mod reads;
 mod type_uses;
 
@@ -42,7 +43,7 @@ pub fn extract_go(rel_path: &str, text: &str) -> Result<Extraction, String> {
 }
 
 /// Whether the first character is an upper-case letter, `\p{Lu}` ("Exported identifiers").
-fn exported_name(name: &str) -> u32 {
+pub fn exported_name(name: &str) -> u32 {
     name.chars().next().is_some_and(is_lu).into()
 }
 
@@ -569,6 +570,7 @@ impl<'a> Go<'a> {
         let type_symbol = self.symbol_of(labels::TYPE, &name, spec, anchor, 0, signature);
         self.types.entry(name.clone()).or_insert(type_symbol);
         self.declared.insert(spec.id(), type_symbol);
+        self.out.symbol_mut(type_symbol).bases = fields::embedded(spec, shape, self.src);
         if let Some(shape) = shape.filter(|s| s.kind() == "struct_type") {
             let fields = named(shape).into_iter().flat_map(|list| {
                 named(list)
@@ -928,7 +930,11 @@ impl<'a> Go<'a> {
             }
             "call_expression" | "type_conversion_expression" => self.call_edge(node, scope),
             "identifier" => self.value_read(node, scope),
-            "selector_expression" => self.member_read(node, scope),
+            "selector_expression" => {
+                self.member_read(node, scope);
+                self.field_access(node, scope);
+            }
+            "keyed_element" => self.field_key(node, scope),
             _ => {}
         }
         self.type_use(node, scope);

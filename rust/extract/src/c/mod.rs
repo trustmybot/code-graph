@@ -1,7 +1,9 @@
 //! C, read through tree-sitter-c: its functions, its
 //! structures, unions and enumerations, its global variables, and the calls each function makes. The
 //! rules are in family.rs, which C++ shares; each names the section of the C standard it reads.
+mod declarators;
 pub mod family;
+mod field_uses;
 pub mod macro_functions;
 pub mod parse;
 pub mod type_uses;

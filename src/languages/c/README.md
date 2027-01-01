@@ -33,6 +33,18 @@ A type's name in a type position gives a `uses_type` edge ([CODE_GRAPH.md](../..
 - What stands under a condition, `#if` or `#ifdef`, a declaration or an `#include`, is proof only for a use under the same condition, compared as text. An include guard is none, and `__cplusplus` is known from the language. For example, `struct wide` under `#ifdef FARM_WIDE` has an edge from code under `#ifdef FARM_WIDE` alone.
 - A name the file or a header it includes defines as a macro, and one in the arguments of a macro of the file, make no edge. Neither does one in what looks like a function's head with no return type, `TEST(Shop, Opens) { … }`: each function states its type (6.9.1), so that is a macro's call. In C++, a constructor's, a destructor's and a conversion's parameters are uses.
 
+## Reads and writes of a field
+
+An access of a field gives a `reads_field` or a `writes_field` edge ([CODE_GRAPH.md](../../../docs/CODE_GRAPH.md#edges-on-proof), "A read or a write of a field links to the field, on the proof a call needs") from the symbol a call there would be of. The extractor writes how each access names its object ([field_uses.rs](../../../rust/extract/src/c/field_uses.rs)), and the resolver follows it through the types ([c_fields.rs](../../../rust/resolve/src/resolver/c_fields.rs)).
+
+- **A write** is what an assignment changes, one with an operator included (`p->x = v`, `p->x += v`), what `++` and `--` change, and what a designated initializer names (6.7.9 p7): `.x = v`.
+- **A read** is every other access: `&p->x`, `p->items[0] = v` of `items`, `p->at.x = v` of `at`, `.at.x = v` of `at`, and `p->open(v)` of `open`, since what C calls through a structure is a field. That call stays a call of its own, unresolved.
+- **By name, the object's type is the one it is declared with**, looked up as [a use of the type](#uses-of-a-type) there is, and the field is that type's. The object is a local variable, a parameter or a variable the file declares; a member of such an object, at any depth; an element of it, `p[i].x`, or what it points to, `(*p).x`; or a cast, `((struct jar *)p)->x`. The pointers must fit: `->` needs one, `.` none.
+- A designated initializer is of the type its variable, its compound literal, its member or its array is declared with.
+- **No edge by name:** an object that is a call's result, one of `void *`, a typedef of a pointer, or a type two headers may declare; a field two groups of a conditional declare differently, unless the access is under the condition of one; and a type whose end a macro among its members hides from the parser.
+- **clangd's answer decides where it gives one** (`textDocument/symbolInfo` at the field's name). It is asked about each access whose name some field of the repo has, 64 at a time, as each answer comes from a syntax tree clangd holds already. Where it gives none, as in a file or a conditional group the compile database does not compile, or at an error, the rules above decide.
+- **No edge at all:** what a macro's definition accesses; a positional initializer, `{1, 2}`, which names no field; a member of a structure with no name and a declarator, `p->pos.z`, which is no node; and `offsetof(struct jar, x)`, for which clangd 17 gives no symbol. An access in the arguments of a macro of the file is clangd's alone to answer.
+
 ## Type-based resolution: clangd
 
 C and C++ share one tool, the user's own `clangd` ([clangd.rs](../../../rust/tools/src/clangd.rs)). It reads the repo as the project's compile database says, and a file's language is what the database's command for it says, not its ending.

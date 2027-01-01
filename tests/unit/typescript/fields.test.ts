@@ -1,5 +1,5 @@
-// Every class field of TypeScript, TSX and JavaScript in the code graph (trustmybot/tmb#312): each is
-// one `field` node held by its class and named through it, matched one to one against the
+// Every field of TypeScript, TSX and JavaScript in the code graph (trustmybot/tmb#312): each is
+// one `field` node held by its class, its interface, its alias or its namespace and named through it, matched one to one against the
 // TypeScript compiler on fixtures and on tmb's own repo. A field whose value is a function stays a
 // method and is no field.
 import { beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
@@ -108,7 +108,7 @@ describe("every class field is a node", () => {
   test("each kind of TS field is one field node inside its class, named through it", () => {
     const all = syms("src/cart.ts", TS);
     expect(fields(all)).toEqual(
-      ["Cart.#secret", "Cart.at", "Cart.count", "Cart.id", "Cart.items", "Cart.limit", "Cart.note", "Cart.owner", "Cart.owner2", "Cart.tagged", "Cart.total", "hidden"].sort(),
+      ["Cart.#secret", "Cart.at", "Cart.count", "Cart.id", "Cart.items", "Cart.limit", "Cart.note", "Cart.owner", "Cart.owner2", "Cart.tagged", "Cart.total", "hidden", "Shape.width", "Box.height"].sort(),
     );
     const cart = all.indexOf(named(all, "Cart"));
     for (const s of all.filter((x) => x.kind === "field" && x.qualified_name.startsWith("Cart."))) expect(s.parent).toBe(cart);
@@ -145,9 +145,41 @@ describe("every class field is a node", () => {
     expect(named(all, "Cart.items").start_line).toBe(lineOf("items = []"));
   });
 
-  test("interface and type-literal properties, object-literal keys and index signatures are no fields", () => {
+  test("a property of an interface or of an alias of an object type is a field of it, a merged interface's once", () => {
+    const text = "interface Shape { width: number }\ninterface Shape { width: number; deep: { far: number } }\nclass Merged { own = 1; }\ninterface Merged { own: number; added: number }\ntype Box = { height: number };\ntype Pair = [{ first: number }];\n";
+    for (const file of ["src/shape.ts", "src/shape.tsx"]) {
+      const all = syms(file, text);
+      expect(all.filter((s) => s.kind === "field").map((s) => `${s.qualified_name}@${s.start_line} in ${all[s.parent!]!.qualified_name}`)).toEqual([
+        "Shape.width@1 in Shape",
+        "Shape.deep@2 in Shape",
+        "Merged.own@3 in Merged",
+        "Merged.added@4 in Merged",
+        "Box.height@5 in Box",
+      ]);
+      const want = compilerFields(file, text);
+      expect(graphFields(parsers, file, text)).toEqual(want);
+    }
+  });
+
+  test("a namespace's variables are its fields, exported or not, and a function stays a function", () => {
+    const text = "namespace A.B {\n  export const x = 1, y = 2;\n  let { z } = { z: 1 };\n  const f = () => 1;\n  if (x) { var deep = 1; let local = 2; }\n  for (var i of []) {}\n  function g() { var own = 1; }\n}\nclass C {}\nnamespace C { export const made = 1; }\ndeclare module \"m\" { const no: number; }\n";
+    const all = syms("src/names.ts", text);
+    expect(all.filter((s) => s.kind === "field").map((s) => `${s.qualified_name}@${s.start_line} in ${all[s.parent!]!.qualified_name}`)).toEqual([
+      "A.B.x@2 in A.B",
+      "A.B.y@2 in A.B",
+      "A.B.z@3 in A.B",
+      "A.B.deep@5 in A.B",
+      "A.B.i@6 in A.B",
+      "C.made@10 in C",
+    ]);
+    expect(all.filter((s) => s.kind === "type").map((s) => s.qualified_name)).toEqual(["A", "A.B", "C"]);
+    expect(named(all, "f").kind).toBe("function");
+    expect(graphFields(parsers, "src/names.ts", text)).toEqual(compilerFields("src/names.ts", text));
+  });
+
+  test("a nested type literal's properties, object-literal keys and index signatures are no fields", () => {
     const all = syms("src/cart.ts", TS);
-    for (const name of ["Shape.width", "width", "Box.height", "height", "notAField", "key", "Cart.key"]) {
+    for (const name of ["width", "height", "notAField", "key", "Cart.key"]) {
       expect(all.some((s) => s.kind === "field" && s.qualified_name === name)).toBe(false);
     }
   });
@@ -273,7 +305,7 @@ describe("a field is never a name of its file's top level", () => {
 // test is skipped, saying why, when it is not.
 describe("the field coverage test on tmb's own repo, pinned", () => {
   const own = pinnedTmbSource();
-  const name = "every TypeScript and JavaScript class field of the repo is one field node, and no node is more";
+  const name = "every TypeScript and JavaScript field of the repo is one field node, and no node is more";
   if ("skip" in own) {
     console.warn(`skipped: ${name}: ${own.skip}`);
     test.skip(`${name} (skipped: ${own.skip})`, () => {});

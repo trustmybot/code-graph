@@ -44,6 +44,24 @@ A class, structure, union, enumeration, typedef or alias named in a type positio
 - A base clause makes an edge of its own mark, a heritage clause's.
 - A construction, `new T`, `T(x)` or `T x;`, is a call and gets no second edge.
 
+## Reads and writes of a field
+
+An access of a data member gives a `reads_field` or a `writes_field` edge, by the rules of [C](../c/README.md#reads-and-writes-of-a-field) and these of C++:
+
+- `this->x`, `(*this).x` and `x` alone in a member function, a lambda in it or a member's initial value name the member of the class around ([class.mfct.non.static]), or of a base in the repo when the class has no member of that name ([class.member.lookup]). A name alone is looked up in the classes around that class too.
+- **The nearest scope that declares a name alone ends the lookup, whatever it declares** ([basic.lookup.unqual]), so each of these hides a member:
+  - in the function: a local, a parameter or a pack of them, a structured binding, a class or an enumerator of a block, a lambda's parameter or init-capture, the variable of a condition, a loop or a `catch`, and a parameter of the function's own template. In a member's declaration, its parameters do, as in `void f(int size, int n = sizeof(size));`. What a range-based `for` goes over and what an init-capture is given are read outside that scope.
+  - with any declarator: a pointer to a member, `void (C::*m)()` or `int C::*m`, and each nesting of pointers, references, arrays, functions and parentheses ([declarators.rs](../../../rust/extract/src/c/declarators.rs)). That reading hides a member and names no node. A statement the grammar reads as a call and that starts with a type, `void (*m)() = f;` or `int (m);`, declares `m` ([stmt.ambig]); `K (m);` does when the file declares a type `K`, and is a call of `K` otherwise. Where the file alone does not say which it is, as in that `K (m);` or `pick(*m)();`, or a macro broke the declarator, no edge is made by name and clangd is asked. A member of an anonymous union of a block is a name of that block ([class.union.anon]), and `using a::x, a::y;` brings in both names.
+  - in a class: every member of it or of its bases, a function, a type, an alias, an enumerator and a using-declaration included, hides what the class around has. In `p->x` and `this->x` it hides a base's too. A friend is no member. A parameter of the class's template comes after the class's own members and before the class around ([temp.local]).
+- **No edge where the nearer scope is not known for sure:** a base that is no proven class of the repo hides each name the class lacks. A base a template's parameter makes and a macro called among the members, `FIELDS(int);`, end the lookup before the class around; so does a class with no name of its own, `struct { … } pos;`. After `using enum E;`, no name alone is a member's. A name written in a macro's call among the members, or in code the parser met an error in, hides as a member does. clangd answers these where it compiles them.
+- `C::x` and `p->Base::x` name a member of the class written, a static one or not.
+- A constructor's initializer, `x_(v)` or `x_{v}`, writes the member, and so does a designated one, `T{.x = v}` ([dcl.init.aggr]). A member's own initial value, `int x = 0;`, is its declaration and no write.
+- `delete p->x` reads `x`: it deletes what the pointer points to, and the member stays.
+- **In a class template**, a member of the template itself links through `this` or its name alone. One that only a base made from the template's parameter may have makes no edge; nor does, by name, an object of a type with arguments, `Keg<int>* k`, which clangd answers.
+- **The name a call calls is no read**: `hook_(v)` and `p->hook_(v)` are a method's call as a rule, so a call through a member that holds a function is a call alone. `(p->hook_)(v)` reads the member.
+- **No edge:** what `p->*m` points to, by name; a variable of a namespace, though it is a field node, and a member of a class a function declares, which is no node.
+- By name, a member used in a function whose head a macro writes, `TEST_F(CartTest, Adds) { count_ = 1; }`, has no class and makes no edge; clangd answers it.
+
 ## May edges
 
 Type-based resolution gives a call of a virtual member function may edges, rule `override`, by the rule of CODE_GRAPH.md, "The first may edges are dispatch to an override" ([Class Hierarchy Analysis](../../../docs/CODE_GRAPH.md#edges-on-proof)), through clangd ([clangd.rs](../../../rust/tools/src/clangd.rs), `overridesOf`):

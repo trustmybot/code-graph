@@ -84,22 +84,22 @@ pub struct AdapterCall {
     pub error: Option<String>,
 }
 
-/// A constant of the repo: its file, its type as the graph names it, and its own name.
+/// A field of the repo: its file, its type as the graph names it, and its own name.
 #[derive(Clone, Debug, Deserialize, PartialEq)]
-pub struct Constant {
+pub struct Field {
     pub file: String,
     pub holder: String,
     pub name: String,
 }
 
-/// What javac proves a name to mean, by where it is written: a type or a constant of the repo.
+/// What javac proves a name to mean, by where it is written: a type or a field of the repo.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NameAnswer {
     pub pos: u32,
     #[serde(rename = "type")]
     pub type_named: Option<Declaration>,
-    pub constant: Option<Constant>,
+    pub field: Option<Field>,
 }
 
 /// One line of the adapter's output; see javac_links.java.
@@ -306,8 +306,8 @@ fn places_by_file(nodes: &[ToolNode]) -> HashMap<&str, Vec<Place<'_>>> {
     by_file
 }
 
-/// The answers for the graph's reads of a constant and uses of a type, one for each, in order: the one
-/// constant, or the one type in `accessors`, that javac proves it to mean. Both are empty when javac
+/// The answers for the graph's accesses of a field and uses of a type, one for each, in order: the one
+/// field, or the one type in `accessors`, that javac proves it to mean. Both are empty when javac
 /// proves none or the node is not told apart.
 fn answer_names(
     nodes: &[ToolNode],
@@ -316,10 +316,10 @@ fn answer_names(
     out: &AdapterOutput,
 ) -> Vec<AccessAnswer> {
     let by_file = places_by_file(nodes);
-    let mut constants: HashMap<(&str, &str, &str), Vec<usize>> = HashMap::new();
+    let mut by_name: HashMap<(&str, &str, &str), Vec<usize>> = HashMap::new();
     for (index, f) in fields.iter().enumerate() {
         let key = (f.path.as_str(), f.holder.as_str(), f.name.as_str());
-        constants.entry(key).or_default().push(index);
+        by_name.entry(key).or_default().push(index);
     }
     let mut named: HashMap<(&str, u32), &NameAnswer> = HashMap::new();
     for (file, names) in &out.names {
@@ -332,9 +332,9 @@ fn answer_names(
             let node = answer
                 .and_then(|a| a.type_named.as_ref())
                 .and_then(|decl| node_of(by_file.get(decl.file.as_str())?, decl));
-            let field = answer.and_then(|a| a.constant.as_ref()).and_then(|c| {
+            let field = answer.and_then(|a| a.field.as_ref()).and_then(|c| {
                 let key = (c.file.as_str(), c.holder.as_str(), c.name.as_str());
-                match constants.get(&key).map(Vec::as_slice) {
+                match by_name.get(&key).map(Vec::as_slice) {
                     Some([one]) => Some(*one),
                     _ => None,
                 }

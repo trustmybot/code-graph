@@ -1,6 +1,7 @@
 //! What a name read as a value, called or named as a type in a Go file names when another file declares it:
 //! a package-level `var`, `const`, function or type of the file's own package, or an exported one of a package of the same
-//! module that the file imports (https://go.dev/ref/spec, "Packages" and "Declarations and scope").
+//! module that the file imports (https://go.dev/ref/spec, "Packages" and "Declarations and scope"); and
+//! the field a struct type so named has or promotes ("Selectors").
 //! Which files form a package and which folder an import path names are the go command's rules
 //! (https://go.dev/ref/mod, "Module paths and packages"; go/build). Nothing is guessed: a name more
 //! than one file of the package may declare names none of them.
@@ -11,9 +12,10 @@ use code_graph_extract::contract::{
     PACKAGE_UNPROVEN, TYPE_USE, labels,
 };
 use code_graph_extract::go::builtins::BUILTINS;
+use code_graph_extract::go::exported_name;
 
 use crate::posix;
-use crate::resolver::{Candidate, Pending, VALUE_REFERENCE};
+use crate::resolver::{Candidate, FIELD_EDGES, Pending, VALUE_REFERENCE};
 
 /// How the name of a Go file ends, and that of a package's test file.
 const GO_FILE: &str = ".go";
@@ -160,6 +162,7 @@ struct File {
 /// A name a file declares at package level.
 struct Declaration {
     id: u64,
+    name: String,
     path: String,
     kind: String,
 }
@@ -170,6 +173,13 @@ struct Folder {
     declared: HashMap<String, Vec<Declaration>>,
     /// Its Go files the graph does not read, which may declare any name.
     unread: Vec<String>,
+    /// The fields and the methods of its types, by their qualified name, `T.x`.
+    members: HashMap<String, Vec<Member>>,
+}
+
+/// A field, with the type that holds it, or a method.
+struct Member {
+    field_of: Option<(u64, u64)>,
 }
 
 /// The Go packages of one commit.
@@ -179,6 +189,8 @@ pub struct GoPackages {
     folders: HashMap<String, Folder>,
     /// The module path of each folder that holds a go.mod; None when its text states none.
     modules: HashMap<String, Option<String>>,
+    /// The types each type promotes the fields of, as its file names them (`Candidate::bases`).
+    embedded: HashMap<u64, Vec<String>>,
 }
 
 impl GoPackages {
@@ -213,6 +225,17 @@ impl GoPackages {
             return packages;
         }
         for c in candidates {
+            if [labels::FIELD, labels::METHOD].contains(&c.kind.as_str())
+                && !is_ignored(&c.path)
+                && packages.files.contains_key(&c.path)
+            {
+                let folder = packages.folders.entry(posix::dirname(&c.path)).or_default();
+                let is_field = c.kind == labels::FIELD;
+                let members = folder.members.entry(c.qualified_name.clone()).or_default();
+                members.push(Member {
+                    field_of: c.parent.filter(|_| is_field).map(|holder| (c.id, holder)),
+                });
+            }
             let of_package = [labels::TYPE, labels::FUNCTION, labels::GLOBAL_VARIABLE]
                 .contains(&c.kind.as_str());
             // A type declared in a function is seen only there.
@@ -223,6 +246,9 @@ impl GoPackages {
             {
                 continue;
             }
+            if let Some(embedded) = &c.bases {
+                packages.embedded.insert(c.id, embedded.clone());
+            }
             let folder = packages.folders.entry(posix::dirname(&c.path)).or_default();
             folder
                 .declared
@@ -230,6 +256,7 @@ impl GoPackages {
                 .or_default()
                 .push(Declaration {
                     id: c.id,
+                    name: c.qualified_name.clone(),
                     path: c.path.clone(),
                     kind: c.kind.clone(),
                 });
@@ -250,12 +277,101 @@ impl GoPackages {
     }
 
     /// The declaration the read, the call or the use of a type `edge`, written in `from`, names on
-    /// proof. A call of a type is a conversion, which is not answered here.
+    /// proof, or the field an access names of the type its `key` names. A call of a type is a
+    /// conversion, which is not answered here.
     pub fn target(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
         let bound = edge.bound.as_deref().filter(|b| *b != PACKAGE_UNPROVEN)?;
+        if FIELD_EDGES.contains(&edge.kind.as_str()) {
+            let of = edge.key.as_ref()?.first()?;
+            let holder = self.named(from, edge.hint.as_deref(), of, bound)?;
+            return self.field(from, holder, &edge.dst_name);
+        }
+        let found = self.named(from, edge.hint.as_deref(), &edge.dst_name, bound)?;
+        // `f[x]()` calls the generic function `f`, or reads the variable `f` an element of which
+        // it calls.
+        let named = match found.kind.as_str() {
+            labels::TYPE => edge.kind == TYPE_USE,
+            _ if edge.kind == TYPE_USE => false,
+            labels::GLOBAL_VARIABLE => bound != PACKAGE_ELEMENT || edge.kind == VALUE_REFERENCE,
+            labels::FUNCTION => bound != PACKAGE_ELEMENT || edge.kind != VALUE_REFERENCE,
+            _ => false,
+        };
+        named.then_some(found.id)
+    }
+
+    /// The field `v.name`, written in `from`, selects where `v` is of the type `holder` ("Selectors"):
+    /// the one at the shallowest depth, `holder`'s own or one of a struct embedded in it. None when a
+    /// method is as shallow or shallower, when two are as shallow as each other, and when what is there
+    /// is not known: a type of another module or a predeclared one may have any exported name, and
+    /// nothing more, since a name that is not exported is its own package's alone ("Uniqueness of
+    /// identifiers").
+    fn field(&self, from: &str, holder: &Declaration, name: &str) -> Option<u64> {
+        let exported = exported_name(name) == 1;
+        let package = |path: &str| (posix::dirname(path), self.files[path].clause.as_str());
+        let own = package(from);
+        let mut seen = HashSet::new();
+        let mut level = vec![holder];
+        while !level.is_empty() {
+            let mut found = Vec::new();
+            let mut below = Vec::new();
+            let mut is_known = true;
+            for at in &level {
+                let folder = self.folders.get(&posix::dirname(&at.path))?;
+                let members = folder.members.get(&format!("{}.{name}", at.name));
+                let fields = members.into_iter().flatten().filter_map(|m| m.field_of);
+                let fields: Vec<u64> = fields
+                    .filter(|(_, holder)| *holder == at.id)
+                    .map(|(field, _)| field)
+                    .collect();
+                if !fields.is_empty() {
+                    found.extend(fields);
+                    continue;
+                }
+                // A method of the name is as shallow, and a file not read may declare one.
+                if members.is_some() || !folder.unread.is_empty() {
+                    return None;
+                }
+                for written in self.embedded.get(&at.id).into_iter().flatten() {
+                    let (qualifier, of) = match written.rsplit_once('.') {
+                        Some((qualifier, of)) => (Some(qualifier), of),
+                        None => (None, written.as_str()),
+                    };
+                    match self.named(&at.path, qualifier, of, PACKAGE_NAME) {
+                        Some(next) if next.kind != labels::TYPE => is_known = false,
+                        Some(next) if exported || package(&next.path) == own => below.push(next),
+                        Some(_) => {}
+                        None if qualifier.is_some() || BUILTINS.contains(of) => {
+                            is_known &= !exported;
+                        }
+                        None => is_known = false,
+                    }
+                }
+            }
+            match found[..] {
+                [] => {}
+                [one] => return Some(one),
+                _ => return None,
+            }
+            if !is_known {
+                return None;
+            }
+            seen.extend(level.iter().map(|at| at.id));
+            below.retain(|next| !seen.contains(&next.id));
+            level = below;
+        }
+        None
+    }
+
+    /// The one declaration at package level that `name`, or `qualifier.name`, written in `from` means.
+    fn named(
+        &self,
+        from: &str,
+        qualifier: Option<&str>,
+        name: &str,
+        bound: &str,
+    ) -> Option<&Declaration> {
         let reader = self.files.get(from).filter(|_| !is_ignored(from))?;
-        let name = edge.dst_name.as_str();
-        let found = match edge.hint.as_deref() {
+        Some(match qualifier {
             Some(qualifier) => {
                 let mut named = reader
                     .imports
@@ -288,17 +404,7 @@ impl GoPackages {
                 }
                 found
             }
-        };
-        // `f[x]()` calls the generic function `f`, or reads the variable `f` an element of which
-        // it calls.
-        let named = match found.kind.as_str() {
-            labels::TYPE => edge.kind == TYPE_USE,
-            _ if edge.kind == TYPE_USE => false,
-            labels::GLOBAL_VARIABLE => bound != PACKAGE_ELEMENT || edge.kind == VALUE_REFERENCE,
-            labels::FUNCTION => bound != PACKAGE_ELEMENT || edge.kind != VALUE_REFERENCE,
-            _ => false,
-        };
-        named.then_some(found.id)
+        })
     }
 
     /// The one declaration of `name` in the package `clause` of `folder`, as code in `from` sees it.
@@ -429,6 +535,7 @@ mod tests {
                 continue;
             };
             let extraction = extract_go(path, text).expect("the file parses");
+            let first = candidates.len();
             for s in &extraction.symbols {
                 candidates.push(Candidate {
                     id: candidates.len() as u64,
@@ -437,13 +544,14 @@ mod tests {
                     qualified_name: s.qualified_name.clone(),
                     reach: None,
                     within: None,
-                    parent: None,
+                    parent: s.parent.map(|row| (first + row) as u64),
                     line: None,
                     makes_objects: None,
-                    bases: None,
+                    bases: s.bases.clone(),
                     fields: None,
                     data: None,
                     getter: None,
+                    on_type: None,
                     java: None,
                 });
             }
@@ -464,6 +572,9 @@ mod tests {
             .filter(|p| p.edge.kind == kind && is_go_package_edge(&p.edge))
             .filter_map(|p| {
                 let to = &candidates[packages.target(&p.from, &p.edge)? as usize];
+                if to.kind == labels::FIELD {
+                    return Some(format!("{} -> {}", p.edge.dst_name, to.qualified_name));
+                }
                 Some(format!("{}: {} -> {}", p.from, p.edge.dst_name, to.path))
             })
             .collect();
@@ -513,6 +624,56 @@ mod tests {
             ]
         );
     }
+
+    /// The fields of `T` that `t.X` and `t.y` in a method of it read, beside other files.
+    fn fields_of(shape: &str, others: &[(&str, &str)]) -> Vec<String> {
+        let own = format!("package p\nimport \"ex.com/m/q\"\nvar _ q.Q\ntype T {shape}");
+        let reads = "package p\nfunc (t *T) F() { _ = t.X; _ = (*t).y }";
+        let mut files = vec![("p/a.go", own.as_str()), ("p/b.go", reads)];
+        files.extend_from_slice(others);
+        proven(FIELD_EDGES[0], &in_module(&files))
+    }
+
+    #[test]
+    fn a_field_a_type_has_or_an_embedded_struct_promotes() {
+        let q = ("q/q.go", "package q\ntype Q struct { X, y int }");
+        let e = (
+            "p/e.go",
+            "package p\ntype E struct { X, y int }\ntype D struct { E }",
+        );
+        for (shape, others, expected) in [
+            ("struct { X, y int }", vec![], vec!["X -> T.X", "y -> T.y"]),
+            ("struct { X int; E }", vec![e], vec!["X -> T.X", "y -> E.y"]),
+            ("struct { *D }", vec![e], vec!["X -> E.X", "y -> E.y"]),
+            // A name that is not exported is its own package's.
+            ("struct { q.Q }", vec![q], vec!["X -> Q.X"]),
+            (
+                "struct { q.Q; D }",
+                vec![q, e],
+                vec!["X -> Q.X", "y -> E.y"],
+            ),
+            // What another module's type has is not known.
+            ("struct { q.Far; E }", vec![q, e], vec!["y -> E.y"]),
+            ("struct { error; E }", vec![e], vec!["y -> E.y"]),
+            ("struct { X int; q.Far }", vec![q], vec!["X -> T.X"]),
+            // Two as shallow as each other, one embedded twice, and a type that is another.
+            ("struct { q.Q; E }", vec![q, e], vec!["y -> E.y"]),
+            ("E", vec![e], vec![]),
+            ("struct { Missing }", vec![], vec![]),
+        ] {
+            assert_eq!(fields_of(shape, &others), expected, "{shape}");
+        }
+    }
+
+    #[test]
+    fn a_method_of_the_name_stops_the_lookup_of_a_field() {
+        let e = (
+            "p/e.go",
+            "package p\ntype E struct { X int }\ntype M struct { E }\nfunc (M) X() {}",
+        );
+        assert_eq!(fields_of("struct { M }", &[e]), [] as [&str; 0]);
+    }
+
     const RATE: &str = "package p\nconst Rate = 3\nconst rate = 4\nfunc Open() {}\ntype T int\n";
 
     /// The reads of `text` in b.go beside the package `p` that `RATE` declares.

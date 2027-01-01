@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
     BY_GLOB, ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS,
-    JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, RE_EXPORT, READS_FILE, RUNS, TYPE_USE,
-    TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
+    JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, ON_TYPE, RE_EXPORT, READS_FILE, RUNS,
+    TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,7 @@ use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 use crate::rust_modules::{ModuleTree, RUST_FILE};
 
+mod c_fields;
 mod c_types;
 mod java;
 mod python_types;
@@ -80,10 +81,10 @@ const JAVA_FILE: &str = ".java";
 /// How the name of a file Python imports ends.
 const PYTHON_FILE: &str = ".py";
 
-/// Whether a symbol of `file` has one edge to a field it reads, at its first read, and not one for
-/// each line that reads it.
-pub fn reads_field_once(file: &str) -> bool {
-    file.ends_with(JAVA_FILE)
+/// Whether a symbol has one edge to the field it reads, at its first read, and not one for each line
+/// that reads it: a constant of Java.
+pub fn reads_field_once(kind: &str, field: Option<&JavaFacts>) -> bool {
+    kind == FIELD_EDGES[0] && field.is_some_and(|facts| facts.through_type == Some(1))
 }
 
 /// The hint of the edge an import has to the definition a re-exporting file leads it to, beside its
@@ -132,6 +133,9 @@ pub struct Candidate {
     /// 1 on the getter of an accessor that has a setter too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// 1 on a TypeScript or JavaScript field of the type itself and not of its objects.
+    #[serde(default, rename = "onType", skip_serializing_if = "Option::is_none")]
+    pub on_type: Option<u32>,
     /// What a name written in another Java file asks of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaFacts>>,
@@ -1591,6 +1595,15 @@ impl Resolver {
             return Ok(None);
         }
         let name = edge.dst_name.as_str();
+        if from.ends_with(RUST_FILE) {
+            let of = self
+                .rust_holder(from, edge)?
+                .and_then(|id| self.candidate(id));
+            return Ok(of.and_then(|of| self.own_field(of, name)));
+        }
+        if builtins::is_script(from) {
+            return Ok(self.script_field(from, edge));
+        }
         if let Some(held) = self.receiver(from, edge)? {
             // What a module holds under a name is no field, whatever class shares the module's name.
             let cls = self.held_class(&held);
@@ -1607,6 +1620,131 @@ impl Resolver {
             None => self.own_field(cls, name),
             Some(_) => None,
         })
+    }
+
+    /// The type of another file that declares the field a Rust use names, found as a use of the type is.
+    fn rust_holder(&self, from: &str, edge: &ExtractedEdge) -> Answer<u64> {
+        let Some(name) = edge.key.as_ref().and_then(|path| path.last()) else {
+            return Ok(None);
+        };
+        let of_type = ExtractedEdge {
+            kind: TYPE_USE.to_string(),
+            dst_name: name.clone(),
+            ..edge.clone()
+        };
+        self.type_target(from, &of_type)
+    }
+
+    /// The type of each name a TypeScript or JavaScript file gives a type by: what its import, or the
+    /// module it loads, brings under the name, else the one type its top declares. A type that only a
+    /// scope below the top declares is none of them: the file's own lookup has settled those.
+    fn script_types(&self, path: &str, name: &str) -> Vec<&Candidate> {
+        let bound_in = |names: &HashMap<String, HashMap<String, Option<ImportBinding>>>| {
+            names.get(path).and_then(|n| n.get(name)).cloned()
+        };
+        let bound = bound_in(&self.import_bindings).or_else(|| bound_in(&self.loaded_names));
+        let Some(bound) = bound else {
+            return self.type_at_top(path, name);
+        };
+        let Some(ImportBinding {
+            file: Some(file),
+            name,
+            module: None,
+        }) = bound
+        else {
+            return Vec::new();
+        };
+        match self.origin_of(&file, &name) {
+            Ok(Some(Origin::Declared { path, name })) => self.type_at_top(&path, &name),
+            Ok(Some(Origin::Symbol(id))) => self
+                .candidate(id)
+                .filter(|c| c.kind == labels::TYPE)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The type the top of the script `path` declares as `name`, none when that is not one. Where a
+    /// scope below the top has a type of the name too, it is the one the file says it exports.
+    fn type_at_top(&self, path: &str, name: &str) -> Vec<&Candidate> {
+        let classes: Vec<&Candidate> = self.at_top(path, name).filter(|c| c.is_class()).collect();
+        let types = if classes.len() == 1 && self.types_at(path, name).is_empty() {
+            classes
+        } else {
+            self.types_at(path, name)
+        };
+        if types.len() < 2 {
+            return types;
+        }
+        let exports = self.exports.get(path).into_iter().flatten();
+        let exported = exports.filter_map(|e| match e {
+            ExtractedExport::Name {
+                original,
+                source: None,
+                target: Some(id),
+                ..
+            } if original == name => Some(*id as u64),
+            _ => None,
+        });
+        let exported: HashSet<u64> = exported.collect();
+        types
+            .into_iter()
+            .filter(|t| exported.contains(&t.id))
+            .collect()
+    }
+
+    /// The field a TypeScript or JavaScript access reaches: the one the type of its object, or for
+    /// `on_type` the type itself, declares under that name, or the nearest type it extends does. A
+    /// method of the name, a parent that is not known, or two fields leave it unproven.
+    fn script_field(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let on_type = (edge.bound.as_deref() == Some(ON_TYPE)).then_some(1);
+        let mut names = edge.hint.as_deref()?.split('.');
+        let mut types = self.script_types(from, names.next()?);
+        for name in names {
+            types = types
+                .iter()
+                .flat_map(|t| self.held_in(t, name, labels::TYPE))
+                .collect();
+        }
+        let name = edge.dst_name.as_str();
+        let mut seen = HashSet::new();
+        let mut found = None;
+        let mut ahead = vec![types];
+        while let Some(types) = ahead.pop() {
+            if types.is_empty() || types.iter().any(|t| !self.own_methods(t, name).is_empty()) {
+                return None;
+            }
+            let held = |t: &&Candidate| self.held_in(t, name, labels::FIELD);
+            let own: Vec<u64> = types
+                .iter()
+                .flat_map(held)
+                .filter(|c| c.on_type == on_type)
+                .map(|c| c.id)
+                .collect();
+            match own[..] {
+                [] => {}
+                [one] if found.is_none_or(|f| f == one) => {
+                    found = Some(one);
+                    continue;
+                }
+                _ => return None,
+            }
+            for t in types {
+                if seen.insert(t.id) {
+                    let bases = t.bases.iter().flatten();
+                    ahead.extend(bases.map(|base| self.script_types(&t.path, base)));
+                }
+            }
+        }
+        found
+    }
+
+    /// The symbols of a kind `holder` itself holds under `name`: its fields, or the namespaces written in it.
+    fn held_in(&self, holder: &Candidate, name: &str, kind: &str) -> Vec<&Candidate> {
+        self.named(&format!("{}.{name}", holder.qualified_name))
+            .filter(|c| c.kind == kind && c.parent == Some(holder.id))
+            .collect()
     }
 
     /// The method an attribute of a Python object read with no call gives, `self.handler`, on the
@@ -2078,6 +2216,9 @@ impl Resolver {
         if edge.java.is_some() {
             return Ok(exact(self.java_target(from, edge)));
         }
+        if let Some(access) = edge.field.as_deref() {
+            return Ok(exact(self.c_field(from, &edge.dst_name, access)));
+        }
         if FIELD_EDGES.contains(&kind) {
             return Ok(exact(self.field_target(from, edge)?));
         }
@@ -2411,6 +2552,7 @@ mod tests {
             fields: None,
             data: None,
             getter: None,
+            on_type: None,
             java: None,
         }
     }

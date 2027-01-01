@@ -90,6 +90,8 @@ pub(crate) struct Symbol {
     pub(crate) fields: Option<Vec<String>>,
     pub(crate) data: Option<Vec<String>>,
     pub(crate) getter: Option<u32>,
+    #[serde(rename = "onType")]
+    pub(crate) on_type: Option<u32>,
     #[serde(rename = "sqlParams")]
     pub(crate) sql_params: Option<Vec<ArgumentPlace>>,
     pub(crate) java: Option<Box<JavaFacts>>,
@@ -290,6 +292,12 @@ fn exports_from(extraction: &Extraction, offset: usize) -> Vec<ExtractedExport> 
                     *row += offset;
                 }
             }
+            for member in &mut facts.members {
+                member.of += offset;
+                if let Some(row) = &mut member.field {
+                    *row += offset;
+                }
+            }
         }
         if let ExtractedExport::Name {
             target: Some(row), ..
@@ -342,6 +350,7 @@ fn candidate_of(
         fields: s.fields.clone(),
         data: s.data.clone(),
         getter: s.getter,
+        on_type: s.on_type,
         java: s.java.clone(),
     })
 }
@@ -1062,7 +1071,7 @@ fn apply_layer(
         answer.filter(|_| !resolver.may_mean_unread(edge))
     };
     // Each field edge stored, by its source, kind, target and line: repeated accesses on one line are
-    // one edge, and in a language that has one for each field read, so are those on every line.
+    // one edge, and of a field each symbol reads once, so are those on every line.
     let mut field_edges: HashSet<(usize, &str, usize, u32)> = HashSet::new();
     let mut field_edge = |src: usize,
                           kind: &'static str,
@@ -1070,7 +1079,7 @@ fn apply_layer(
                           edge: &ExtractedEdge,
                           provenance: &str|
      -> Result<bool, GraphError> {
-        let line = if reads_field_once(symbol_rows[src].0) {
+        let line = if reads_field_once(kind, symbol_rows[dst].1.java.as_deref()) {
             0
         } else {
             edge.line

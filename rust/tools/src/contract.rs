@@ -40,12 +40,14 @@ pub struct ToolCall {
 }
 
 /// A field node of the graph a tool may resolve an access to: its file, the qualified name of the
-/// class that holds it, and its own name.
+/// class that holds it, its own name and its lines.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ToolField {
     pub path: String,
     pub holder: String,
     pub name: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 /// The tool's answer for one access: the fields it proves the access reaches and the accessors it
@@ -199,14 +201,16 @@ pub struct ToolInput<'a> {
 }
 
 /// What a tool tells the build beside its answers, as OpenedTool's callbacks: a note the user can
-/// act on, one that only informs them, the places it read installed packages from, the nodes it made
-/// and its access answers. A tool that tells none of them calls none.
+/// act on, one that only informs them, the places it read installed packages from, the nodes it made,
+/// its access answers and the accesses it has none for. A tool that tells none of them calls none.
 pub trait ToolSink {
     fn note(&mut self, _text: &str) {}
     fn inform(&mut self, _text: &str) {}
     fn read_from(&mut self, _places: &[String]) {}
     fn made(&mut self, _nodes: Vec<MadeNode>) {}
     fn accessed(&mut self, _answers: Vec<AccessAnswer>) {}
+    /// The accesses, by index, the tool has no answer for, which name-based resolution decides.
+    fn unanswered(&mut self, _accesses: Vec<usize>) {}
 }
 
 /// A sink that keeps nothing.

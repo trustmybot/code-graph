@@ -136,10 +136,15 @@ describe("a `var` in a top-level block or loop is seen by the whole file", () =>
     db.close();
   });
 
-  test("a `let` or `const` in a block or loop, and a `var` in a function or a namespace, is no node", async () => {
+  test("a `let` or `const` in a block or loop, and a `var` in a function, is no node, and a namespace's `var` is its field", async () => {
     const { db } = await built();
-    const names = nodesOf(db, "a").map((n) => n.qualified_name);
+    const nodes = nodesOf(db, "a");
+    const names = nodes.map((n) => n.qualified_name);
     for (const none of ["dim", "fade", "ember", "inner", "tint"]) expect(names).not.toContain(none);
+    expect(nodes.filter((n) => n.qualified_name.startsWith("Shade"))).toEqual([
+      { kind: "type", qualified_name: "Shade", start_line: 28, end_line: 32 },
+      { kind: "field", qualified_name: "Shade.tint", start_line: 30, end_line: 30 },
+    ]);
     db.close();
   });
 

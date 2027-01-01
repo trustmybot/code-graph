@@ -37,9 +37,12 @@ pub const ENCODING_UTF16: u64 = 2;
 /// SymbolInformation.Kind in scip.proto: an enum's variant.
 pub const KIND_ENUM_MEMBER: u64 = 12;
 
+/// SymbolInformation.Kind in scip.proto: a field of a struct, a union or a variant.
+pub const KIND_FIELD: u64 = 15;
+
 /// SymbolInformation.Kind in scip.proto that holds a value, as rust-analyzer gives them: Constant,
 /// Field and StaticVariable.
-pub const VALUE_KINDS: [u64; 3] = [8, 15, 82];
+pub const VALUE_KINDS: [u64; 3] = [8, KIND_FIELD, 82];
 
 // Field numbers in scip.proto.
 const INDEX_DOCUMENTS: u64 = 2;

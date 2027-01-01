@@ -154,6 +154,18 @@ const LINKED: Record<string, Reader> = {
     text: "class Use implements Cloneable, java.io.Serializable { Object f() { return new Object() { int g() { return TAX; } }; } Object h() { return new Side() { int i() { return Rates.TAX; } }; } }",
     edges: [`g ${TAX}`, `i ${TAX}`],
   },
+  "a static field that is no constant, and not one read through a value": {
+    imports: "import app.a.*;",
+    text: "class Use { int f() { return Rates.count + new Rates().size; } }",
+    edges: ["Use.f reads_field app/a/Rates.java Rates.count"],
+    typed: ["Use.f reads_field app/a/Rates.java Rates.count", "Use.f reads_field app/a/Rates.java Rates.size"],
+  },
+  "a field of the type, not its member type of that name": {
+    imports: "import app.a.Box;",
+    text: "class Use { int f() { return Box.Lid.EDGE; } }",
+    edges: ["Use.f reads_field app/a/Box.java Box.Lid"],
+    typed: ["Use.f reads_field app/a/Box.java Box.Lid", "Use.f reads_field app/a/Side.java Side.EDGE"],
+  },
 };
 
 const NOT_LINKED: Record<string, Omit<Reader, "edges">> = {
@@ -167,18 +179,18 @@ const NOT_LINKED: Record<string, Omit<Reader, "edges">> = {
   "an anonymous class may inherit one": { imports: "import static app.a.Rates.TAX;", text: "class Use { Object f() { return new Thread() { int g() { return TAX; } }; } }", typed: [`g ${TAX}`] },
   "an anonymous class declares a field of the name": { imports: "import static app.a.Rates.TAX;", text: "class Use { Object f() { return new Object() { int TAX = 2; int g() { return TAX; } }; } }" },
   "a supertype that is not found may have one": { imports: "import app.a.Rates;\nimport static app.a.Rates.TAX;", text: "class Use extends lib.Missing { int f() { return TAX; } int g() { return Rates.TAX; } }" },
-  "an on-demand static import gives a variable of the type's name": { imports: "import app.a.Tools;\nimport static app.a.Vars.*;", text: "class Use { int f() { return Tools.EDGE; } }" },
+  "an on-demand static import gives a variable of the type's name": { imports: "import app.a.Tools;\nimport static app.a.Vars.*;", text: "class Use { int f() { return Tools.EDGE; } }", typed: ["Use.f reads_field app/a/Side.java Side.EDGE"] },
   "an on-demand static import from outside the repo may give one": { imports: "import app.a.Rates;\nimport static java.lang.Math.*;", text: "class Use { int f() { return Rates.TAX; } }", typed: [`Use.f ${TAX}`] },
   "an on-demand static import of what is not found may give one": { imports: "import app.a.Rates;\nimport static lib.Missing.*;", text: "class Use { int f() { return Rates.TAX; } }" },
   "a variable or a field of the type's name hides the type": {
     imports: `import app.a.Rates;\nimport app.a.Side;`,
     text: `class Use { int f(Side Rates) { return Rates.EDGE; } ${FN} g(${FN} Tools) { return Tools::applyAsInt; } }`,
+    typed: ["Use.f reads_field app/a/Side.java Side.EDGE"],
   },
   "a member type and a local class hide a type": {
     imports: "import app.a.*;",
     text: "class Use { static class Rates { static int TAX; } int f() { return Rates.TAX; } int g() { class Tools { static int WIDTH; } return Tools.WIDTH; } }",
   },
-  "a field that is no constant": { imports: "import app.a.*;", text: "class Use { int f() { return Rates.count + new Rates().size; } }" },
   "an inherited method": { imports: "import app.a.Rates;", text: `class Use { ${FN} g() { return Rates::above; } }` },
   "an overloaded method, one Object has too, and one of a type that has a supertype": {
     imports: "import app.a.*;",
@@ -211,7 +223,6 @@ const NOT_LINKED: Record<string, Omit<Reader, "edges">> = {
     imports: "import java.util.logging.*;\nimport lib.Rates;",
     text: "class Use { int f() { return Integer.MAX_VALUE; } int g() { return Rates.TAX; } }",
   },
-  "a field of the type hides its member type of that name": { imports: "import app.a.Box;", text: "class Use { int f() { return Box.Lid.EDGE; } }" },
   "a name two static imports take from two types": { imports: "import static app.a.Rates.NAME;\nimport static app.other.Names.NAME;", text: "class Use { String f() { return NAME; } }" },
   "a write and a case label": {
     imports: "import app.a.*;\nimport static app.a.Rates.TAX;",

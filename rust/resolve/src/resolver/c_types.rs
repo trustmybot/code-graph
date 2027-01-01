@@ -4,6 +4,7 @@
 //! namespaces around it, innermost first ([basic.lookup.unqual]). The first scope that has the name
 //! decides, and a name two declarations may give is of neither. A declaration or an `#include` under a
 //! condition gives a name only where the use is under that condition too.
+use super::c_fields::CMembers;
 use super::*;
 use code_graph_extract::c::type_uses::by_language;
 use code_graph_extract::contract::{CInclude, CName, CNameIs, CUse, HeaderFacts};
@@ -101,13 +102,13 @@ const STANDARD_HEADERS: &[&str] = &[
 ];
 
 /// How many names a lookup may pass through before it gives up, as in a chain of typedefs.
-const LOOKUP_DEPTH: usize = 32;
+pub(super) const LOOKUP_DEPTH: usize = 32;
 
 /// A file and the conditions a use in it is under.
 type Seat = (usize, Vec<String>);
 
 /// One declaration of a name: its file, and its place among that file's.
-type Place = (usize, usize);
+pub(super) type Place = (usize, usize);
 
 /// The files an `#include` may name.
 struct Included {
@@ -120,7 +121,7 @@ struct Included {
 /// What the C and C++ files of a commit declare and include.
 #[derive(Default)]
 pub(super) struct CTypes {
-    files: Vec<HeaderFacts>,
+    pub(super) files: Vec<HeaderFacts>,
     index: HashMap<String, usize>,
     includes: Vec<Vec<Included>>,
     /// The declarations of each name, by its scope and the name.
@@ -128,10 +129,11 @@ pub(super) struct CTypes {
     macros: HashMap<String, Vec<usize>>,
     /// What the files last asked about see: a use is asked after another of its file.
     views: RefCell<HashMap<Seat, Rc<View>>>,
+    pub(super) members: CMembers,
 }
 
 /// The files whose names a use sees.
-struct View {
+pub(super) struct View {
     cpp: bool,
     when: Vec<String>,
     /// Those it includes on proof, itself first, through files that do so too.
@@ -142,20 +144,20 @@ struct View {
 
 impl View {
     /// Whether what is written under `when` is there wherever the use is.
-    fn holds(&self, when: &[String]) -> bool {
+    pub(super) fn holds(&self, when: &[String]) -> bool {
         when.iter()
             .all(|w| self.when.contains(w) || by_language(w, self.cpp) == Some(true))
     }
 
     /// Whether what is written under `when` is in no program the use is in.
-    fn excludes(&self, when: &[String]) -> bool {
+    pub(super) fn excludes(&self, when: &[String]) -> bool {
         when.iter().any(|w| by_language(w, self.cpp) == Some(false))
     }
 }
 
 /// What a name is found to be.
 #[derive(Clone, PartialEq, Eq)]
-enum Found {
+pub(super) enum Found {
     /// No scope looked in has it.
     Absent,
     /// It is there, and not proven to be one type.
@@ -175,7 +177,7 @@ fn inside(scope: &str, name: &str) -> String {
 }
 
 /// The scope around `scope`, '' for the outermost.
-fn around(scope: &str) -> &str {
+pub(super) fn around(scope: &str) -> &str {
     scope.rsplit_once("::").map_or("", |(outer, _)| outer)
 }
 
@@ -222,6 +224,7 @@ impl CTypes {
             }
         }
         types.files = own.into_iter().map(|(_, facts)| facts.clone()).collect();
+        types.members = CMembers::new(&types.files);
         types
     }
 
@@ -259,7 +262,7 @@ impl CTypes {
     }
 
     /// The files seen from `from` where the conditions `when` hold.
-    fn view(&self, from: usize, when: &[String]) -> Rc<View> {
+    pub(super) fn view(&self, from: usize, when: &[String]) -> Rc<View> {
         let key = (from, when.to_vec());
         if let Some(known) = self.views.borrow().get(&key) {
             return known.clone();
@@ -293,14 +296,21 @@ impl CTypes {
         seen
     }
 
+    pub(super) fn place_of(&self, file: &str) -> Option<usize> {
+        self.index.get(file).copied()
+    }
+
+    /// Whether a file `view` may see defines `name` as a macro.
+    pub(super) fn is_macro(&self, view: &View, name: &str) -> bool {
+        let mut files = self.macros.get(name).into_iter().flatten();
+        files.any(|file| view.maybe.contains(file))
+    }
+
     /// The type a use written in the file `from` names, by its candidate's id.
     fn type_of(&self, from: &str, written: &CUse) -> Option<usize> {
-        let from = *self.index.get(from)?;
+        let from = self.place_of(from)?;
         let view = self.view(from, &written.when);
-        let is_macro = |name: &String| {
-            let files = self.macros.get(name).into_iter().flatten();
-            files.into_iter().any(|file| view.maybe.contains(file))
-        };
+        let is_macro = |name: &String| self.is_macro(&view, name);
         if written.name.path.iter().any(is_macro) {
             return None;
         }
@@ -312,7 +322,7 @@ impl CTypes {
 
     /// What `name` is, written in `scope`: its first name in the innermost scope that has it, then
     /// each next one in what the one before it is.
-    fn look_up(&self, view: &View, scope: &str, name: &CName, depth: usize) -> Found {
+    pub(super) fn look_up(&self, view: &View, scope: &str, name: &CName, depth: usize) -> Found {
         let Some((first, rest)) = name.path.split_first() else {
             return Found::Absent;
         };
@@ -340,7 +350,7 @@ impl CTypes {
     }
 
     /// The declarations of `name` in `scope` that `view` may see.
-    fn seen(&self, view: &View, scope: &str, name: &str) -> Vec<Place> {
+    pub(super) fn seen(&self, view: &View, scope: &str, name: &str) -> Vec<Place> {
         self.declared
             .get(&(scope.to_string(), name.to_string()))
             .into_iter()
@@ -352,7 +362,7 @@ impl CTypes {
             .collect()
     }
 
-    fn is_of(&self, (file, at): Place) -> &CNameIs {
+    pub(super) fn is_of(&self, (file, at): Place) -> &CNameIs {
         &self.files[file].names[at].is
     }
 
@@ -450,7 +460,14 @@ impl CTypes {
     }
 
     /// What the declarations `seen` of a name of `scope` say it is, together.
-    fn settle(&self, view: &View, scope: &str, name: &str, seen: &[Place], depth: usize) -> Found {
+    pub(super) fn settle(
+        &self,
+        view: &View,
+        scope: &str,
+        name: &str,
+        seen: &[Place],
+        depth: usize,
+    ) -> Found {
         let mut found: Vec<Found> = Vec::new();
         let mut is_sure = false;
         let mut only_forward = true;

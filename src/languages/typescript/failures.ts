@@ -13,7 +13,8 @@
 // the whole repo is resolved by name. Below the bound each kind of question has a limit of its own:
 // - calls and member reads: per file;
 // - the reasons of unresolved calls: per file and for the run;
-// - the may edge rules: for the run.
+// - the may edge rules: for the run;
+// - the accesses of a field: per file and for the run.
 // An error is kept as text: the error object holds the stack's functions, and with them the checker
 // it was thrown in and every syntax tree of its program. What was lost is told in one note.
 import type { ToolCall } from "../contract.ts";
@@ -32,6 +33,8 @@ const FAILED_REASONS_PER_FILE = 2;
 const FAILED_REASONS = 10;
 /** How many questions of the may edge rules may fail before no more are asked. */
 const FAILED_RULE_QUESTIONS = 5;
+/** In how many files an access of a field may fail, the rest of that file's then not asked, before no more are asked. */
+const FILES_OF_FAILED_ACCESSES = 5;
 /** The longest error kept in the note. */
 const ERROR_MAX = 160;
 
@@ -69,6 +72,8 @@ export class Failures {
   /** How many reasons failed in each file, and in all, with the first. */
   private readonly reasonsInFile = new Map<string, number>();
   private readonly reasons = { failed: 0, notAsked: 0, first: "" };
+  /** Each file an access of a field failed in, with that access and its error. */
+  private readonly accesses = new Map<string, string>();
   private freshStarts = 0;
   private lastError = "";
 
@@ -162,6 +167,16 @@ export class Failures {
     return !this.stopped && this.ruleQuestions < FAILED_RULE_QUESTIONS;
   }
 
+  /** Whether the accesses of a field in a file are still asked. */
+  asksAccesses(file: string): boolean {
+    return !this.stopped && this.accesses.size < FILES_OF_FAILED_ACCESSES && !this.accesses.has(file);
+  }
+
+  /** Records that the compiler failed at an access of a field. */
+  accessFailed(file: string, shown: string, error: unknown): void {
+    this.accesses.set(file, `${shown} (${errorText(error)})`);
+  }
+
   /** What was lost, for the layer's note; null when nothing was. */
   note(lost: readonly LostPlace[], lineAt: (call: ToolCall) => number): string | null {
     const parts: string[] = [];
@@ -183,6 +198,8 @@ export class Failures {
     if (!this.asksRules()) parts.push("not every call was read for may edges");
     const [place] = this.rulePlaces.values();
     if (place !== undefined) parts.push(`${counted(this.rulePlaces.size, "place", "places")} could not be read for may edges, such as ${place.shown} (${place.error})`);
+    const [access] = this.accesses.values();
+    if (access !== undefined) parts.push(`not every read and write of a field was read in ${this.accesses.size < FILES_OF_FAILED_ACCESSES ? counted(this.accesses.size, "file", "files") : "the repo"}, such as ${access}`);
     return parts.length === 0 ? null : `the compiler failed at some places, and the rest keep their type-based answers: ${parts.join("; ")}`;
   }
 }

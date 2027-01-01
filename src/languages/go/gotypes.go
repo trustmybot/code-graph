@@ -26,7 +26,8 @@
 // so that nothing else printed there is taken for an answer:
 //
 //	{"file": file, "calls": [{"file", "pos", "off", "line", "name", "callee", "kind", "answer", "may"}],
-//	 "reads": [{"pos", "to"}]}                   every call and read of one file, once the file is answered
+//	 "reads": [{"pos", "to"}], "fields": [{"pos", "file", "holder"}]}
+//	                                             every call, read and field of one file, once the file is answered
 //	{"file": file, "lost": error}                a file it failed at: no call of it has an answer
 //	{"unread": package, "error": error}          a package it failed at, its declarations too
 //	{"may": what, "error": error}                a question for may edges it failed at
@@ -65,6 +66,11 @@
 // "to" is the declaration, as a "repo" answer's. The variable an element of which is called, the
 // `hooks` of `hooks[0]()`, is read. One in a package with a file missing, or where the type checker
 // reports an error, is left out.
+//
+// A field is a use of a name that go/types gives as a field of a struct type declared at package level in
+// the repo, and that is not called: the x of v.x and of T{x: v}. Its pos is where the name is written,
+// file is where the struct is declared, and holder the type declared as that struct: of a promoted
+// field the one embedded, and of a generic type's the type itself. One is left out where a read is.
 //
 // cannotCheck names a package the type checker could not check at all, or a module or a workspace
 // `go list` could not lay out at all, with why. The files of such a module are lost, as are those
@@ -158,6 +164,14 @@ type read struct {
 	off int
 }
 
+// A use of a field, and where the repo declares it.
+type field struct {
+	Pos    int    `json:"pos"`
+	File   string `json:"file"`
+	Holder string `json:"holder"`
+	off    int
+}
+
 // The last line: what the run read.
 type output struct {
 	Go          string   `json:"go"`
@@ -172,6 +186,7 @@ type line struct {
 	File        string  `json:"file,omitempty"`
 	Calls       *[]call `json:"calls,omitempty"`
 	Reads       []read  `json:"reads,omitempty"`
+	Fields      []field `json:"fields,omitempty"`
 	Lost        string  `json:"lost,omitempty"`
 	Unread      string  `json:"unread,omitempty"`
 	May         string  `json:"may,omitempty"`
@@ -227,6 +242,8 @@ type run struct {
 	// The standard library's packages that are checked: the same for every module, as one `go` reads
 	// them all under one build configuration.
 	std map[string]*checked
+	// The type declared as the struct that declares each field of the repo, by the place of the field's name.
+	holders map[token.Pos]string
 	// The repo's named types of the packages one `go list` laid out, the candidates of dispatch
 	// (implementers), and, per interface, those that implement it.
 	repoTypes  []*types.Named
@@ -247,7 +264,7 @@ func main() {
 		os.Exit(1)
 	}
 	out := &output{Go: runtime.Version(), Modules: []string{}, FirstErrors: []string{}, Loaded: []string{}}
-	r := &run{gocmd: os.Args[1], mark: os.Args[3], root: root, fset: token.NewFileSet(), out: out, incomplete: map[*types.Package]bool{}, seen: map[string]bool{}, std: map[string]*checked{}, works: map[string]string{}}
+	r := &run{gocmd: os.Args[1], mark: os.Args[3], root: root, fset: token.NewFileSet(), out: out, incomplete: map[*types.Package]bool{}, seen: map[string]bool{}, std: map[string]*checked{}, works: map[string]string{}, holders: map[token.Pos]string{}}
 	if r.overlay = os.Getenv("CODE_GRAPH_GO_OVERLAY"); r.overlay != "" {
 		var said struct{ Replace map[string]string }
 		text, err := os.ReadFile(r.overlay)
@@ -762,6 +779,9 @@ func (r *run) check(id string) *checked {
 		}
 		if f != nil {
 			c.files = append(c.files, f)
+			if own {
+				r.holdFields(f)
+			}
 		}
 	}
 	// Whether the type checker reported an error as it checked, one that is left out below too.
@@ -899,6 +919,42 @@ func (r *run) checkWithout(c *checked, first string, attempt func(map[string]str
 	return attempt(all)
 }
 
+// Notes the type that holds each field of the structs a file declares at package level ("Struct
+// types"). An embedded field is at its type's name, as go/types places it.
+func (r *run) holdFields(f *ast.File) {
+	for _, d := range f.Decls {
+		decl, ok := d.(*ast.GenDecl)
+		if !ok {
+			continue
+		}
+		for _, s := range decl.Specs {
+			spec, ok := s.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			shape, ok := ast.Unparen(spec.Type).(*ast.StructType)
+			if !ok {
+				continue
+			}
+			for _, field := range shape.Fields.List {
+				for _, name := range field.Names {
+					r.holders[name.Pos()] = spec.Name.Name
+				}
+				if len(field.Names) > 0 {
+					continue
+				}
+				t := field.Type
+				if star, ok := t.(*ast.StarExpr); ok {
+					t = star.X
+				}
+				if name := calleeName(t); name != nil {
+					r.holders[name.Pos()] = spec.Name.Name
+				}
+			}
+		}
+	}
+}
+
 // The path of a parsed file on disk.
 func (r *run) pathOf(f *ast.File) string { return r.fset.File(f.FileStart).Name() }
 
@@ -975,28 +1031,30 @@ func (r *run) answerFile(rel, abs string, f *ast.File, c *checked) {
 		r.write(line{File: rel, Lost: failure})
 		return
 	}
-	// The reads only add to the calls' answers, so those stand without them.
+	// The reads and the fields only add to the calls' answers, so those stand without them.
 	var reads []read
-	if lost := guarded(func() { reads = r.reads(abs, f, c) }); lost != "" {
-		reads = nil
+	var fields []field
+	if lost := guarded(func() { reads, fields = r.reads(abs, f, c) }); lost != "" {
+		reads, fields = nil, nil
 		r.write(line{May: rel + ", its reads", Error: lost})
 	}
-	r.write(line{File: rel, Calls: &found, Reads: reads})
+	r.write(line{File: rel, Calls: &found, Reads: reads, Fields: fields})
 }
 
-// Every use of a name of one file that is no call and whose declaration is in the repo, in the order
-// of the text.
-func (r *run) reads(abs string, f *ast.File, c *checked) []read {
+// Every use of a name of one file that is no call and whose declaration is in the repo, those of a field
+// apart, in the order of the text.
+func (r *run) reads(abs string, f *ast.File, c *checked) ([]read, []field) {
 	if c.incomplete {
-		return nil
+		return nil, nil
 	}
 	src, err := os.ReadFile(abs)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	called := map[*ast.Ident]bool{}
 	members := map[*ast.Ident]*ast.SelectorExpr{}
 	var found []read
+	var fields []field
 	ast.Inspect(f, func(n ast.Node) bool {
 		switch t := n.(type) {
 		case *ast.CallExpr:
@@ -1008,8 +1066,15 @@ func (r *run) reads(abs string, f *ast.File, c *checked) []read {
 		case *ast.SelectorExpr:
 			members[t.Sel] = t
 		case *ast.Ident:
-			if to := r.readOf(t, members[t], c); to != nil && !called[t] {
-				found = append(found, read{To: *to, off: r.place(t.Pos()).Offset})
+			to, holder := r.readOf(t, members[t], c)
+			if to == nil || called[t] {
+				break
+			}
+			off := r.place(t.Pos()).Offset
+			if holder != "" {
+				fields = append(fields, field{File: to.File, Holder: holder, off: off})
+			} else {
+				found = append(found, read{To: *to, off: off})
 			}
 		}
 		return true
@@ -1019,39 +1084,53 @@ func (r *run) reads(abs string, f *ast.File, c *checked) []read {
 	for i := range found {
 		found[i].Pos = at(found[i].off)
 	}
-	return found
+	sort.SliceStable(fields, func(i, j int) bool { return fields[i].off < fields[j].off })
+	at = unitsOf(src)
+	for i := range fields {
+		fields[i].Pos = at(fields[i].off)
+	}
+	return found, fields
 }
 
-// The declaration in the repo a name names, when a node may be one; member is the selector it is the last name of.
-func (r *run) readOf(ident *ast.Ident, member *ast.SelectorExpr, c *checked) *declared {
+// The declaration in the repo a name names, when a node may be one, and for a field the type that
+// holds it; member is the selector it is the last name of.
+func (r *run) readOf(ident *ast.Ident, member *ast.SelectorExpr, c *checked) (*declared, string) {
 	obj := c.info.Uses[ident]
+	holder := ""
 	switch o := obj.(type) {
 	case nil:
-		return nil
+		return nil, ""
 	case *types.Func:
 		obj = o.Origin()
+	case *types.Var:
+		if o.IsField() {
+			obj = o.Origin()
+			if holder = r.holders[obj.Pos()]; holder == "" {
+				return nil, ""
+			}
+		}
 	}
 	kind := what(obj)
-	if obj.Pkg() == nil || kind == "local" || kind == "field" || r.incomplete[obj.Pkg()] {
-		return nil
+	if obj.Pkg() == nil || kind == "local" || r.incomplete[obj.Pkg()] {
+		return nil, ""
 	}
 	for _, e := range c.errs {
 		if e.Pos >= ident.Pos() && e.Pos <= ident.End() {
-			return nil
+			return nil, ""
 		}
 	}
 	// As for a call: a type with an error may hold the name nearer.
 	if member != nil && c.broken {
 		if s := c.info.Selections[member]; s != nil && len(s.Index()) > 1 {
-			return nil
+			return nil, ""
 		}
 	}
 	at := r.place(obj.Pos())
 	rel, in := r.rel(at.Filename)
 	if !in {
-		return nil
+		return nil, ""
 	}
-	return &declared{File: rel, Line: at.Line, Name: obj.Name(), What: kind}
+	return &declared{File: rel, Line: at.Line, Name: obj.Name(), What: kind}, holder
 }
 
 // Turns places in bytes, asked in order, into places in UTF-16 units, as the graph counts them.
