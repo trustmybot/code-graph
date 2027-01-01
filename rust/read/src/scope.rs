@@ -5,8 +5,8 @@ use crate::card::{
     Judged, NAMED_SOURCE, TestJudge, is_table_node, listed_callers_and_importers, module_of,
 };
 use crate::find::{
-    self, FILE_KIND, Found, NamedRows, SYMBOL_ROW_COLUMNS, SymbolRow, named_rows, symbol_row,
-    symbol_rows_named,
+    self, FILE_KIND, Found, NamedRows, SYMBOL_ROW_COLUMNS, SymbolRow, named_rows_and_exact,
+    symbol_row, symbol_rows_named,
 };
 use crate::impact;
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
@@ -460,14 +460,15 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             continue;
         }
         let asked = find::asked(db, layer, text, input.path)?;
-        // A class's constructors stay in scope with it: C++ may define them in another file.
+        let (named, exact) = named_rows_and_exact(db, layer, asked.name, asked.file)?;
         let NamedRows {
             mut rows,
             constructors,
             ..
-        } = named_rows(db, layer, asked.name, asked.file)?;
-        rows.extend(constructors);
-        if rows.is_empty() {
+        } = named;
+        // A folder's path gives way only to a name in exactly its letters, not to a name's ending or to
+        // one in another case.
+        if !exact {
             let below = files_under(db, layer, text)?;
             if !below.is_empty() {
                 for path in &below {
@@ -476,6 +477,10 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
                 folder_files.extend(below);
                 continue;
             }
+        }
+        // A class's constructors stay in scope with it: C++ may define them in another file.
+        rows.extend(constructors);
+        if rows.is_empty() {
             unresolved_anchors.push(anchor.clone());
             let nearest = anchor_suggestions(db, layer, text)?;
             if !nearest.is_empty() {

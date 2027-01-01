@@ -282,6 +282,17 @@ pub fn named_rows(
     name: &str,
     path: Option<&str>,
 ) -> rusqlite::Result<NamedRows> {
+    Ok(named_rows_and_exact(db, layer, name, path)?.0)
+}
+
+/// `named_rows`, and whether its rows have the name in exactly its letters as their full or stored short
+/// name, a type a constructor leads to included: not by an ending, nor by case.
+pub(crate) fn named_rows_and_exact(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+    path: Option<&str>,
+) -> rusqlite::Result<(NamedRows, bool)> {
     let ByTypes {
         mut rows,
         mut constructors,
@@ -296,6 +307,7 @@ pub fn named_rows(
         rows.retain(|row| row.path == path);
     }
     let exact = |row: &SymbolRow| is_named(row, name);
+    let mut by_ending = false;
     if !rows
         .iter()
         .any(|row| row.is_code() && exact(row) || in_full(&row.qualified_name, name))
@@ -312,6 +324,7 @@ pub fn named_rows(
             ending.retain(exact);
         }
         if !ending.is_empty() {
+            by_ending = true;
             constructors.extend(of_types);
             rows.splice(0..0, ending);
         }
@@ -329,15 +342,17 @@ pub fn named_rows(
             .count();
         rows.retain(SymbolRow::is_code);
     }
-    if rows.iter().any(exact) {
+    let any_exact = rows.iter().any(exact);
+    if any_exact {
         rows.retain(exact);
         constructors.retain(exact);
     }
-    Ok(NamedRows {
+    let named = NamedRows {
         rows,
         left_out,
         constructors,
-    })
+    };
+    Ok((named, any_exact && !by_ending))
 }
 
 /// What a name stands for once each constructor it reaches by its type's short name gave way to the type.
