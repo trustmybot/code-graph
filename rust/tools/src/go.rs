@@ -851,18 +851,8 @@ impl OpenedTool for OpenedGo {
             let error = c.error.as_deref()?;
             Some(((c.file.as_str(), c.pos, c.name.as_str()), error))
         });
-        // A read with no answer keeps the build's own, so only a call is lost.
-        let called = ToolInput {
-            files: input.files.clone(),
-            configs: Vec::new(),
-            read: input.read,
-            nodes: Vec::new(),
-            calls: input.calls.iter().filter(|c| !c.read).cloned().collect(),
-            fields: None,
-            accesses: None,
-        };
         let notes = [
-            out.lost.note(&called, &failed.collect()),
+            out.lost.note(input, &failed.collect()),
             not_checked_note(&out.not_checked),
         ];
         for note in notes.into_iter().flatten() {

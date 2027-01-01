@@ -208,6 +208,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   ".github/labels.toml": ["release/labels"],
   ".github/workflows": ["release/workflows"],
   bin: ["release/package", "native/packaging", "cli/diff-interrupt"],
+  "docs/USAGE.md": ["cli/diff", "tool-cannot-run"],
   install: ["release/install-sh"],
   npm: ["release/package", "release/set-version"],
 
@@ -471,9 +472,9 @@ export function select(changed: readonly string[], root: string): Selection {
   const pickAll = (tests: readonly string[], why: string): boolean => tests.map((test) => pick(test, why)).some(Boolean);
 
   for (const file of changed) {
-    // The link check, a step of its own, checks prose.
+    // The link check, a step of its own, checks prose. A page that tests read has a row of its own.
     if (file.endsWith(".md") && !file.startsWith("tests/fixtures/")) {
-      selection.untested.push(file);
+      if (!pickAll((COVERS[file] ?? []).map(unit), `covers ${file}`)) selection.untested.push(file);
       continue;
     }
     let picked = false;

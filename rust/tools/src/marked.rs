@@ -130,7 +130,8 @@ impl Lost {
     }
 
     /// What was lost and how much, for the layer's note; None when nothing was. `failed` gives the
-    /// error at a call that alone has no answer.
+    /// error at a call that alone has no answer. A read, or a constructor that runs with no call
+    /// written, is stored as no call, so it is not counted.
     pub fn note(
         &self,
         input: &ToolInput,
@@ -140,6 +141,7 @@ impl Lost {
         let lost: Vec<(&ToolCall, &str)> = input
             .calls
             .iter()
+            .filter(|call| !call.read)
             .filter_map(|call| {
                 let file = call.path.as_str();
                 let error = failed
@@ -318,6 +320,35 @@ mod tests {
             lost.note(&input, &none).unwrap(),
             "it ended before it had answered every file, and the rest keep their type-based answers: 2 calls in 1 file got no answer and are stored unresolved, such as `f` at a:2 (no memory)"
         );
+    }
+
+    #[test]
+    fn a_question_about_no_written_call_is_not_counted() {
+        let implicit = ToolCall {
+            read: true,
+            ..call("a", 0, "Dock")
+        };
+        let input = input(vec![implicit, call("a", 2, "f")]);
+        let none = HashMap::new();
+        let ended = Lost {
+            ended: Some("no memory".into()),
+            ..Lost::default()
+        };
+        let lost_file = Lost {
+            files: BTreeMap::from([("a".into(), "too deep".into())]),
+            ..Lost::default()
+        };
+        for lost in [ended, lost_file] {
+            let note = lost.note(&input, &none).unwrap();
+            assert!(
+                note.contains(
+                    ": 1 call in 1 file got no answer and is stored unresolved, such as `f` at a:2 "
+                ),
+                "{note}"
+            );
+        }
+        let at_implicit = HashMap::from([(("a", 0, "Dock"), "adrift")]);
+        assert_eq!(Lost::default().note(&input, &at_implicit), None);
     }
 
     #[test]

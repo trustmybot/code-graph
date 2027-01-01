@@ -461,9 +461,9 @@ describe("code-graph diff", () => {
     expect(help.out).not.toContain("latest run");
   });
 
-  test("README's Usage section lists diff's forms", () => {
-    const readme = readFileSync(path.join(import.meta.dir, "..", "..", "..", "README.md"), "utf8");
-    const usage = readme.slice(readme.indexOf("## Usage"));
+  test("docs/USAGE.md's Commands section lists diff's forms", () => {
+    const page = readFileSync(path.join(import.meta.dir, "..", "..", "..", "docs", "USAGE.md"), "utf8");
+    const usage = page.slice(page.indexOf("## Commands"), page.indexOf("## Languages"));
     expect(usage).toContain("code-graph diff main...HEAD -- src");
     expect(usage).toContain("<a> <b>, <a>..<b>, <a>...<b>, <a>, none, --cached [<a>], then -- <path>...");
   });

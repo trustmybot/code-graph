@@ -66,6 +66,14 @@ describe("the table", () => {
     expect([...select([file], ROOT).tests.keys()]).toEqual(expect.arrayContaining(names.map(unit)));
   });
 
+  test.each([
+    ["docs/USAGE.md", ["cli/diff", "tool-cannot-run"]],
+    // No test reads it: what one read moved to docs/USAGE.md.
+    ["README.md", []],
+  ])("a change of the page %s alone picks the tests that read it: %j", (page, names) => {
+    expect([...select([page], ROOT).tests.keys()].sort()).toEqual(names.map(unit).sort());
+  });
+
   test("a new extractor version picks each test whose saved answers hold it", () => {
     // Held under the version's own name, or as the column of a stored row, written in either form.
     const holds = new RegExp(`"EXTRACTOR_VERSION": |\\|${EXTRACTOR_VERSION}\\||"extractor": ?${EXTRACTOR_VERSION}\\b`);
