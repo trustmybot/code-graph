@@ -372,6 +372,8 @@ describe("nested functions, members and names with no proof", () => {
     expect(answersFor(input, answer, "src/a.ts", "member")).toEqual([
       { to: null, state: "unresolved" },
       { to: null, state: "unresolved" },
+      // What the object literal writes under the name is asked of the compiler alone: by name it has no target, and no call state.
+      { to: null, state: null },
     ]);
     expect(answersFor(input, answer, "src/a.ts", "close")).toEqual([{ to: "src/a.ts:Box.close", state: "resolved" }]);
     expect(answersFor(input, answer, "py/mod.py", "size")).toEqual([{ to: "py/mod.py:Box.size", state: null }]);
