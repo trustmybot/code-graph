@@ -204,10 +204,14 @@ export interface ExtractedEdge {
   // whether it is a call, and one it answers as another symbol is dropped; with no answer, it is a
   // call that is unresolved, with a may edge to `target`, here a candidate and no proof.
   inMacro?: 1;
-  // 1 on a call or a read in Rust whose name the file gives in some builds alone, by an item or a
-  // `use` under `cfg`, and no other scope of the file may give in the rest: no proof in a file an
-  // `include!` takes in, since the module that does may give it.
-  unlessIncluded?: 1;
+  // What the proof of an edge in Rust rests on beyond its file, as bits; absent when on neither. Where
+  // one does not hold, the edge is not proven.
+  // The bit of value 1: that no `include!` takes the file in. The file gives the name in some builds alone, by an
+  // item or a `use` under `cfg`, and no other scope of the file may give it in the rest, but the
+  // module that takes the file in may.
+  // The bit of value 2: that the macros the file assumes to be the standard library's are, since another macro of
+  // the name may declare the name.
+  unlessIncluded?: 1 | 2 | 3;
   // On a 'reads_config' edge (CODE_GRAPH.md, "Settings keys"): the path of the key the code reads,
   // outermost part first, in the settings file `hint` names as an import of that file writes it.
   // dst_name is the path's name as a setting is named. The build resolves it to that key of the

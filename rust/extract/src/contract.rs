@@ -277,9 +277,11 @@ pub struct ExtractedEdge {
     /// 1 on a name written as a call inside a macro's input, which the parser cannot see as code (`inMacro`).
     #[serde(rename = "inMacro", skip_serializing_if = "Option::is_none")]
     pub in_macro: Option<u32>,
-    /// 1 on a call, a read or a use of a type in Rust whose name the file gives in some builds alone, and no other
-    /// scope of the file may give in the rest: no proof in a file an `include!` takes in, whose other
-    /// names the file does not hold (`unlessIncluded`).
+    /// What the proof of an edge in Rust rests on beyond its file, as bits, 1 to 3; absent when on neither
+    /// (`unlessIncluded`). The bit of value 1: that no `include!` takes the file in, since the name is one the file gives in
+    /// some builds alone, and no other scope of the file may give in the rest. That of value 2 (`RESTS_ON_STANDARD`):
+    /// that the macros the file assumes to be the standard library's are. Where one does not hold, the
+    /// edge is not proven.
     #[serde(rename = "unlessIncluded", skip_serializing_if = "Option::is_none")]
     pub unless_included: Option<u32>,
     /// On a `reads_config` edge, the path of the key the code reads, outermost part first (`key`).
