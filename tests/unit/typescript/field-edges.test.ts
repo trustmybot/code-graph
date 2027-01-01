@@ -131,6 +131,10 @@ export const shape: Shape = { width: 1, "line-width": 2, paint() {}, area: () =>
 export function either(x: Cart | Other) {
   return x.count; // site:union
 }
+export const labels: { [K in keyof Shape]?: string } = { width: "w" }; // site:remapped
+export function part(some: Partial<Shape>) {
+  return some.width; // site:mapped
+}
 export function inferred(all: Cart[]) {
   return all[0]!.count; // site:element
 }
@@ -138,6 +142,41 @@ export function outside() {
   Shade.tint = 3; // site:namespace-outside
   return Shade.Inner.far; // site:namespace-nested
 }
+`;
+
+const MORE = `import * as models from "./models";
+const Made = class {
+  depth = 1;
+  static total = 0;
+  sink() {
+    this.depth = 2; // site:class-expression
+  }
+  static sum() {
+    this.total; // site:class-expression-static
+  }
+};
+export class Ring {
+  static size = 1;
+  static {
+    this.size = 2; // site:static-block
+  }
+  inner = { deep: 1 };
+  find = (v: { deep: number }) => {
+    const { inner: { deep } } = this; // site:nested-pattern
+    for (this.inner of [v]) break; // site:loop-target
+    return () => this.inner; // site:arrow-this
+  };
+}
+export function load() { return load.cache; } // site:function-namespace
+export namespace load { export let cache = 1; }
+export function through() {
+  return models.Cart.limit; // site:module-member
+}
+export function rest(ring: Ring) {
+  const { ...all } = ring; // site:rest
+  return { ...ring, all }; // site:spread
+}
+export type Size = typeof Ring.size; // site:type-query
 `;
 
 const JS = `export class Stock {
@@ -159,6 +198,7 @@ const FILES: Record<string, string> = {
   "tsconfig.json": JSON.stringify({ compilerOptions: { strict: false, allowJs: true, target: "es2022", module: "esnext", moduleResolution: "bundler" } }),
   "src/models.ts": MODELS,
   "src/uses.ts": USES,
+  "src/more.ts": MORE,
   "src/stock.js": JS,
 };
 
@@ -253,6 +293,15 @@ const BOTH: Record<string, string[]> = {
   shadowed: [],
   "namespace-outside": ["outside writes Shade.tint"],
   "namespace-nested": ["outside reads Shade.Inner.far"],
+  "class-expression": ["sink writes depth"],
+  "class-expression-static": ["sum reads total"],
+  "static-block": ["Ring writes Ring.size"],
+  "nested-pattern": ["Ring.find reads Ring.inner"],
+  "loop-target": ["Ring.find writes Ring.inner"],
+  "arrow-this": ["function at line 21 reads Ring.inner"],
+  rest: [],
+  spread: [],
+  "type-query": [],
   "js-write": ["Stock.grow writes Stock.size"],
   "js-static": ["Stock.grow reads Stock.all"],
   "js-made": ["open reads Stock.size"],
@@ -262,6 +311,10 @@ const BOTH: Record<string, string[]> = {
 const COMPILER_ONLY: Record<string, string[]> = {
   literal: ["shape writes Shape.line-width", "shape writes Shape.paint", "shape writes Shape.width"],
   union: ["either reads Cart.count", "either reads Other.count"],
+  "function-namespace": ["load reads load.cache"],
+  "module-member": ["through reads Cart.limit"],
+  remapped: [],
+  mapped: ["part reads Shape.width"],
   element: ["inferred reads Cart.count"],
 };
 
@@ -316,4 +369,19 @@ test("a namespace is a type that holds its variables, exported or not, as fields
     "field Shade.red in Shade",
     "field Shade.tint in Shade",
   ]);
+});
+
+test("the compiler links the accesses of a repo that makes no call", async () => {
+  const repo = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-ts-field-edges-")));
+  try {
+    git(repo, "init", "-q", "-b", "main");
+    const sha = commitFiles(repo, { ".gitignore": ".code-graph/\n", "src/a.ts": "interface Box { deep: { far: number }; near: number }\nexport const first = (all: Box[]) => all[0]!.near;\n" });
+    const db = openGraphDb(repo, null);
+    await buildLayer(db, repo, sha, "g", { force: true, strategy: "type-based" });
+    const rows = db.query("SELECT d.qualified_name AS name, e.strategy FROM edges e JOIN symbols d ON d.id = e.dst_id WHERE e.kind = 'reads_field'").all();
+    expect(rows).toEqual([{ name: "Box.near", strategy: "type-based" }]);
+    db.close();
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
 });

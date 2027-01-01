@@ -740,7 +740,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
   // A call is answered by the compiler's call at its position, of its name; a call the compiler
   // has none at, as one whose file or position it does not find, has no answer.
   const answers = input.calls.map((call): ToolAnswer => (call.read === true ? readAnswers.get(call) : callAnswers.get(call.path)?.answers.get(keyOf(call))) ?? NOT_ANSWERED);
-  if (owned.size > 0 && !projects.madeAny()) throw new Error(`the compiler could make no program of the repo's files, ${failures.last}`);
+  if (called.size > 0 && !projects.madeAny()) throw new Error(`the compiler could make no program of the repo's files, ${failures.last}`);
   // Every answer is given. What failed so far is what they lack; what comes next only adds to them.
   const lost: LostPlace[] = [];
   answers.forEach((answer, index) => {
@@ -801,7 +801,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     (input.accesses ?? []).map((access): AccessAnswer => {
       const key = keyOf(access);
       const none = { fields: [], accessors: [] };
-      if (!failures.asksAccesses() || failures.errorAt(access.path, projects.configOf(access.path)) !== undefined) return none;
+      if (!failures.asksAccesses(access.path) || failures.errorAt(access.path, projects.configOf(access.path)) !== undefined) return none;
       answering(access.path);
       const calls = callsIn(access.path);
       const name = calls?.names.get(key);
@@ -809,7 +809,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
       try {
         return { ...none, fields: fieldsAt(ts, calls.checker, name, access.read === true, fields, (sf) => rel(sf.fileName)) };
       } catch (error) {
-        failures.accessFailed(`\`${access.name}\` at ${access.path}:${lineAt(access)}`, error);
+        failures.accessFailed(access.path, `\`${access.name}\` at ${access.path}:${lineAt(access)}`, error);
         startOver(error);
         return none;
       }

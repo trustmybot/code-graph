@@ -347,12 +347,12 @@ impl<'t> Walk<'t, '_> {
     /// Writes an edge for each access of a field the walk met.
     pub(super) fn write_field_uses(&mut self) {
         for FieldUse { scope, at } in std::mem::take(&mut self.field_uses) {
-            match at.kind() {
-                "object_pattern" => self.destructured(scope, at),
-                "object" => self.object_literal(scope, at),
-                kind if CHAIN_LINKS.contains(&kind) => self.member_use(scope, at),
-                _ => self.namespace_use(scope, at),
-            }
+            self.either_way(|walk| match at.kind() {
+                "object_pattern" => walk.destructured(scope, at),
+                "object" => walk.object_literal(scope, at),
+                kind if CHAIN_LINKS.contains(&kind) => walk.member_use(scope, at),
+                _ => walk.namespace_use(scope, at),
+            });
         }
     }
 

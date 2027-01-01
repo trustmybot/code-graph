@@ -43,6 +43,22 @@ function isPattern(ts: TypeScriptModule, literal: TS.Node): boolean {
 }
 
 /**
+ * Whether a type is a mapped one that gives its properties another type than those it is made from,
+ * `{ [K in keyof Options]: string }`. The compiler names the property of `Options`, but a value of the
+ * type is no `Options`. `Partial`, `Pick` and any other whose value type is `T[K]` keep it.
+ */
+function remaps(ts: TypeScriptModule, type: TS.Type): boolean {
+  if (type.isUnionOrIntersection()) return type.types.some((t) => remaps(ts, t));
+  if ((type.flags & ts.TypeFlags.Object) === 0 || ((type as TS.ObjectType).objectFlags & ts.ObjectFlags.Mapped) === 0) return false;
+  const node = type.symbol?.declarations?.find((d) => ts.isMappedTypeNode(d));
+  const value = node?.type;
+  return value === undefined || !ts.isIndexedAccessTypeNode(value) || value.indexType.getText() !== node!.typeParameter.name.text;
+}
+
+/** The property of that name of a value of a type; none of a type that remaps another's. */
+const propertyOf = (ts: TypeScriptModule, checker: TS.TypeChecker, type: TS.Type, name: string): TS.Symbol | undefined => (remaps(ts, type) ? undefined : checker.getPropertyOfType(type, name));
+
+/**
  * The property an object literal's key gives a value: that of the type its place expects. Of a union,
  * the one member type the literal's own type fits; of several, which is written cannot be told.
  */
@@ -50,17 +66,17 @@ function writtenProperty(ts: TypeScriptModule, checker: TS.TypeChecker, literal:
   const expected = checker.getContextualType(literal);
   if (expected === undefined) return undefined;
   const type = checker.getNonNullableType(expected);
-  if (!type.isUnion()) return checker.getPropertyOfType(type, name);
+  if (!type.isUnion()) return propertyOf(ts, checker, type, name);
   const own = checker.getTypeAtLocation(literal);
   const fitting = type.types.filter((t) => (t.flags & ts.TypeFlags.Object) !== 0 && checker.isTypeAssignableTo(own, t));
-  return fitting.length === 1 ? checker.getPropertyOfType(fitting[0]!, name) : undefined;
+  return fitting.length === 1 ? propertyOf(ts, checker, fitting[0]!, name) : undefined;
 }
 
 /** The symbol an access names, before an alias or a union is followed. */
 function accessed(ts: TypeScriptModule, checker: TS.TypeChecker, name: AccessName, read: boolean): TS.Symbol | undefined {
   const parent = name.parent;
   if (ts.isBindingElement(parent) && ts.isObjectBindingPattern(parent.parent) && (parent.propertyName ?? parent.name) === name) {
-    return checker.getPropertyOfType(checker.getTypeAtLocation(parent.parent), name.text);
+    return propertyOf(ts, checker, checker.getTypeAtLocation(parent.parent), name.text);
   }
   if (ts.isObjectLiteralElementLike(parent) && parent.name === name) {
     const literal = parent.parent;
@@ -72,6 +88,8 @@ function accessed(ts: TypeScriptModule, checker: TS.TypeChecker, name: AccessNam
     if (!pattern) return writtenProperty(ts, checker, literal, name.text);
     return ts.isIdentifier(name) ? checker.getPropertySymbolOfDestructuringAssignment(name) : undefined;
   }
+  const receiver = ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent) ? parent.expression : undefined;
+  if (receiver !== undefined && receiver !== name && remaps(ts, checker.getApparentType(checker.getTypeAtLocation(receiver)))) return undefined;
   return checker.getSymbolAtLocation(name);
 }
 
