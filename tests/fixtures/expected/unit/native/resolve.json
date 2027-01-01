@@ -44,7 +44,7 @@
   "the Collector's settingRead edge of [] in ./conf.yaml": {"src":0,"kind":"reads_config","dst_name":"","line":1,"hint":"./conf.yaml","pos":0,"key":[]},
   "the edge sets": {"nameOnly":["covers"],"proofOnly":["reads_config","reads_field","writes_field","references","reads_file","uses_type","re_exports","implements","in_package","imports_package"],"field":["reads_field","writes_field"]},
   "the scope case": {"answers":[{"target":{"dst":4,"how":"exact"},"state":"resolved"},{"target":{"dst":2,"how":"exact"},"state":"resolved"},{"target":{"dst":3,"how":"exact"},"state":"resolved"},{"target":null,"state":"unresolved"},{"target":null,"state":"unresolved"},{"target":{"dst":6,"how":"exact"},"state":null},{"target":null,"state":"unresolved"},{"target":null,"state":"unresolved"},{"target":{"dst":11,"how":"exact"},"state":"resolved"},{"target":null,"state":null},{"target":{"dst":17,"how":"exact"},"state":"resolved"},{"target":null,"state":"unresolved"},{"target":null,"state":"unresolved"},{"target":{"dst":20,"how":"exact"},"state":null},{"target":{"dst":22,"how":"exact"},"state":"resolved"}],"unresolvedImports":0},
-  "this repo at the frozen commit: answers": {"$sha256":"9b833ff9038f09838897b4329f12423794639fc1e9fe3db3806096f977460de4","$length":7829675},
-  "this repo at the frozen commit: counts": {"files":695,"references":197699,"resolved":37754,"external":21621,"unresolvedImports":25},
+  "this repo at the frozen commit: answers": {"$sha256":"0107267ebfac882d071b6a117425fc0c98c90fb01d2f44734deb3f5b63e564ce","$length":7834534},
+  "this repo at the frozen commit: counts": {"files":695,"references":197789,"resolved":37863,"external":21621,"unresolvedImports":25},
   "two declarations of one name, or data bound twice": {"answers":[{"target":null,"state":"unresolved"},{"target":{"dst":8,"how":"exact"},"state":null},{"target":null,"state":"unresolved"}],"unresolvedImports":0}
 }
