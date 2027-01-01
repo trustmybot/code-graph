@@ -322,6 +322,8 @@ describe("lookupSymbol from the Rust addon: a name only called and nested code o
     ),
     // A field, and calls of a method of the same letters whose receiver has no known type.
     "box.py": lines("class Box:", "    append = None", "", "def one(rows):", "    rows.append(2)", "", "def other(rows):", "    rows.append(3)"),
+    // Classes whose full names differ by case from a name that is called and from one that is only read.
+    "form.py": lines("class Search:", "    pass", "", "class Request:", "    def form(self):", "        return 1", "", "def page(request, db):", "    db.search(1)", "    return request.form"),
   };
   let dir: string;
   let names: Store;
@@ -349,7 +351,7 @@ describe("lookupSymbol from the Rust addon: a name only called and nested code o
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  test("code that differs from a called name by case gives way to the calls, in every lookup", () => {
+  test("nested code whose ending differs from a called name by case gives way to the calls, in every lookup", () => {
     for (const file of [undefined, "Store.java"]) {
       const answer = lookup("File", file);
       expect(answer.cards).toEqual([]);
@@ -362,6 +364,26 @@ describe("lookupSymbol from the Rust addon: a name only called and nested code o
     // Nothing is written in these letters, so the field answers.
     expect(cardNames(lookup("FILE"))).toEqual(["Store.file"]);
     expect(lookup("FILE").callsTo).toBeUndefined();
+  });
+
+  test("code whose full name differs by case from a called name is given, and beside it the calls", () => {
+    for (const file of [undefined, "form.py"]) {
+      const answer = lookup("search", file);
+      expect(cardNames(answer)).toEqual(["Search"]);
+      expect(answer.callsTo?.total).toBe(1);
+      expect(answer.callsTo?.states.flatMap((s) => s.callers.map((c) => c.qualifiedName))).toEqual(["page"]);
+      const text = symbolLinesNative(answer);
+      expect(text[0]).toContain("Search");
+      expect(text.findIndex((l) => l.startsWith("The project also calls search 1 time where the graph finds no code for the call ("))).toBeGreaterThan(0);
+    }
+    expect(impactNative(graph, BASE_LAYER, "search").symbol?.qualifiedName).toBe("Search");
+  });
+
+  test("code whose full name differs by case from a name that is only read is given alone", () => {
+    const answer = lookup("request.form");
+    expect(cardNames(answer)).toEqual(["Request.form"]);
+    expect(answer.callsTo).toBeUndefined();
+    expect(impactNative(graph, BASE_LAYER, "request.form").symbol?.qualifiedName).toBe("Request.form");
   });
 
   test("nested code of exactly the name is given, and beside it the calls that lead to no code", () => {

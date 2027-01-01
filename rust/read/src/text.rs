@@ -665,8 +665,8 @@ fn concepts_text(concepts: &[Value]) -> String {
 }
 
 /// The calls to a name that lead to no code of the project, by call state, each state's callers capped;
-/// `nested` when code whose full name ends in the name is given before them.
-fn calls_to_lines(calls: &Value, nested: bool) -> Vec<String> {
+/// `beside_cards` when code that has the name only nested or in another case is given before them.
+fn calls_to_lines(calls: &Value, beside_cards: bool) -> Vec<String> {
     let states = list(calls, "states");
     let counts: Vec<String> = states
         .iter()
@@ -679,7 +679,7 @@ fn calls_to_lines(calls: &Value, nested: bool) -> Vec<String> {
         plural(number(calls, "total"), "time", "times")
     );
     let counts = counts.join(", ");
-    let mut lines = vec![if nested {
+    let mut lines = vec![if beside_cards {
         format!(
             "The project also calls {name} {times} where the graph finds no code for the call ({counts}):"
         )

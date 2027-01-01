@@ -1623,8 +1623,8 @@ pub(crate) fn module_of(
 /// `lookupSymbol(db, layer, name, path)`: cards for every symbol named `name` (or the file at that
 /// path), at most ten, with a count of the selectors and settings keys left out and the full names of the
 /// constructors a type stands for. `callsTo` gives the calls of the name that lead to no code when no
-/// symbol has it as its own full or short name, beside the cards of nested code whose full name ends in
-/// it. With neither, the nearest names.
+/// symbol has it in its letters as its full or short name, beside the cards of code that has it only
+/// nested or in another case. With neither, the nearest names.
 pub fn lookup_symbol(
     db: &Connection,
     layer: &str,
@@ -1660,12 +1660,17 @@ pub fn lookup_symbol(
         calls_to: None,
         nearest: None,
     };
-    let only_ending = |matched| matches!(matched, None | Some(NameMatch::Ending));
+    // A settings key or a selector of the name keeps its card alone.
+    let may_be_outside = |rows: &[SymbolRow], matched| {
+        matched != Some(NameMatch::Exact) && rows.iter().all(SymbolRow::is_code)
+    };
     // With a file, a symbol of that name elsewhere still defines it: its calls are not to an undefined name.
-    if only_ending(matched)
-        && (asked.file.is_none()
-            || only_ending(find::named_rows(db, layer, asked.name, None)?.matched))
-    {
+    let outside = may_be_outside(&rows, matched)
+        && (asked.file.is_none() || {
+            let anywhere = find::named_rows(db, layer, asked.name, None)?;
+            may_be_outside(&anywhere.rows, anywhere.matched)
+        });
+    if outside {
         answer.calls_to = calls_to(db, layer, asked.name)?;
     }
     if !rows.is_empty() || answer.calls_to.is_some() {

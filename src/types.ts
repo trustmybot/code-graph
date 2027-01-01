@@ -1565,9 +1565,9 @@ export type CallsTo = {
  * Cards for every symbol named `name`, or `path#name` (or the file at that path), at most ten; `leftOut`
  * counts the selectors and settings keys of that name left out when code has it. A name a type shares
  * with its own constructors means the type: `constructors` gives the full name that reaches them, and
- * how many have it. When no symbol has the name as its full or stored short name but the project calls
- * it, the calls to it as `callsTo`, beside the cards of symbols whose full name ends in it; when there
- * is neither, the nearest names the layer holds, so a guessed name points at the real one.
+ * how many have it. When no symbol has the name in its letters as its full or stored short name but the
+ * project calls it, the calls to it as `callsTo`, beside the cards of symbols that have it only nested
+ * or in another case; when there is neither, the nearest names the layer holds, so a guessed name points at the real one.
  */
 export declare function lookupSymbol(db: Database, layer: string, name: string, path?: string): {
   cards: SymbolCard[];

@@ -253,8 +253,9 @@ pub(crate) fn is_named(row: &SymbolRow, name: &str) -> bool {
 /// 1. the code whose full or stored short name it is exactly, since the languages the graph reads tell
 ///    names apart by case, with the types a constructor leads to;
 /// 2. the code whose full name ends in `.` and exactly the name, as `n.Status` does for `Status`;
-/// 3. the same by letter case ignored, the full or stored name first, then the ending, unless the
-///    project writes the name as asked (`is_written`), which then means code the graph does not hold.
+/// 3. the code whose full or stored short name it is by letter case ignored;
+/// 4. the code whose full name ends in `.` and the name by letter case ignored, unless the project
+///    writes the name as asked, which then means code the graph does not hold.
 ///
 /// A settings key or a selector answers only for a name no code has in any of them, the exact names
 /// first, or when written in full, a selector with its mark or a key below another with its path, unless
@@ -306,12 +307,17 @@ pub(crate) fn written_as(name: &str) -> (String, Vec<String>) {
     (condition, values)
 }
 
-/// Whether the project writes `name` in exactly these letters and the graph has no code for it there:
-/// in a call that leads to no code, or in another unresolved reference.
-fn is_written(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<bool> {
+/// Whether the project writes `name` in exactly these letters in one of `references`, an SQL condition
+/// on the edge `e`.
+pub(crate) fn is_written(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+    references: &str,
+) -> rusqlite::Result<bool> {
     let (condition, values) = written_as(name);
     let sql = format!(
-        "SELECT EXISTS (SELECT 1 FROM edges e WHERE e.layer = ? AND ({condition}) AND ({CALL_TO_NO_CODE} OR {UNRESOLVED_REFERENCE}))"
+        "SELECT EXISTS (SELECT 1 FROM edges e WHERE e.layer = ? AND ({condition}) AND ({references}))"
     );
     let values = std::iter::once(layer).chain(values.iter().map(String::as_str));
     db.prepare_cached(&sql)?
@@ -344,7 +350,7 @@ pub fn named_rows(
         .iter()
         .any(|row| row.is_code() && exact(row) || in_full(&row.qualified_name, name))
     {
-        let (mut ending, of_types) = without_own_constructors(
+        let (mut ending, mut of_types) = without_own_constructors(
             db,
             code_ending_in(db, layer, name)?
                 .into_iter()
@@ -354,6 +360,12 @@ pub fn named_rows(
         // Code found by case alone gives way only to an ending in exactly the name's letters.
         if rows.iter().any(SymbolRow::is_code) {
             ending.retain(exact);
+        } else if !ending.is_empty() && !ending.iter().any(exact) {
+            let to_no_code = format!("{CALL_TO_NO_CODE} OR {UNRESOLVED_REFERENCE}");
+            if is_written(db, layer, name, &to_no_code)? {
+                ending.clear();
+                of_types.clear();
+            }
         }
         if !ending.is_empty() {
             by_ending = true;
@@ -362,11 +374,6 @@ pub fn named_rows(
         }
     }
     let exact_code = rows.iter().any(|row| row.is_code() && exact(row));
-    if !exact_code && rows.iter().any(SymbolRow::is_code) && is_written(db, layer, name)? {
-        by_ending = false;
-        rows.retain(|row| !row.is_code());
-        constructors.clear();
-    }
     let mut left_out = 0;
     if exact_code
         || (rows.iter().any(SymbolRow::is_code)
@@ -1833,19 +1840,21 @@ mod tests {
     }
 
     #[test]
-    fn code_that_differs_by_case_gives_way_to_a_name_the_project_writes() {
+    fn an_ending_that_differs_by_case_gives_way_to_a_name_the_project_writes() {
         let db = nested(&[
             ("a.java", "field", "Store.file"),
-            ("b.java", "type", "Reader"),
+            ("b.java", "type", "n.Reader"),
             ("c.java", "field", "Store.Path"),
-            ("d.java", "type", "Writer"),
-            ("e.java", "type", "Saver"),
+            ("d.java", "type", "n.Writer"),
+            ("e.java", "type", "n.Saver"),
+            ("f.java", "type", "Loader"),
         ]);
         db.execute_batch(
             "INSERT INTO edges VALUES
                ('base', NULL, 'File', 'instantiates', NULL, 'unresolved', 'external'),
                ('base', NULL, 'READER', 'references', NULL, 'unresolved', NULL),
                ('base', NULL, 'Path', 'calls', NULL, 'unresolved', 'unresolved'),
+               ('base', NULL, 'loader', 'calls', NULL, 'unresolved', 'external'),
                ('base', 4, 'WRITER', 'calls', NULL, 'exact', 'resolved'),
                ('other', NULL, 'SAVER', 'calls', NULL, 'unresolved', 'external');",
         )
@@ -1855,7 +1864,9 @@ mod tests {
         assert_eq!(found("READER"), None);
         assert_eq!(found("FILE"), Some(NameMatch::OtherCase));
         assert_eq!(found("Path"), Some(NameMatch::Ending));
-        assert_eq!(found("Reader"), Some(NameMatch::Exact));
+        // Code whose full name differs by case keeps answering.
+        assert_eq!(found("loader"), Some(NameMatch::OtherCase));
+        assert_eq!(found("Loader"), Some(NameMatch::Exact));
         // A call that leads to code, and one of another layer, leave the name free.
         assert_eq!(found("WRITER"), Some(NameMatch::OtherCase));
         assert_eq!(found("SAVER"), Some(NameMatch::OtherCase));

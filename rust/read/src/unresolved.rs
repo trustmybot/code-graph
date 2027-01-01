@@ -3,7 +3,7 @@
 //! of a value too, as a symbol's card and the diff count them.
 use crate::areas::AreaFilter;
 use crate::card::{NAMED_SOURCE, UNRESOLVED_REFERENCE};
-use crate::find::{NamedRows, SymbolRow, named_rows, written_as};
+use crate::find::{NameMatch, NamedRows, SymbolRow, is_written, named_rows, written_as};
 use crate::impact::{VALUE_REFERENCE, page};
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::{Either, to_js_in_order};
@@ -242,7 +242,8 @@ fn sites_cap(asked: Option<f64>) -> usize {
 
 /// The SQL condition, with its values, that keeps the references to `name`: those written as it
 /// (`written_as`), and those a symbol of that name may be meant by, which are all to its short name
-/// (`unresolved_references`). The symbols are looked up as every lookup by name does.
+/// (`unresolved_references`). The symbols are looked up as every lookup by name does; one that differs
+/// by case is taken only when no unresolved reference is written as asked.
 fn name_condition(
     db: &Connection,
     layer: &str,
@@ -251,8 +252,14 @@ fn name_condition(
     let (mut condition, mut values) = written_as(name);
     // A type in a namespace is stored under its full name, and its constructors under the short one.
     let NamedRows {
-        rows, constructors, ..
+        rows,
+        matched,
+        constructors,
+        ..
     } = named_rows(db, layer, name, None)?;
+    if matched == Some(NameMatch::OtherCase) && is_written(db, layer, name, UNRESOLVED_REFERENCE)? {
+        return Ok((format!("({condition})"), values));
+    }
     let short: BTreeSet<String> = rows
         .into_iter()
         .chain(constructors)
