@@ -1424,9 +1424,15 @@ pub fn impact_lines(answer: &Value) -> Vec<String> {
         Some(symbol) => symbol,
     };
     let caller_line = |c: &Value| {
-        // A run of a script is no call, nor is a use of a type.
+        // A run of a script is no call, nor is a use of a type or of data.
+        let data_use = text(c, "dataUse");
         let (verb, rest) = if c.get("through").is_some() {
             ("runs", "")
+        } else if c.get("dataUse").is_some() {
+            let verb = data_use
+                .strip_prefix(&format!("{} ", text(c, "qualifiedName")))
+                .and_then(|rest| rest.strip_suffix(&format!(" {}", text(c, "calls"))));
+            (verb.unwrap_or("uses"), "")
         } else if c.get("typeUse").is_some() {
             ("uses", " as a type")
         } else {

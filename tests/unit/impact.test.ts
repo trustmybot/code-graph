@@ -313,6 +313,131 @@ describe("a class and its members", () => {
   });
 });
 
+describe("code that reads or writes data", () => {
+  const DATA_FILES: Record<string, string> = {
+    "shop/cart.py": [
+      "class Cart:",
+      "    rate = 2",
+      "    limit = 9",
+      "",
+      "def price():",
+      "    return Cart.rate * 3",
+      "",
+      "def discount():",
+      "    Cart.rate = Cart.rate - 1",
+      "",
+      "def reset():",
+      "    Cart.rate = 2",
+      "",
+      "def report():",
+      "    return price()",
+      "",
+      "def close():",
+      "    reset()",
+      "",
+    ].join("\n"),
+    "shop/till.py": ["from shop.cart import Cart", "", "class Till(Cart):", "    def room(self):", "        return self.limit", ""].join("\n"),
+    "tests/test_rate.py": ["from shop.cart import Cart", "", "def test_rate():", "    assert Cart.rate == 2", ""].join("\n"),
+    "config/app.json": '{\n  "server": {\n    "port": 1,\n    "host": "a"\n  },\n  "name": "shop"\n}\n',
+    "src/server.ts": [
+      'import conf from "../config/app.json";',
+      "export function port() { return conf.server.port; }",
+      "export function listen() { return port(); }",
+      "export function title() { return conf.name; }",
+      "",
+    ].join("\n"),
+    "tests/server.test.ts": ['import { listen } from "../src/server.ts";', "listen();", ""].join("\n"),
+    "src/orders.ts": [
+      "declare const db: { query(sql: string): { all(): unknown[]; run(): void } };",
+      'export function addOrder() { db.query("INSERT INTO orders (id) VALUES (1)").run(); }',
+      'export function listOrders() { return db.query("SELECT id FROM orders").all(); }',
+      "export function showOrders() { return listOrders(); }",
+      "export function placeOrder() { addOrder(); }",
+      "",
+    ].join("\n"),
+    "tests/orders.test.ts": ["declare const db: { query(sql: string): { all(): unknown[] } };", 'db.query("SELECT id FROM orders").all();', ""].join("\n"),
+  };
+  let dataRepo: string;
+
+  beforeAll(async () => {
+    dataRepo = path.join(scratch, "data");
+    gitRepo(dataRepo, DATA_FILES);
+    expect(await runCli(["index", "--strategy", "name-based"], { out: () => {}, err: () => {}, cwd: dataRepo })).toBe(0);
+  });
+
+  function read<T>(ask: (db: ReturnType<typeof openGraphDb>) => T): T {
+    const db = openGraphDb(dataRepo);
+    try {
+      return ask(db);
+    } finally {
+      db.close();
+    }
+  }
+  const rowsOf = (name: string) => found(read((db) => impact(db, MAIN_LAYER, name))).callers.map((c) => [c.depth, c.dataUse ?? `${c.qualifiedName} calls ${c.calls}`]);
+  const testsOf = (name: string) => read((db) => testsFor(db, MAIN_LAYER, [name])).tests.map((t) => t.test);
+
+  test("a field's impact starts from the code that reads or writes it, each row saying which, then goes on to the callers", () => {
+    expect(rowsOf("Cart.rate")).toEqual([
+      [1, "discount reads and writes Cart.rate"],
+      [1, "price reads Cart.rate"],
+      [1, "reset writes Cart.rate"],
+      [2, "close calls reset"],
+      [2, "report calls price"],
+    ]);
+  });
+
+  test("a settings key's impact holds its readers, and a section's and a file's those of every key below", () => {
+    const port = [
+      [1, "port reads server.port"],
+      [2, "listen calls port"],
+    ];
+    expect(rowsOf("server.port")).toEqual(port);
+    expect(rowsOf("server")).toEqual(port);
+    expect(rowsOf("server.host")).toEqual([]);
+    expect(rowsOf("config/app.json")).toEqual([port[0]!, [1, "title reads name"], port[1]!]);
+    expect(testsOf("server")).toEqual(["tests/server.test.ts"]);
+  });
+
+  test("a table's impact holds its readers and writers", () => {
+    expect(rowsOf("orders")).toEqual([
+      [1, "addOrder writes orders"],
+      [1, "listOrders reads orders"],
+      [2, "placeOrder calls addOrder"],
+      [2, "showOrders calls listOrders"],
+    ]);
+  });
+
+  test("a type's and a file's impact hold the uses of their fields from outside", () => {
+    expect(rowsOf("Cart")).toContainEqual([1, "Till.room reads Cart.limit"]);
+    // `Cart.rate` names the class as well, so price is listed once, by that reference.
+    expect(rowsOf("Cart").filter(([, row]) => String(row).startsWith("price "))).toEqual([[1, "price calls Cart"]]);
+    expect(rowsOf("shop/cart.py")).toContainEqual([1, "Till.room reads Cart.limit"]);
+  });
+
+  test("a test that uses the data covers it, for tests-for, the card and a scope alike", () => {
+    for (const [name, covering] of [["Cart.rate", "tests/test_rate.py"], ["orders", "tests/orders.test.ts"]] as const) {
+      expect(testsOf(name)).toEqual([covering]);
+      expect(read((db) => lookupSymbol(db, MAIN_LAYER, name)).cards[0]!.tests).toEqual([covering]);
+      expect(read((db) => scope(db, MAIN_LAYER, { objective: "", anchors: [name] })).tests.map((t) => t.path)).toEqual([covering]);
+    }
+    expect(testsOf("Cart.limit")).toEqual([]);
+  });
+
+  test("a writer's impact and tests do not reach the other users of what it writes", () => {
+    expect(rowsOf("reset")).toEqual([[1, "close calls reset"]]);
+    expect(testsOf("reset")).toEqual([]);
+    expect(rowsOf("addOrder")).toEqual([[1, "placeOrder calls addOrder"]]);
+    expect(testsOf("addOrder")).toEqual([]);
+    expect(read((db) => scope(db, MAIN_LAYER, { objective: "", anchors: ["addOrder"] })).tests).toEqual([]);
+  });
+
+  test("the command says that a row reads or writes", async () => {
+    const out: string[] = [];
+    expect(await runCli(["impact", "Cart.rate"], { out: (t) => out.push(t), err: () => {}, cwd: dataRepo })).toBe(0);
+    expect(out.join("\n")).toContain("   1  discount  shop/cart.py:9  reads and writes Cart.rate\n   1  price  shop/cart.py:6  reads Cart.rate\n");
+  });
+});
+
 // The languages the graph reads tell names apart by case, so a name written exactly as one symbol is
 // asks about that symbol, whatever other symbol differs from it only by case.
 describe("names that differ only by case", () => {

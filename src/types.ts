@@ -687,6 +687,8 @@ export type ImpactCaller = ImpactNode & {
   through?: string;
   /** On code that names the symbol asked about in a type, one step from it, not a call: "open uses Row as a type". */
   typeUse?: string;
+  /** On code that reads or writes the field, the settings key or the table asked about, or one in what is asked about, one step from it, not a call: "addItem reads and writes Cart.items". */
+  dataUse?: string;
 };
 /** A caller reached only through a possible, unproven call: "possible, 1 of N" when its own call is the possible one, else "possible". */
 export type MayImpactCaller = ImpactCaller & {

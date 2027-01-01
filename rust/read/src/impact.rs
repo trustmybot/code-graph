@@ -1,15 +1,17 @@
 //! The change-sizing reads: the impact of a change, the tests for a symbol and the call paths
 //! between two, with the name resolution and every helper they use. The walks follow must edges of
-//! the call kinds only; may edges are walked only when asked, and their callers are kept apart.
+//! the call kinds, and the reads and writes of data into what is asked about alone; may edges are
+//! walked only when asked, and their callers are kept apart.
 //! Each object is shaped as the TypeScript one, so a key TypeScript adds only when present is
 //! absent otherwise, and a key it sets to null is null.
 use crate::card::{
-    CALL_EDGES, Judged, NAMED_SOURCE, TYPE_KIND, TYPE_USE_EDGE, TestCode, TestJudge, contained_in,
-    json_ids, module_of, placeholders, text,
+    CALL_EDGES, FIELD_READ_EDGE, FIELD_WRITE_EDGE, Judged, NAMED_SOURCE, SETTING_READ_EDGE,
+    TYPE_KIND, TYPE_USE_EDGE, TestCode, TestJudge, contained_in, json_ids, module_of, placeholders,
+    text,
 };
 use crate::constructors::{self, CONSTRUCTION, MAY_CONSTRUCTION, MAY_COPY, Run};
 use crate::dead_code::DeadCodeError;
-use crate::find::{self, FILE_KIND, SymbolRow, symbol_rows_named};
+use crate::find::{self, FILE_KIND, SETTING_KIND, SymbolRow, symbol_rows_named};
 use crate::js_order::{Either, Null};
 use crate::js_text::{locale_compare, utf16_compare};
 use crate::near;
@@ -30,6 +32,10 @@ pub(crate) const RUN_EDGE: &str = "runs";
 pub(crate) const FILE_READ_EDGE: &str = "reads_file";
 /// The edges a walk follows to the code a change may reach: the calls, and the runs of a script.
 const WALK_EDGES: [&str; 4] = [IMPACT_EDGES[0], IMPACT_EDGES[1], IMPACT_EDGES[2], RUN_EDGE];
+/// The edges from code to the data it reads: a field, a settings key or a table.
+const DATA_READ_EDGES: [&str; 3] = [FIELD_READ_EDGE, SETTING_READ_EDGE, "reads_data"];
+/// The edges from code to the data it writes: a field or a table.
+const DATA_WRITE_EDGES: [&str; 2] = [FIELD_WRITE_EDGE, "writes_data"];
 /// The kinds of a symbol that can hold a function as a value: a table or map of functions.
 const HOLDER_KINDS: [&str; 2] = ["global_variable", "field"];
 /// The callers one impact page lists, and the possible tests `tests_for` does, when no limit is
@@ -47,6 +53,16 @@ const NOT_FOLLOWED_MAX: usize = 20;
 /// The hint of an `imports` edge whose module's path cannot be known from the file, and of a `runs`
 /// edge whose process gets arguments that cannot: `UNKNOWN_PATH` of the extractor's contract.
 const UNKNOWN_PATH: &str = "<unknown path>";
+
+fn is_data_use(kind: &str) -> bool {
+    DATA_READ_EDGES.contains(&kind) || DATA_WRITE_EDGES.contains(&kind)
+}
+
+/// `kinds` and the uses of data, for the edges into what is asked about. No walk follows a use of
+/// data further on: that two symbols share a field or a table does not prove that one affects the other.
+fn with_data_uses(kinds: &[&'static str]) -> Vec<&'static str> {
+    [kinds, &DATA_READ_EDGES, &DATA_WRITE_EDGES].concat()
+}
 
 /// The edge kinds by which test code reaches a symbol it covers: `TEST_EDGES`.
 pub(crate) fn test_edges() -> Vec<&'static str> {
@@ -101,6 +117,10 @@ pub struct ImpactCaller {
     /// type".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub type_use: Option<String>,
+    /// On code that reads or writes the field, the settings key or the table asked about, or one in
+    /// what is asked about, not a call: the hop, as "addItem reads and writes Cart.items".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_use: Option<String>,
 }
 
 /// A caller reached only through a may edge, with its label: `MayImpactCaller`.
@@ -405,6 +425,10 @@ struct Reached {
     /// Its own edge when that runs a script, and the last such edge on the way.
     run: Option<String>,
     through: Option<String>,
+    /// What its own edge does with the data it uses, as "reads"; none for any other edge.
+    data: Option<&'static str>,
+    /// The symbol asked about that it names in a type, if it calls none.
+    type_used: Option<i64>,
 }
 
 /// A `Map` keyed by id or name that keeps the order keys were first set, as JavaScript's does.
@@ -528,13 +552,13 @@ impl Seeds {
     }
 }
 
-/// `seedsOf`: the symbol itself, a class with every symbol it contains, or every symbol of a file
-/// with the file's own node.
+/// `seedsOf`: the symbol itself, a class with every symbol it contains, a settings key with every key
+/// below it, or every symbol of a file with the file's own node.
 fn seeds_of(db: &Connection, layer: &str, row: &SymbolRow) -> rusqlite::Result<Seeds> {
-    if row.kind == TYPE_KIND {
+    if [TYPE_KIND, SETTING_KIND].contains(&row.kind.as_str()) {
         let mut ids = vec![row.id];
         ids.extend(contained_in(db, row.id)?);
-        return Ok(Seeds::new(ids, true));
+        return Ok(Seeds::new(ids, row.kind == TYPE_KIND));
     }
     if row.kind != FILE_KIND {
         return Ok(Seeds::new(vec![row.id], false));
@@ -792,6 +816,27 @@ fn reaches_of(db: &Connection, id: i64, reached: &ReachedMap) -> rusqlite::Resul
         })
 }
 
+/// What each source of `edges` does with each target it uses as data, as "reads and writes".
+fn data_verbs(edges: &[Edge]) -> HashMap<(i64, i64), &'static str> {
+    let mut verbs = HashMap::new();
+    for edge in edges.iter().filter(|edge| is_data_use(&edge.kind)) {
+        let verb = if DATA_WRITE_EDGES.contains(&edge.kind.as_str()) {
+            "writes"
+        } else {
+            "reads"
+        };
+        verbs
+            .entry((edge.source.id, edge.target))
+            .and_modify(|known| {
+                if *known != verb {
+                    *known = "reads and writes";
+                }
+            })
+            .or_insert(verb);
+    }
+    verbs
+}
+
 struct Walk {
     reached: ReachedMap,
     tests: TestMap,
@@ -802,7 +847,8 @@ struct Walk {
 
 /// `walkCallers`: from `seeds` to their callers a level at a time, each symbol once at its least
 /// depth; with `may`, over may edges too; test code is a covering test, not walked through. What
-/// runs a script is reached from what the script calls, and from what it only imports.
+/// runs a script is reached from what the script calls, and from what it only imports. The first
+/// level holds the code that reads or writes a seed too, by that use only when it calls no seed.
 fn walk_callers(
     db: &Connection,
     layer: &str,
@@ -822,7 +868,13 @@ fn walk_callers(
         && max_depth.is_none_or(|max| (depth as f64) < max)
     {
         depth += 1;
-        let mut edges = must_edges_into(db, &frontier, &WALK_EDGES)?;
+        let mut edges = if depth == 1 {
+            must_edges_into(db, &frontier, &with_data_uses(&WALK_EDGES))?
+        } else {
+            must_edges_into(db, &frontier, &WALK_EDGES)?
+        };
+        edges.sort_by_key(|edge| is_data_use(&edge.kind));
+        let verbs = data_verbs(&edges);
         edges.extend(must_edges_into(db, &loading, &[RUN_EDGE])?);
         loading = run_importers(db, &frontier)?;
         loading.retain(|id| !seen.contains(id) && !loaders.contains(id));
@@ -852,6 +904,7 @@ fn walk_callers(
                     let held = held_on_way(db, &edge, &reached)?;
                     let run = file_hop(db, &edge, &reached)?;
                     let through = through_on_way(db, &edge, &reached)?;
+                    let data = is_data_use(&edge.kind).then(|| verbs[&(edge.source.id, via)]);
                     reached.set(
                         edge.source.id,
                         Reached {
@@ -862,6 +915,8 @@ fn walk_callers(
                             held,
                             run,
                             through,
+                            data,
+                            type_used: None,
                         },
                     );
                 }
@@ -1078,8 +1133,16 @@ fn caller_row(
 ) -> rusqlite::Result<ImpactCaller> {
     let source = &node.edge.source;
     let calls = reaches_of(db, node.via, reached)?.qualified_name;
-    let type_use = (node.edge.kind == TYPE_USE_EDGE)
-        .then(|| format!("{} uses {calls} as a type", source.qualified_name));
+    let type_use = match node.type_used {
+        Some(id) => {
+            let used = reaches_of(db, id, reached)?.qualified_name;
+            Some(format!("{} uses {used} as a type", source.qualified_name))
+        }
+        None => None,
+    };
+    let data_use = node
+        .data
+        .map(|verb| format!("{} {verb} {calls}", source.qualified_name));
     Ok(ImpactCaller {
         qualified_name: source.qualified_name.clone(),
         kind: source.kind.clone(),
@@ -1091,12 +1154,13 @@ fn caller_row(
         held: node.hop.clone(),
         through: node.run.clone(),
         type_use,
+        data_use,
     })
 }
 
 /// Adds to `callers` the production code that names a seed in a type, one step from it, unless it
-/// calls a seed as well. The walk does not go on from there and no test comes by it: a use of a type
-/// runs nothing.
+/// calls a seed as well; a caller that is one by its use of data gets the type it names. The walk does
+/// not go on from there and no test comes by it: a use of a type runs nothing.
 fn add_type_users(
     db: &Connection,
     layer: &str,
@@ -1110,7 +1174,15 @@ fn add_type_users(
             .filter(|c| c.depth == 1)
             .map(|c| c.edge.source.id),
     );
-    let users: Vec<Edge> = must_edges_into(db, &seeds.ids, &[TYPE_USE_EDGE])?
+    let uses = must_edges_into(db, &seeds.ids, &[TYPE_USE_EDGE])?;
+    let mut named: HashMap<i64, i64> = HashMap::new();
+    for edge in &uses {
+        named.entry(edge.source.id).or_insert(edge.target);
+    }
+    for caller in callers.iter_mut().filter(|c| c.data.is_some()) {
+        caller.type_used = named.get(&caller.edge.source.id).copied();
+    }
+    let users: Vec<Edge> = uses
         .into_iter()
         .filter(|edge| seen.insert(edge.source.id))
         .collect();
@@ -1123,11 +1195,13 @@ fn add_type_users(
         .map(|(edge, _)| Reached {
             depth: 1,
             via: edge.target,
+            type_used: Some(edge.target),
             edge,
             hop: None,
             held: None,
             run: None,
             through: None,
+            data: None,
         })
         .collect();
     let ids: HashSet<i64> = users.iter().map(|user| user.edge.source.id).collect();
@@ -1243,7 +1317,8 @@ pub(crate) fn page<T>(rows: &[T], offset: f64, limit: f64) -> (&[T], f64) {
 }
 
 /// `impact(db, layer, name, options)`: the callers of a symbol (of each symbol of a file, of a class
-/// and each symbol it contains) at every depth over must edges, with the code that names it in a type,
+/// and each symbol it contains, of a settings key and each key below it) at every depth over must
+/// edges, with the code that reads or writes it as data and the code that names it in a type,
 /// a page of them, and the same page of the tests that cover the symbol or a caller; with `include_possible`, the callers reached only through may edges apart,
 /// labelled, with their own tests; with `unreachable`, what the symbol's removal leaves without a user.
 pub fn impact(
@@ -1473,6 +1548,7 @@ pub(crate) fn test_names_of_rows(
 struct Source {
     id: i64,
     walked: bool,
+    data: bool,
     run: bool,
     import: bool,
     read: bool,
@@ -1505,7 +1581,7 @@ fn script_runs_of<'a>(
 /// For each group of seeds, the tests `impact_of` finds for that group alone, ordered as
 /// `sorted_tests` orders them, from one read of the graph around all the groups. A group's tests are
 /// the test code with a walked or a test edge into the seeds or a production caller reached from
-/// them, each at one more than the least depth of what it reaches; what runs a script is reached from
+/// them, or with a use of data into the seeds, each at one more than the least depth of what it reaches; what runs a script is reached from
 /// what the script imports too; a reader of a file's text counts for the file alone; and test code
 /// that runs a test script is one more past it.
 fn test_names_of_groups(
@@ -1533,8 +1609,10 @@ fn test_names_of_groups(
             frontier.push(*id);
         }
     }
+    // A use of data counts into a seed alone, and the first read holds every group's seeds.
+    let mut first = Some(with_data_uses(&kinds));
     while !frontier.is_empty() {
-        let edges = must_edges_into(db, &frontier, &kinds)?;
+        let edges = must_edges_into(db, &frontier, first.take().as_deref().unwrap_or(&kinds))?;
         let mut fresh: Vec<&Node> = Vec::new();
         let mut fresh_ids: HashSet<i64> = HashSet::new();
         for edge in &edges {
@@ -1554,14 +1632,17 @@ fn test_names_of_groups(
         frontier = Vec::new();
         for edge in &edges {
             let walked = WALK_EDGES.contains(&edge.kind.as_str());
+            let data = is_data_use(&edge.kind);
             sources_of.entry(edge.target).or_default().push(Source {
                 id: edge.source.id,
                 walked,
+                data,
                 run: edge.kind == RUN_EDGE,
                 import: edge.kind == "imports",
                 read: edge.kind == FILE_READ_EDGE,
             });
-            if walked && test_of[&edge.source.id].is_none() && read.insert(edge.source.id) {
+            if (walked || data) && test_of[&edge.source.id].is_none() && read.insert(edge.source.id)
+            {
                 frontier.push(edge.source.id);
             }
         }
@@ -1593,7 +1674,8 @@ fn test_names_of_groups(
                     if only_runs && !source.run || test_of[&source.id].is_some() {
                         continue;
                     }
-                    if source.walked && !depth_of.contains_key(&source.id) {
+                    let walked = source.walked || source.data && seeds.contains(*id);
+                    if walked && !depth_of.contains_key(&source.id) {
                         depth_of.insert(source.id, depth);
                         next.push(source.id);
                     } else if source.import
@@ -1620,6 +1702,7 @@ fn test_names_of_groups(
                 };
                 if only_runs && !source.run
                     || source.read && seeds.file != Some(*id)
+                    || source.data && !seeds.contains(*id)
                     || seeds.contains(source.id) && !seeds.may_test(source.id, *id)
                 {
                     continue;
