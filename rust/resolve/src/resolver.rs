@@ -10,6 +10,7 @@ use code_graph_extract::contract::{
     JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, ON_TYPE, RE_EXPORT, READS_FILE, RUNS,
     TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
+use code_graph_extract::rust::statement_macros::RESTS_ON_STANDARD;
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
@@ -2123,9 +2124,13 @@ impl Resolver {
     }
 
     /// Whether what the file `from` writes is all that may give the name of `edge`: not so where
-    /// that rests on no `include!` taking the file in, and one does.
+    /// that rests on no `include!` taking the file in, and one does, or on a macro being the standard
+    /// library's, and it may be another.
     pub fn holds_every_name(&self, from: &str, edge: &ExtractedEdge) -> bool {
-        edge.unless_included != Some(1) || !self.rust_modules.is_included(from)
+        let rests = edge.unless_included.unwrap_or(0);
+        let on_standard = rests & RESTS_ON_STANDARD != 0;
+        (rests & 1 == 0 || !self.rust_modules.is_included(from))
+            && (!on_standard || self.rust_modules.has_standard_macros(from))
     }
 
     /// The symbol a Rust value read, or a call, of the module at the path `module` names, `name`

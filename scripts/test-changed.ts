@@ -87,7 +87,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/python/passed_sql": ["sql-call-site", "native/python", ...SAVED_OWN_CODE],
   "rust/extract/src/python/reads": ["value-references", "native/python", ...SAVED_OWN_CODE],
   "rust/extract/src/python/scopes": ["local-class-scope", "python-bindings", "python-possible-bindings", "python-annotations", "python-holder-defaults", "python-nested", "native/python", "dead-languages", ...SAVED_OWN_CODE],
-  "rust/extract/src/rust": ["rust-type-uses", "rust-type-sources", "rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks", "rust-field-edges", ...SAVED_OWN_CODE],
+  "rust/extract/src/rust": ["rust-type-uses", "rust-type-sources", "rust", "rust-fields", "rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", "dead-languages", "rust-test-marks", "rust-field-edges", "rust-scopes", ...SAVED_OWN_CODE],
   "rust/extract/src/rust/macro_calls": ["rust-macro-calls", "rust-value-reads", "rust-tool", "native/rust-language", "rust-field-edges", ...SAVED_OWN_CODE],
   "rust/extract/src/rust/paths": ["rust-type-uses", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust", "native/rust-language", "rust-test-marks", ...SAVED_OWN_CODE],
   "rust/extract/src/rust/reads": ["rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "native/rust-language", ...SAVED_OWN_CODE],
@@ -159,7 +159,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/resolve/src/resolver/c_types": ["c-type-uses", "c-family-field-edges"],
   "rust/resolve/src/resolver/java": ["java-type-uses", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls"],
   "rust/resolve/src/resolver/python_types": ["python-type-uses"],
-  "rust/resolve/src/rust_modules": ["rust-type-uses", "rust-type-sources", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks"],
+  "rust/resolve/src/rust_modules": ["rust-type-uses", "rust-type-sources", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-test-marks", "rust-scopes"],
   "rust/resolve/src/builtins": ["native/builtins-list", "native/name-based-reasons"],
 
   "rust/tools": ["native/build-installs", "native/state-folder-names", "tool-start-folder", "tool-cannot-run", "native/language-tools"],

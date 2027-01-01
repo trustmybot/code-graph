@@ -7,6 +7,7 @@
 //! of an implementation, which fall back on a file's place where the lines prove nothing; and with
 //! the lines a macro may write besides, for a read of a value, which then has no edge.
 mod crates;
+mod macros;
 mod types;
 
 use std::borrow::Cow;
@@ -227,6 +228,8 @@ pub(crate) struct ModuleTree {
     proven: Standings,
     /// The files that a macro, or a file that is not read, may declare besides.
     doubted: HashSet<String>,
+    /// The files in which a macro they take for the standard library's may be another.
+    own_macros: HashSet<String>,
 }
 
 impl ModuleTree {
@@ -257,10 +260,12 @@ impl ModuleTree {
             doubts.by_name.extend(found);
             proven = written.settled(&doubts);
         }
+        let own_macros = written.under(&proven).with_own_macros(exports);
         Self {
             written,
             by_lines,
             proven,
+            own_macros,
             doubted: by_unread.into_iter().chain(doubts.by_name).collect(),
         }
     }
@@ -336,6 +341,11 @@ impl ModuleTree {
     /// Whether an `include!` takes `file` in.
     pub fn is_included(&self, file: &str) -> bool {
         self.written.included.contains(file)
+    }
+
+    /// Whether each macro `file` takes for the standard library's is that one.
+    pub fn has_standard_macros(&self, file: &str) -> bool {
+        !self.own_macros.contains(file)
     }
 }
 

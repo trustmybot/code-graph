@@ -5,15 +5,19 @@
 //! Reference (https://doc.rust-lang.org/reference/) it reads, as the TypeScript module does.
 mod conditions;
 mod field_uses;
+mod globs;
 pub mod keywords;
 mod macro_calls;
 pub mod manifest;
 mod paths;
 mod reads;
+pub mod statement_macros;
 mod test_marks;
 mod type_uses;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::Hash;
 use std::iter;
 
 use tree_sitter::Node;
@@ -31,6 +35,7 @@ use field_uses::{FieldUse, FieldsOfTypes, Of};
 use macro_calls::{Written, WrittenCall, names_written};
 use paths::used;
 use reads::is_read;
+use statement_macros::{Macros, RESTS_ON_STANDARD};
 use test_marks::marks_test;
 use type_uses::is_type_use;
 
@@ -66,6 +71,8 @@ const OUTER_ATTRIBUTE: &str = "attribute_item";
 const OUTER_DOC_MARKER: &str = "outer_doc_comment_marker";
 /// A macro invocation (macros.html#macro-invocation): its input is a token tree.
 const MACRO_INVOCATION: &str = "macro_invocation";
+/// A block (expressions/block-expr.html), the scope of the items written in it.
+const BLOCK: &str = "block";
 /// A macro's input: a delimited token tree.
 const TOKEN_TREE: &str = "token_tree";
 /// The type `Self` names inside an implementation (paths.html#self-1).
@@ -402,16 +409,20 @@ impl<'t> Binding<'t> {
 }
 
 /// The names the items of one scope declare (names/scopes.html#item-scopes); `open` when it may
-/// hold a name it does not write out, by a glob import or a macro invocation in an item's place,
-/// `glob` when a glob import is among them; `macros` holds each macro invocation there, with the
-/// file it takes in when it is an `include!` of one.
+/// hold a name it does not write out, by a glob import or a macro invocation in an item's place that
+/// may declare one; `globs` holds each `use` with a glob among them, and `macros` each macro
+/// invocation there, with the file it takes in when it is an `include!` of one. `locals` are the
+/// names such a macro may bind as variables, and `standard` the macros that `open` takes for the
+/// standard library's.
 #[derive(Default)]
 struct Scope<'t> {
     values: HashMap<String, Vec<Binding<'t>>>,
     types: HashMap<String, Vec<Binding<'t>>>,
     open: bool,
-    glob: bool,
+    globs: Vec<Node<'t>>,
     macros: Vec<Option<String>>,
+    locals: HashSet<String>,
+    standard: BTreeSet<&'static str>,
 }
 
 #[derive(Clone, Copy)]
@@ -428,6 +439,11 @@ impl<'t> Scope<'t> {
             Space::Types => &self.types,
         };
         map.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether the scope may hold an item or a variable of the name that it does not write out.
+    fn may_hold(&self, name: &str, space: Space) -> bool {
+        self.open || (matches!(space, Space::Values) && self.locals.contains(name))
     }
 }
 
@@ -458,7 +474,7 @@ fn field_text(node: Node<'_>, field: &str, src: &Source16) -> Option<String> {
 }
 
 /// The items a module body, a file or a block declares, by name.
-fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
+fn scope_of<'t>(holder: Node<'t>, src: &Source16, macros: &Macros<'t>) -> Scope<'t> {
     let mut scope = Scope::default();
     for raw in named(holder) {
         // A macro invocation in a block is written as a statement.
@@ -493,7 +509,7 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
                     match brought.name {
                         None => {
                             scope.open = true;
-                            scope.glob = true;
+                            scope.globs.push(item);
                         }
                         name => {
                             add(&mut scope.values, name.clone(), Binding::Used(item));
@@ -513,7 +529,14 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16) -> Scope<'t> {
                 }
             }
             MACRO_INVOCATION => {
-                scope.open = true;
+                if holder.kind() == BLOCK {
+                    let added = macros.added_by(item, src);
+                    scope.open |= added.items;
+                    scope.locals.extend(added.locals);
+                    scope.standard.extend(added.standard);
+                } else {
+                    scope.open = true;
+                }
                 scope.macros.push(file_included(item, src));
             }
             _ => {}
@@ -586,6 +609,38 @@ struct Mark {
 /// (`ExtractedEdge::unless_included`).
 type Target = (usize, bool);
 
+/// The edges of one kind a file makes, one for each key. Of two with one key the first is kept, but
+/// for one that rests on the standard library's macros, where another does not.
+struct Kept<K> {
+    edges: Vec<ExtractedEdge>,
+    at: HashMap<K, usize>,
+}
+
+impl<K: Hash + Eq> Kept<K> {
+    fn new() -> Self {
+        Self {
+            edges: Vec::new(),
+            at: HashMap::new(),
+        }
+    }
+
+    fn keep(&mut self, key: K, edge: ExtractedEdge) {
+        let rests = |edge: &ExtractedEdge| edge.unless_included.unwrap_or(0) & RESTS_ON_STANDARD;
+        match self.at.entry(key) {
+            Entry::Vacant(place) => {
+                place.insert(self.edges.len());
+                self.edges.push(edge);
+            }
+            Entry::Occupied(place) => {
+                let held = &mut self.edges[*place.get()];
+                if rests(held) > rests(&edge) {
+                    *held = edge;
+                }
+            }
+        }
+    }
+}
+
 struct RustFile<'a, 't> {
     src: &'a Source16,
     out: &'a mut Collector,
@@ -614,6 +669,12 @@ struct RustFile<'a, 't> {
     from_root: Vec<(String, String)>,
     not_from_root: Vec<String>,
     implementations: Vec<(Node<'t>, usize)>,
+    /// The macros the file writes and imports.
+    macros: Macros<'t>,
+    /// The macros the lookups of the edge being written took for the standard library's, and those
+    /// of every edge before it.
+    assumed_here: BTreeSet<&'static str>,
+    assumed: BTreeSet<&'static str>,
 }
 
 impl<'a, 't> RustFile<'a, 't> {
@@ -635,7 +696,23 @@ impl<'a, 't> RustFile<'a, 't> {
             from_root: Vec::new(),
             not_from_root: Vec::new(),
             implementations: Vec::new(),
+            macros: Macros::default(),
+            assumed_here: BTreeSet::new(),
+            assumed: BTreeSet::new(),
         }
+    }
+
+    /// What the edge just looked up rests on (`ExtractedEdge::unless_included`): with `alone`, that no
+    /// `include!` takes the file in, and that the macros its lookups passed are the standard library's.
+    fn rests_on(&mut self, alone: bool) -> Option<u32> {
+        let passed = std::mem::take(&mut self.assumed_here);
+        let standard = if passed.is_empty() {
+            0
+        } else {
+            RESTS_ON_STANDARD
+        };
+        self.assumed.extend(passed);
+        Some(u32::from(alone) | standard).filter(|rests| *rests != 0)
     }
 
     fn text(&self, node: Node<'_>) -> String {
@@ -654,7 +731,10 @@ impl<'a, 't> RustFile<'a, 't> {
         };
         self.visit(root, &at);
         for (call, scope) in std::mem::take(&mut self.pending) {
+            self.assumed_here.clear();
             let mark = self.mark_of(call);
+            let proven = mark.target.is_some() || mark.through.is_some();
+            let rests = proven.then(|| self.rests_on(mark.unless_included));
             self.out.call(
                 scope,
                 &mark.name,
@@ -665,7 +745,7 @@ impl<'a, 't> RustFile<'a, 't> {
                     pos: mark.pos,
                     target: mark.target,
                     key: mark.through.map(|(module, name)| vec![module, name]),
-                    unless_included: mark.unless_included.then_some(1),
+                    unless_included: rests.flatten(),
                     ..Default::default()
                 },
             );
@@ -698,46 +778,44 @@ impl<'a, 't> RustFile<'a, 't> {
         // code comes before one a macro's input only has the shape of.
         let mut reads = std::mem::take(&mut self.reads);
         reads.sort_by_key(|(_, _, in_macro)| *in_macro);
-        let mut read = HashSet::new();
-        let mut read_through = HashSet::new();
+        let mut kept = Kept::new();
         for (name, scope, in_macro) in reads {
             // A path of more than one name is written from a module.
             let last = name.child_by_field_name("name").unwrap_or(name);
             let text = self.text(last);
+            self.assumed_here.clear();
             let own = (last == name).then(|| self.read_target(name, &text, in_macro));
-            let Some((target, unless_included)) = own.flatten() else {
-                // The resolver finds what another module, or a `use` of this one, gives.
-                if let Some(((module, original), unless_included)) =
-                    self.used_from(name, in_macro, Space::Values)
-                    && read_through.insert((scope, module.clone(), original.clone()))
-                {
-                    self.out.push_edge(ExtractedEdge {
-                        src: scope,
-                        kind: VALUE_REFERENCE.to_string(),
-                        dst_name: original,
-                        line: start_line(last),
-                        pos: Some(start(last)),
-                        hint: Some(module),
-                        in_macro: in_macro.then_some(1),
-                        unless_included: unless_included.then_some(1),
-                        ..Default::default()
-                    });
-                }
-                continue;
+            let edge = ExtractedEdge {
+                src: scope,
+                kind: VALUE_REFERENCE.to_string(),
+                line: start_line(last),
+                pos: Some(start(last)),
+                in_macro: in_macro.then_some(1),
+                ..Default::default()
             };
-            if read.insert((scope, target)) {
-                self.out.push_edge(ExtractedEdge {
-                    src: scope,
-                    kind: VALUE_REFERENCE.to_string(),
+            if let Some((target, unless_included)) = own.flatten() {
+                let edge = ExtractedEdge {
                     dst_name: text,
-                    line: start_line(name),
-                    pos: Some(start(name)),
                     target: Some(target),
-                    in_macro: in_macro.then_some(1),
-                    unless_included: unless_included.then_some(1),
-                    ..Default::default()
-                });
+                    unless_included: self.rests_on(unless_included),
+                    ..edge
+                };
+                kept.keep((scope, Ok(target)), edge);
+            } else if let Some(((module, original), unless_included)) =
+                self.used_from(name, in_macro, Space::Values)
+            {
+                // The resolver finds what another module, or a `use` of this one, gives.
+                let edge = ExtractedEdge {
+                    dst_name: original.clone(),
+                    hint: Some(module.clone()),
+                    unless_included: self.rests_on(unless_included),
+                    ..edge
+                };
+                kept.keep((scope, Err((module, original))), edge);
             }
+        }
+        for edge in kept.edges {
+            self.out.push_edge(edge);
         }
         for (item, of) in std::mem::take(&mut self.implementations) {
             self.implementation(item, of);
@@ -747,6 +825,9 @@ impl<'a, 't> RustFile<'a, 't> {
         self.write_field_uses();
         for declaration in std::mem::take(&mut self.uses) {
             self.use_given(declaration);
+        }
+        for given in self.macros.given(&self.assumed, self.src) {
+            self.out.export(given);
         }
         self.file_given(root);
         self.roots_given();
@@ -828,6 +909,7 @@ impl<'a, 't> RustFile<'a, 't> {
     fn visit(&mut self, node: Node<'t>, at: &Around) {
         let mut inner: Option<Around> = None;
         let t = node.kind();
+        self.macros.read(node, self.src);
         if matches!(t, "attribute" | TOKEN_TREE | MOD_ITEM) {
             self.files_named(node);
         } else if is_module_scope(node) {
@@ -1192,20 +1274,22 @@ impl<'a, 't> RustFile<'a, 't> {
     ) -> &[Binding<'t>] {
         for n in ancestors(node) {
             let module = is_module_scope(n);
-            if n.kind() != "block" && !module {
+            if n.kind() != BLOCK && !module {
                 continue;
             }
             let src = self.src;
             let scope = self
                 .scopes
                 .entry(n.id())
-                .or_insert_with(|| scope_of(n, src));
-            let open = scope.open;
+                .or_insert_with(|| scope_of(n, src, &self.macros));
             if !scope.named(name, space).is_empty() {
                 return self.scopes[&n.id()].named(name, space);
             }
-            if (open && !past_open) || module {
+            if (scope.may_hold(name, space) && !past_open) || module {
                 return &[];
+            }
+            if !past_open {
+                self.assumed_here.extend(&scope.standard);
             }
         }
         &[]
@@ -1228,16 +1312,16 @@ impl<'a, 't> RustFile<'a, 't> {
         let mut of_file = false;
         for n in ancestors(node) {
             let module = is_module_scope(n);
-            if n.kind() != "block" && !module {
+            if n.kind() != BLOCK && !module {
                 continue;
             }
             let src = self.src;
             let scope = self
                 .scopes
                 .entry(n.id())
-                .or_insert_with(|| scope_of(n, src));
+                .or_insert_with(|| scope_of(n, src, &self.macros));
             match (scope.named(name, space), found) {
-                ([], None) if scope.open && !past_open => return None,
+                ([], None) if scope.may_hold(name, space) && !past_open => return None,
                 ([], _) => {}
                 ([one], None) if !one.may_be_missing(node, src) => {
                     return Some((*one, false));
@@ -1245,8 +1329,12 @@ impl<'a, 't> RustFile<'a, 't> {
                 ([one], None) => found = Some(*one),
                 _ => return None,
             }
-            if found.is_some() && (scope.glob || (scope.open && (module || !past_open))) {
+            let may_hold = scope.may_hold(name, space) && (module || !past_open);
+            if found.is_some() && (!scope.globs.is_empty() || may_hold) {
                 return None;
+            }
+            if !past_open {
+                self.assumed_here.extend(&scope.standard);
             }
             if module {
                 of_file = n.kind() == "source_file";
@@ -1260,6 +1348,23 @@ impl<'a, 't> RustFile<'a, 't> {
         found
             .filter(|_| !prelude.contains(&name))
             .map(|item| (item, of_file))
+    }
+
+    /// `lookup_used`, then, for a name that no scope declares, what a glob import of its module takes
+    /// from a module of the file. A type's use asks the resolver for the latter, which follows a glob
+    /// into other files too.
+    fn lookup_given(
+        &mut self,
+        node: Node<'t>,
+        name: &str,
+        space: Space,
+        past_open: bool,
+    ) -> Option<(Binding<'t>, bool)> {
+        let found = self.lookup_used(node, name, space, past_open);
+        if found.is_some() || past_open {
+            return found;
+        }
+        self.given_by_glob(node, name, space)
     }
 
     /// The type item of the file `Self` names around a node; `None` outside an implementation, when
@@ -1352,7 +1457,7 @@ impl<'a, 't> RustFile<'a, 't> {
             let candidate = self.lookup(at, name, space, true);
             candidate.map(|item| (item, false))
         } else {
-            self.lookup_used(at, name, space, false)
+            self.lookup_given(at, name, space, false)
         }
     }
 
@@ -1403,7 +1508,7 @@ impl<'a, 't> RustFile<'a, 't> {
         if self.bound_locally(at, name) || self.generic_around(at, name) {
             return None;
         }
-        let (found, alone) = self.lookup_used(at, name, Space::Values, in_macro)?;
+        let (found, alone) = self.lookup_given(at, name, Space::Values, in_macro)?;
         match found {
             Binding::Function(item) => self.target_at(item, alone),
             Binding::TupleStruct(item) if !in_macro => self.target_at(item, alone),

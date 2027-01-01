@@ -196,6 +196,13 @@ pub fn is_there_with(item: Node<'_>, at: Node<'_>, src: &Source16) -> bool {
     needed.is_some_and(|needed| follow(&needed, &known))
 }
 
+/// Whether an attribute `macro_use`, one written through `cfg_attr` included, gives the code after the
+/// item the macros of it (macros-by-example.html#the-macro_use-attribute).
+pub fn is_under_macro_use(item: Node<'_>, src: &Source16) -> bool {
+    let mut given = attributes(item).into_iter();
+    given.any(|attribute| src.text(attribute).contains("macro_use"))
+}
+
 /// Whether an attribute places the module `item` in a file of another name, `#[path = "…"]`, one
 /// written through `cfg_attr` included.
 pub fn is_placed(item: Node<'_>, src: &Source16) -> bool {
