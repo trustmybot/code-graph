@@ -3,7 +3,7 @@
 //! of a value too, as a symbol's card and the diff count them.
 use crate::areas::AreaFilter;
 use crate::card::{NAMED_SOURCE, UNRESOLVED_REFERENCE};
-use crate::find::{NamedRows, SymbolRow, named_rows};
+use crate::find::{NamedRows, SymbolRow, is_named, named_rows};
 use crate::impact::{VALUE_REFERENCE, page};
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::{Either, to_js_in_order};
@@ -267,9 +267,7 @@ fn name_condition(
         ..
     } = named_rows(db, layer, name, None)?;
     symbols.extend(constructors);
-    let exact = symbols
-        .iter()
-        .any(|row| row.qualified_name == name || row.name == name);
+    let exact = symbols.iter().any(|row| is_named(row, name));
     let written = || {
         let sql = format!(
             "SELECT EXISTS (SELECT 1 FROM edges e WHERE e.layer = ? AND ({condition}) AND {UNRESOLVED_REFERENCE})"
@@ -283,10 +281,9 @@ fn name_condition(
             .filter(SymbolRow::is_code)
             .map(|row| row.name)
             .collect();
-        for name in short {
-            condition.push_str(" OR e.dst_name = ?");
-            values.push(name);
-        }
+        // One list, as a name that many types hold, such as `Meta`, would pass the depth SQLite allows.
+        condition.push_str(" OR e.dst_name IN (SELECT value FROM json_each(?))");
+        values.push(serde_json::json!(short).to_string());
     }
     Ok((format!("({condition})"), values))
 }
