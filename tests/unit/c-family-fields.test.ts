@@ -218,6 +218,46 @@ describe("every C++ field is a node", () => {
   });
 });
 
+// A macro the preprocessor would take away leaves text the grammar cuts with an error, or completes
+// with a token nobody wrote. Each row: the text, and the named nodes in it, by kind and name.
+const BROKEN_DECLARATORS: Record<string, [text: string, nodes: string[]]> = {
+  // A macro with no `;` before a declaration: the parameters are read as what it declares.
+  "the parameters of a function template after a macro (Abseil's marshalling.h)": ["namespace lib { NS_BEGIN template <typename T> inline bool ParseFlag(ns::View input, T* dst, ns::Str* error); }", ["type lib"]],
+  "reference parameters after a macro": ["namespace lib { NS_BEGIN template <typename T> bool Parse(ns::View input, T& dst, ns::Str& error); }", ["type lib"]],
+  "a parameter of a template's class after a macro": ["namespace lib { NS_BEGIN template <typename T> bool Parse(std::vector<T>& x, T* y); }", ["type lib"]],
+  "function and member pointer parameters after a macro": ["namespace lib { NS_BEGIN template <typename T> bool Parse(ns::View input, T* (*dst)(int), ns::Str K::* error); }", ["type lib"]],
+  "the parameters of a function after a macro": ["namespace lib { NS_BEGIN bool Parse(ns::View input, int* dst, ns::Str* error); }", ["type lib"]],
+  "the parameters of a member template after a macro": ["class K { Q_OBJECT template <typename T> bool Parse(ns::View input, T* dst, ns::Str* error); int a; };", ["type K", "field K.a"]],
+  "a field after a macro": ["class K { Q_OBJECT int* dst; int a; };", ["type K", "field K.dst", "field K.a"]],
+  "a forward declaration with a macro": ["namespace lib { class MUST_USE_RESULT TRIVIAL_ABI Status; }", ["type lib"]],
+  // An attribute macro after the name is read as the name.
+  "an attribute macro after a pointer to a member": ["class K { ns::A B::*s GUARDED; int a; };", ["type K", "field K.a"]],
+  // A calling convention before the name cannot be told from a parameter's type.
+  "a calling convention in a function pointer": ["class K { int (WINAPI *cb)(int); int a; };", ["type K", "field K.a"]],
+  // What stays: the error is before the declarator, in its type, or is the `::` of a pointer to a member.
+  "a macro before a variable's type": ["namespace lib { EXPORT const int kFoo = 3; }", ["type lib", "field lib.kFoo"]],
+  "a macro before a function's type": ["EXPORT void f(ns::View v, int* d) {}", ["function f"]],
+  "a macro before a qualified type": ["namespace lib { EXPORT ns::Thing make(int a) { return a; } }", ["type lib", "function lib.make"]],
+  "a macro before a type the parser breaks (Abseil's bits.h)": ["namespace lib { template <class T> MUST_USE constexpr typename std::enable_if<std::is_unsigned<T>::value, T>::type rotl(T x, int s) { int local = s; return x << local; } }", ["type lib", "function lib.rotl"]],
+  "a macro before a pointer's type": ["namespace lib { EXPORT PyObject *make(int a) { return 0; } EXPORT PyObject *made; }", ["type lib", "function lib.make", "field lib.made"]],
+  "a macro with arguments before a function": ["NONNULL(1) void place(int* p) {}", ["function place"]],
+  "pointers to members of a class": ["class K { int N::*m; void (N::*f)(int); int N::*x, N::*y; };", ["type K", "field K.m", "field K.f", "field K.x", "field K.y"]],
+};
+
+describe("a name comes out of a declarator only when the parser broke nothing before it", () => {
+  for (const [form, [text, nodes]] of Object.entries(BROKEN_DECLARATORS)) {
+    test(form, () => {
+      const { symbols } = extractFile(parsers, "lib/a.cc", "cpp", text);
+      expect(symbols.filter((s) => s.kind !== "file").map((s) => `${s.kind} ${s.qualified_name}`)).toEqual(nodes);
+    });
+  }
+
+  test("a function whose name is lost makes no node, and its locals are none of the file's", () => {
+    const { symbols } = extractFile(parsers, "lib/a.cc", "cpp", "namespace lib { int after; } NOINLINE void Foo::func(int a) { int local = a; }");
+    expect(symbols.filter((s) => s.kind !== "file").map((s) => s.qualified_name)).toEqual(["lib", "lib.after"]);
+  });
+});
+
 describe("every C field is a node", () => {
   test("each member of a struct or union with a tag or a typedef name is one field; an anonymous union's members are the struct's", () => {
     const fields = fieldsOf(extractC().symbols);

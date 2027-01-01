@@ -9,13 +9,13 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use super::declarators::{NAME_TYPES, WRAPPERS, declarator_of, declared};
+use super::declarators::{NAME_TYPES, WRAPPERS, declared_by, reading_in};
 use super::family::{CONDITIONAL_GROUPS, TYPE_SPECIFIERS, last_part, parts_of};
 use super::parse::kind_of;
 use super::type_uses::{
-    ANY_NAME, Locals, Reader, classes_with_arguments, conditions, function_name, in_macro_head,
-    is_template_parameter, locals_of, name_of, names_enumerators, parameter_names, scope_at,
-    template_heads,
+    ANY_NAME, Local, Locals, Reader, classes_with_arguments, conditions, function_name,
+    in_macro_head, is_template_parameter, locals_of, name_of, names_enumerators, parameter_names,
+    scope_at, template_heads,
 };
 use crate::collector::Collector;
 use crate::contract::{
@@ -74,6 +74,13 @@ pub(super) struct Variable<'t> {
     pub scope: String,
     pub declaration: Node<'t>,
     pub declarator: Node<'t>,
+}
+
+/// Whether a block hides the name of a member. Where it may, no rule reads the access, and clangd tells.
+enum Hidden {
+    Yes,
+    Maybe,
+    No,
 }
 
 /// An object as it is written: where it starts, the members read from there, and how many pointers
@@ -160,10 +167,6 @@ pub(super) fn is_value(node: Node<'_>, parent: Node<'_>) -> bool {
 
 /// How many pointers a declarator makes of its type, an array counted as one, or None for a function.
 fn pointers_of(declarator: Node<'_>) -> Option<i32> {
-    // What a pointer to a member points to is no object yet.
-    if declarator_of(declarator).is_some_and(|d| d.to_member) {
-        return None;
-    }
     let mut at = declarator;
     let mut pointers = 0;
     while !NAME_TYPES.contains(&at.kind()) {
@@ -229,13 +232,19 @@ impl<'t> Reader<'t, '_> {
         let mut shared = Shared::default();
         for one in uses {
             let name = self.src.text(one.name);
+            let is_alone =
+                matches!(one.written, Written::Expression(at) if at.kind() == "identifier");
+            let hidden = if is_alone {
+                self.hidden(&one, &name, &mut shared)
+            } else {
+                Hidden::No
+            };
             // A name a block of the function declares is that one (C11 6.2.1; [basic.scope.block]).
-            if matches!(one.written, Written::Expression(at) if at.kind() == "identifier")
-                && self.local(&one, &name, &mut shared).is_some()
-            {
+            if matches!(hidden, Hidden::Yes) {
                 continue;
             }
-            let access = (one.is_plain && !self.macros.contains(&name))
+            let is_read = one.is_plain && matches!(hidden, Hidden::No);
+            let access = (is_read && !self.macros.contains(&name))
                 .then(|| self.access(&one, &name, variables, &mut shared))
                 .flatten();
             out.push_edge(ExtractedEdge {
@@ -385,7 +394,7 @@ impl<'t> Reader<'t, '_> {
             // A class with a macro in its head, `class EXPORT Cart {`, may be read as a function.
             let is_class = |ty: Node<'t>| TYPE_SPECIFIERS.contains(&ty.kind());
             is_known = !frame.child_by_field_name("type").is_some_and(is_class)
-                || declared(frame.child_by_field_name("declarator")).is_none_or(|(_, fn_)| fn_);
+                || declared_by(frame).is_none_or(|(_, fn_)| fn_);
             if let Some(name) = function_name(frame) {
                 let (path, global) = parts_of(name, self.src);
                 let outer = if global {
@@ -438,6 +447,29 @@ impl<'t> Reader<'t, '_> {
         })
     }
 
+    /// Whether a block around an access of `name` alone declares that name.
+    fn hidden(&self, one: &FieldUse<'t>, name: &str, shared: &mut Shared<'t>) -> Hidden {
+        let Some(known) = self.locals(one, shared) else {
+            return Hidden::No;
+        };
+        let at = start(one.name);
+        let all = known.get(name).into_iter().flatten();
+        let mut seen = all.filter(|l| self.is_seen(l, at)).peekable();
+        if seen.peek().is_none() {
+            Hidden::No
+        } else if seen.all(|l| l.is_unsure) {
+            Hidden::Maybe
+        } else {
+            Hidden::Yes
+        }
+    }
+
+    /// Whether what is written at `at` is where `local` may hide a variable or a member: in C++ a class
+    /// of a block hides a member too ([basic.scope.hiding]).
+    fn is_seen(&self, local: &Local<'t>, at: usize) -> bool {
+        (self.cpp || !local.is_tag) && local.from <= at && local.holds(at)
+    }
+
     /// The type the local variables `name` nearest to an access are declared with, or None in it when
     /// nothing proves one; None for no such variable.
     fn local(
@@ -448,11 +480,10 @@ impl<'t> Reader<'t, '_> {
     ) -> Option<Option<(CName, i32)>> {
         let known = self.locals(one, shared)?;
         let at = start(one.name);
-        // In C++ a class of a block hides a member too ([basic.scope.hiding]).
         let seen: Vec<_> = known
             .get(name)?
             .iter()
-            .filter(|l| (self.cpp || !l.is_tag) && l.from <= at && l.holds(at))
+            .filter(|l| self.is_seen(l, at))
             .collect();
         let nearest = seen.iter().map(|l| start(l.block)).max()?;
         let mut here: Vec<_> = seen
@@ -489,6 +520,10 @@ impl<'t> Reader<'t, '_> {
         // With a macro before it, the type's name is what the parser could not place.
         let is_misread = named(declaration).iter().any(Node::is_error);
         if is_misread || in_macro_head(ty, self.src) {
+            return None;
+        }
+        // What a pointer to a member points to is no object yet.
+        if reading_in(declaration, declarator).told()?.to_member {
             return None;
         }
         Some((self.type_named(ty)?, pointers_of(declarator)?))
@@ -868,7 +903,7 @@ fn is_macro_call(m: Node<'_>, own: &str, src: &Source16) -> bool {
     }
     let declarators = field_children(m, "declarator");
     let Some(ty) = m.child_by_field_name("type") else {
-        return declared(declarators.first().copied())
+        return declared_by(m)
             .is_some_and(|(name, _)| name.kind() == "identifier" && last_part(name, src) != own);
     };
     let is_name = ty.kind() == "type_identifier";

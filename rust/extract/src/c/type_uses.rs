@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use super::declarators::{
-    bound_by, declarator_of, declared, holder_of, is_anonymous, is_misread_function, using_names,
+    TypeNames, bound_by, declared_by, holder_of, is_anonymous, is_misread_function, readings_in,
+    using_names,
 };
 use super::family::{
     CONDITIONAL_GROUPS, MAY_COPY, TYPE_SPECIFIERS, in_macro_arguments, is_scoped_enum, last_part,
@@ -328,7 +329,7 @@ fn inside(scope: &str, parts: &[String]) -> String {
 
 /// The function's name a function definition writes, itself or in the declarators around it.
 pub(super) fn function_name(function: Node<'_>) -> Option<Node<'_>> {
-    declared(function.child_by_field_name("declarator")).map(|(name, _)| name)
+    declared_by(function).map(|(name, _)| name)
 }
 
 /// The scope a type written at `node` is looked up from, outside every block: the namespaces and the
@@ -413,7 +414,7 @@ fn parameter_name(parameter: Node<'_>, src: &Source16) -> Option<String> {
         })?;
         return Some(src.text(name));
     }
-    let (name, _) = declared(parameter.child_by_field_name("declarator"))?;
+    let (name, _) = declared_by(parameter)?;
     Some(src.text(name))
 }
 
@@ -423,8 +424,8 @@ pub(super) struct Local<'t> {
     pub from: usize,
     pub block: Node<'t>,
     pub is_tag: bool,
-    /// Whether the name may be a type's, which the function does not bind.
-    may_be_type: bool,
+    /// Whether the function may bind no such name ([`Bound::is_unsure`](super::declarators::Bound)).
+    pub is_unsure: bool,
     body_of: Option<Node<'t>>,
     /// The declaration and the declarator a variable or a parameter is declared by.
     pub declared: Option<(Node<'t>, Node<'t>)>,
@@ -491,14 +492,14 @@ fn is_prototype(declarator: Node<'_>) -> bool {
 
 /// Every name the blocks and the parameters of `root` bind, a function or a member's declaration, and
 /// those of its own template's parameters. `types` has the names of the file's types.
-pub(super) fn locals_of<'t>(root: Node<'t>, types: &HashSet<String>, src: &Source16) -> Locals<'t> {
+pub(super) fn locals_of<'t>(root: Node<'t>, types: &TypeNames<'_>, src: &Source16) -> Locals<'t> {
     let mut locals: Locals<'t> = HashMap::new();
     if is_misread_function(root) {
         locals.entry(ANY_NAME.to_string()).or_default().push(Local {
             from: start(root),
             block: root,
             is_tag: false,
-            may_be_type: true,
+            is_unsure: true,
             body_of: None,
             declared: None,
         });
@@ -513,7 +514,7 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &HashSet<String>, src: &Sourc
                 from: start(at),
                 block: root,
                 is_tag: false,
-                may_be_type: false,
+                is_unsure: false,
                 body_of: None,
                 declared: None,
             });
@@ -533,12 +534,12 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &HashSet<String>, src: &Sourc
             .child_by_field_name("body")
             .filter(|_| kind == "for_range_loop")
             .map(start);
-        let mut add = |name: String, at: Node<'t>, is_tag, body_of, declared, may_be_type| {
+        let mut add = |name: String, at: Node<'t>, is_tag, body_of, declared, is_unsure| {
             locals.entry(name).or_default().push(Local {
                 from: after.unwrap_or_else(|| start(at)),
                 block,
                 is_tag,
-                may_be_type,
+                is_unsure,
                 body_of,
                 declared,
             });
@@ -548,16 +549,12 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &HashSet<String>, src: &Sourc
         let bound = if is_member {
             Vec::new()
         } else {
-            bound_by(n, |t| types.contains(&last_part(t, src)))
+            bound_by(n, |t| types.hold(t, src))
         };
         for one in bound {
-            // `static union { int m; };` has no name.
             let made = n.child_by_field_name("type").filter(|t| {
                 TYPE_SPECIFIERS.contains(&t.kind()) && t.child_by_field_name("body").is_some()
             });
-            if one.name.is_missing() && made.is_some_and(is_anonymous) {
-                continue;
-            }
             let is_typedef = kind == "type_definition";
             let by = one.declarator.filter(|_| !is_typedef).map(|d| (n, d));
             let is_plain = is_typedef && one.declarator == Some(one.name);
@@ -568,7 +565,7 @@ pub(super) fn locals_of<'t>(root: Node<'t>, types: &HashSet<String>, src: &Sourc
                 false,
                 made.filter(|_| is_plain),
                 by,
-                one.may_be_type,
+                one.is_unsure,
             );
         }
         if TYPE_SPECIFIERS.contains(&kind) {
@@ -670,7 +667,7 @@ pub(super) struct Reader<'t, 's> {
     /// The names the file defines as macros, those of a group the parse left out included.
     pub macros: &'s HashSet<String>,
     /// The names of the types the file declares, in any scope.
-    pub types: &'s HashSet<String>,
+    pub types: &'s TypeNames<'t>,
     pub root: Node<'t>,
 }
 
@@ -832,7 +829,7 @@ impl<'t> Reader<'t, '_> {
             .get(&name.path[0])
             .into_iter()
             .flatten()
-            .filter(|l| !l.may_be_type)
+            .filter(|l| !l.is_unsure)
             .filter(|l| l.from <= start(at) && (l.is_tag || !name.tag) && around.contains(&l.block))
             // In C a tag is told apart from every other name (C11 6.2.3).
             .filter(|l| self.cpp || l.is_tag == name.tag)
@@ -1078,9 +1075,9 @@ impl<'t> Reader<'t, '_> {
                 self.keep(node, scope, own, CNameIs::Forward, facts);
             }
         }
-        for d in field_children(node, "declarator") {
+        for (d, reading) in readings_in(node) {
             let plain = d.kind() == "type_identifier";
-            let Some(name) = declarator_of(d).map(|d| d.name) else {
+            let Some(name) = reading.told().map(|d| d.name) else {
                 continue;
             };
             let is = match (plain, row) {

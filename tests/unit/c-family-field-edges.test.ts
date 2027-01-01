@@ -557,6 +557,42 @@ int macros(struct MAKE(lone) *p) {
 }
 `;
 
+// A statement that either calls or declares ([stmt.ambig]), by what the file alone does not say.
+const UNSURE_SOURCE = `struct Scale { enum Level { kLow }; };
+struct Dial {
+  typedef void (*Done)();
+  Done pick(int);
+  void Level(int);
+  int *key_, lv;
+  void call_of_call() { pick(*key_)(); } // site:call-of-call
+  void function_or_type() { Level(lv); } // site:function-or-type
+};
+`;
+
+// Declarators an unknown macro breaks: their names are lost, and still hide the members they may name.
+const BROKEN_SOURCE = `class Torn {
+  int m, kept;
+  void pointer(int *__ptr32 m) { take(m, kept); } // site:pointer
+  void aligned() { int ALIGNED(4) m; take(m, kept); } // site:aligned
+};
+`;
+
+// From fmt's gtest-extra-test.cc: an error in what is read as a list of parameters holds the code after it.
+const TORN_CALLS = `FMT_NORETURN void throw_system_error() {
+      EXPECT_THROW_MSG(throw runtime_error("a"), runtime_error, "b"), "");
+  int n = 0;
+  (void)n;
+  EXPECT_SYSTEM_ERROR(throw_system_error(), EDOM, "test");
+  EXPECT_NONFATAL_FAILURE(
+      "Expected: throw_exception() throws an exception of "
+      "type std::system_error.\\n  Actual: it throws a different type.");
+      "expected failure");
+}
+      << "unexpected failure";
+      EXPECT_SYSTEM_ERROR(throw_system_error(), EDOM, "other")
+}
+`;
+
 const FILES: Record<string, string> = {
   ".gitignore": ".code-graph/\nbuild/\n",
   "jar.h": C_HEADER,
@@ -570,6 +606,9 @@ const FILES: Record<string, string> = {
   "unknown.cc": UNKNOWN_SOURCE,
   "declarators.cc": DECLARATORS_SOURCE,
   "pointers.cc": MEMBER_POINTERS_SOURCE,
+  "unsure.cc": UNSURE_SOURCE,
+  "broken.cc": BROKEN_SOURCE,
+  "torn.cc": TORN_CALLS,
 };
 
 let project: string;
@@ -583,7 +622,7 @@ beforeAll(() => {
   // The unproven files are left out of the database: they do not compile.
   mkdirSync(path.join(project, "build"));
   const entry = (file: string, command: string) => ({ directory: project, file, command: `${command} -c ${file}` });
-  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([...["jar.c", "declared.c"].map((file) => entry(file, "cc -std=c11")), ...["cart.cc", "hiding.cc", "nesting.cc", "declarators.cc", "pointers.cc"].map((file) => entry(file, "c++ -std=c++20"))]));
+  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([...["jar.c", "declared.c"].map((file) => entry(file, "cc -std=c11")), ...["cart.cc", "hiding.cc", "nesting.cc", "declarators.cc", "pointers.cc", "unsure.cc"].map((file) => entry(file, "c++ -std=c++20"))]));
 });
 
 afterAll(() => {
@@ -738,6 +777,11 @@ const UNKNOWN_EDGES: Record<string, string[]> = {
   "plain-over-base": ["Plain.f reads Deep.held"],
 };
 
+const BROKEN_EDGES: Record<string, string[]> = {
+  pointer: ["Torn.pointer reads Torn.kept"],
+  aligned: ["Torn.aligned reads Torn.kept"],
+};
+
 const DECLARED_C_EDGES: Record<string, string[]> = {
   "tag-in-parentheses": ["forms_of_c writes cup.count"],
   "array-and-pointer": ["forms_of_c reads cup.count", "forms_of_c writes cup.count"],
@@ -800,6 +844,7 @@ for (const strategy of ["name-based", "type-based"] as const) {
       ["unknown.cc", UNKNOWN_EDGES],
       ["declared.c", DECLARED_C_EDGES],
       ["pointers.cc", MEMBER_POINTERS_EDGES],
+      ["broken.cc", BROKEN_EDGES],
     ] as const) {
       test(`each access in ${file} links its field, and no other does`, () => {
         for (const [marker, expected] of Object.entries(edges)) expect({ marker, edges: at(file, marker) }).toEqual({ marker, edges: expected });
@@ -822,6 +867,20 @@ for (const strategy of ["name-based", "type-based"] as const) {
     test("a variable of C declared in parentheses after a type's name hides the file's, and its type is clangd's to say", () => {
       for (const marker of ["name-in-parentheses", "pointer-in-parentheses", "pointer-to-array"])
         expect({ marker, edges: at("declared.c", marker) }).toEqual({ marker, edges: strategy === "type-based" ? ["forms_of_c writes cup.count"] : [] });
+    });
+
+    test("what a statement that may declare is given is clangd's to say", () => {
+      const typed = strategy === "type-based";
+      expect(at("unsure.cc", "call-of-call")).toEqual(typed ? ["Dial.call_of_call reads Dial.key_"] : []);
+      expect(at("unsure.cc", "function-or-type")).toEqual(typed ? ["Dial.function_or_type reads Dial.lv"] : []);
+    });
+
+    test("code in an error among parameters hides no function it calls", () => {
+      const calls = db
+        .query("SELECT e.line FROM edges e JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'calls' AND d.path = 'torn.cc' AND d.name = 'throw_system_error' ORDER BY e.line")
+        .all(strategy) as { line: number }[];
+      // clangd compiles no file the database leaves out.
+      expect(calls.map((c) => c.line)).toEqual(strategy === "name-based" ? [5] : []);
     });
 
     test("an object and a pointer to a member are read in an access through them, which writes neither", () => {
@@ -874,7 +933,7 @@ for (const strategy of ["name-based", "type-based"] as const) {
 
     test("an edge says which strategy proved it", () => {
       // clangd compiles no file the database leaves out.
-      const compiled = rows.filter((r) => r.file !== "unknown.cc");
+      const compiled = rows.filter((r) => !["unknown.cc", "broken.cc", "torn.cc"].includes(r.file));
       expect([...new Set(compiled.map((r) => r.strategy))]).toEqual([strategy]);
     });
 
