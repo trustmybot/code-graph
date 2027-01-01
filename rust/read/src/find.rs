@@ -1,11 +1,12 @@
 //! Where X lives: the search by words over symbols and files, with its helpers.
 use crate::areas::{self, Area, AreaFilter, SymbolAt, TEST_LANE, TestCode};
+use crate::card::{CALL_TO_NO_CODE, UNRESOLVED_REFERENCE};
 use crate::constructors::{self, TypesOfName};
 use crate::js_text::js_trim;
 use crate::word_endings::other_endings;
 use crate::words::{is_long, query_words, starts_word};
 use rusqlite::types::{FromSql, ToSql};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 
@@ -237,12 +238,29 @@ fn in_full(qualified_name: &str, name: &str) -> bool {
     qualified_name == name && name.contains(['.', '#'])
 }
 
-/// The symbols a name given to a lookup stands for, in the file `path` when given: the code whose
-/// qualified or short name it is exactly, since the languages the graph reads tell names apart by
-/// case; else the code whose name differs from it by case. A settings key or a selector answers only
-/// for a name no code has in any case, the exact names first, or when written in full, a selector
-/// with its mark or a key below another with its path, unless code has exactly that name: such code
-/// answers first, alone. A name a type shares with its own constructors means the type.
+/// Whether the name is the row's in exactly its letters: its full name, its stored short name, or what its
+/// full name ends in after a dot.
+pub(crate) fn is_named(row: &SymbolRow, name: &str) -> bool {
+    row.name == name
+        || row
+            .qualified_name
+            .strip_suffix(name)
+            .is_some_and(|before| before.is_empty() || before.ends_with('.'))
+}
+
+/// The symbols a name given to a lookup stands for, in the file `path` when given. The first step that
+/// finds code answers:
+/// 1. the code whose full or stored short name it is exactly, since the languages the graph reads tell
+///    names apart by case, with the types a constructor leads to;
+/// 2. the code whose full name ends in `.` and exactly the name, as `n.Status` does for `Status`;
+/// 3. the code whose full or stored short name it is by letter case ignored;
+/// 4. the code whose full name ends in `.` and the name by letter case ignored, unless the project
+///    writes the name as asked, which then means code the graph does not hold.
+///
+/// A settings key or a selector answers only for a name no code has in any of them, the exact names
+/// first, or when written in full, a selector with its mark or a key below another with its path, unless
+/// code has exactly that name: such code answers first, alone. A name a type shares with its own
+/// constructors means the type.
 pub fn symbol_rows_named(
     db: &Connection,
     layer: &str,
@@ -252,15 +270,61 @@ pub fn symbol_rows_named(
     Ok(named_rows(db, layer, name, path)?.rows)
 }
 
-/// The symbols a name stands for, and how many selectors and settings keys of that name the code
-/// among them left out. `constructors` are those that gave way to their type.
+/// How the rows of a lookup have its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameMatch {
+    /// In exactly its letters, as the full or stored short name, a type a constructor leads to included.
+    Exact,
+    /// In exactly its letters, as what the full name ends in after a dot.
+    Ending,
+    /// In another letter case.
+    OtherCase,
+}
+
+/// The symbols a name stands for and how they have it, none when there are none, and how many
+/// selectors and settings keys of that name the code among them left out. `constructors` are those
+/// that gave way to their type.
 pub struct NamedRows {
     pub rows: Vec<SymbolRow>,
+    pub matched: Option<NameMatch>,
     pub left_out: usize,
     pub constructors: Vec<SymbolRow>,
 }
 
-/// `symbol_rows_named` with the count of what it left out.
+/// The references `e` written as `name`, as SQL with its values: those to the whole name, and those of
+/// the member it ends in on the receiver written before it.
+pub(crate) fn written_as(name: &str) -> (String, Vec<String>) {
+    let mut condition = "e.dst_name = ?".to_string();
+    let mut values = vec![name.to_string()];
+    // A dot neither first nor last: `receiver.member`, or the whole name.
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        condition.push_str(" OR (e.dst_name = ? AND e.hint = ?)");
+        values.extend([name[dot + 1..].to_string(), name[..dot].to_string()]);
+    }
+    (condition, values)
+}
+
+/// Whether the project writes `name` in exactly these letters in one of `references`, an SQL condition
+/// on the edge `e`.
+pub(crate) fn is_written(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+    references: &str,
+) -> rusqlite::Result<bool> {
+    let (condition, values) = written_as(name);
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM edges e WHERE e.layer = ? AND ({condition}) AND ({references}))"
+    );
+    let values = std::iter::once(layer).chain(values.iter().map(String::as_str));
+    db.prepare_cached(&sql)?
+        .query_row(params_from_iter(values), |row| row.get(0))
+}
+
+/// `symbol_rows_named` with how the rows have the name and the count of what it left out.
 pub fn named_rows(
     db: &Connection,
     layer: &str,
@@ -269,17 +333,46 @@ pub fn named_rows(
 ) -> rusqlite::Result<NamedRows> {
     let ByTypes {
         mut rows,
-        brought_in,
         mut constructors,
-    } = types_for_constructors(db, symbol_rows_in_any_case(db, layer, name)?, name, path)?;
+    } = types_for_constructors(
+        db,
+        layer,
+        symbol_rows_in_any_case(db, layer, name)?,
+        name,
+        path,
+    )?;
     if let Some(path) = path {
         rows.retain(|row| row.path == path);
     }
-    let exact = |row: &SymbolRow| {
-        row.qualified_name == name
-            || row.name == name
-            || brought_in.contains(&row.id) && row.qualified_name.rsplit('.').next() == Some(name)
-    };
+    let exact = |row: &SymbolRow| is_named(row, name);
+    let mut by_ending = false;
+    if !rows
+        .iter()
+        .any(|row| row.is_code() && exact(row) || in_full(&row.qualified_name, name))
+    {
+        let (mut ending, mut of_types) = without_own_constructors(
+            db,
+            code_ending_in(db, layer, name)?
+                .into_iter()
+                .filter(|row| path.is_none_or(|path| row.path == path))
+                .collect(),
+        )?;
+        // Code found by case alone gives way only to an ending in exactly the name's letters.
+        if rows.iter().any(SymbolRow::is_code) {
+            ending.retain(exact);
+        } else if !ending.is_empty() && !ending.iter().any(exact) {
+            let to_no_code = format!("{CALL_TO_NO_CODE} OR {UNRESOLVED_REFERENCE}");
+            if is_written(db, layer, name, &to_no_code)? {
+                ending.clear();
+                of_types.clear();
+            }
+        }
+        if !ending.is_empty() {
+            by_ending = true;
+            constructors.extend(of_types);
+            rows.splice(0..0, ending);
+        }
+    }
     let exact_code = rows.iter().any(|row| row.is_code() && exact(row));
     let mut left_out = 0;
     if exact_code
@@ -293,12 +386,19 @@ pub fn named_rows(
             .count();
         rows.retain(SymbolRow::is_code);
     }
-    if rows.iter().any(exact) {
+    let any_exact = rows.iter().any(exact);
+    if any_exact {
         rows.retain(exact);
         constructors.retain(exact);
     }
+    let matched = (!rows.is_empty()).then_some(match (any_exact, by_ending) {
+        (true, false) => NameMatch::Exact,
+        (true, true) => NameMatch::Ending,
+        (false, _) => NameMatch::OtherCase,
+    });
     Ok(NamedRows {
         rows,
+        matched,
         left_out,
         constructors,
     })
@@ -307,9 +407,6 @@ pub fn named_rows(
 /// What a name stands for once each constructor it reaches by its type's short name gave way to the type.
 struct ByTypes {
     rows: Vec<SymbolRow>,
-    /// The types among `rows` the name alone does not find: one in a namespace or in another type is
-    /// stored under its full name, and a constructor led to it.
-    brought_in: HashSet<i64>,
     constructors: Vec<SymbolRow>,
 }
 
@@ -317,6 +414,7 @@ struct ByTypes {
 /// types of that short name beside it. One whose type is not in the file `path`, when given, stays.
 fn types_for_constructors(
     db: &Connection,
+    layer: &str,
     rows: Vec<SymbolRow>,
     name: &str,
     path: Option<&str>,
@@ -324,7 +422,7 @@ fn types_for_constructors(
     let TypesOfName {
         mut of_constructor,
         below,
-    } = constructors::types_of_name(db, &rows, name)?;
+    } = constructors::types_of_name(db, layer, &rows, name)?;
     let mut listed: HashSet<i64> = rows.iter().map(|row| row.id).collect();
     let mut brought_in: Vec<SymbolRow> = Vec::new();
     let mut constructors = Vec::new();
@@ -343,13 +441,11 @@ fn types_for_constructors(
         }
     }
     bring_in(below);
-    let ids = brought_in.iter().map(|row| row.id).collect();
     // After the code the name finds itself, and before the selectors and the settings keys.
     let after_code = kept.partition_point(SymbolRow::is_code);
     kept.splice(after_code..after_code, brought_in);
     Ok(ByTypes {
         rows: kept,
-        brought_in: ids,
         constructors,
     })
 }
@@ -369,6 +465,49 @@ fn symbol_rows_in_any_case(
     db.prepare(&sql)?
         .query_map(params![layer, name, name, name, name], symbol_row)?
         .collect()
+}
+
+/// The code whose full name ends in `.` and `name`, case ignored, unnamed functions left out. The words of
+/// the search index cannot find it: a name typed in other letters splits into other words, and `_` has
+/// none. So every full name is compared, in its index alone.
+pub(crate) fn code_ending_in(
+    db: &Connection,
+    layer: &str,
+    name: &str,
+) -> rusqlite::Result<Vec<SymbolRow>> {
+    if name.is_empty() {
+        return Ok(Vec::new());
+    }
+    db.prepare_cached(&format!(
+        "WITH ending AS MATERIALIZED (
+           SELECT id FROM symbols WHERE layer = ?1 AND substr(qualified_name, -length(?2)) = ?2 COLLATE NOCASE)
+         SELECT {SYMBOL_ROW_COLUMNS} FROM ending CROSS JOIN symbols s ON s.id = ending.id
+         WHERE s.kind NOT IN ('{FILE_KIND}', '{SETTING_KIND}', '{SELECTOR_KIND}') AND s.unnamed = 0
+         ORDER BY s.exported DESC, s.path, s.id"
+    ))?
+    .query_map(params![layer, format!(".{name}")], symbol_row)?
+    .collect()
+}
+
+/// `rows` without the constructors of the types among them, and those constructors: the names of a type
+/// and of its constructor end alike when the type has the name of what it is written in, as `n.A.A` and
+/// `n.A.A.A` do for `A.A`.
+fn without_own_constructors(
+    db: &Connection,
+    rows: Vec<SymbolRow>,
+) -> rusqlite::Result<(Vec<SymbolRow>, Vec<SymbolRow>)> {
+    let named_twice: Vec<i64> = rows
+        .iter()
+        .filter(|row| constructors::class_named_twice(row).is_some())
+        .map(|row| row.id)
+        .collect();
+    let classes = constructors::classes_of_constructors(db, &named_twice)?;
+    let listed: HashSet<i64> = rows.iter().map(|row| row.id).collect();
+    Ok(rows.into_iter().partition(|row| {
+        classes
+            .get(&row.id)
+            .is_none_or(|class| !listed.contains(class))
+    }))
 }
 
 /// `symbolsNamed` as a search's hits: a search ignores case, so every such symbol is one.
@@ -1439,8 +1578,9 @@ fn with_areas(
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Found, Hit, Lanes, Search, SymbolHit, asked, clamped_limit, code_first, find,
-        fuse_ranks, like_escaped, symbol_rows_named, without_extension,
+        Asked, Found, Hit, Lanes, NameMatch, Search, SymbolHit, SymbolRow, asked, clamped_limit,
+        code_first, find, fuse_ranks, like_escaped, named_rows, symbol_rows_named,
+        without_extension,
     };
     use crate::areas::{AreaFilter, is_test_path};
     use crate::words::split_words;
@@ -1455,12 +1595,13 @@ mod tests {
              CREATE TABLE dirs (layer TEXT, path TEXT, summary TEXT DEFAULT '');
              CREATE TABLE symbols (id INTEGER PRIMARY KEY, layer TEXT, path TEXT, kind TEXT, qualified_name TEXT,
                name TEXT, signature TEXT DEFAULT '', doc TEXT DEFAULT '', start_line INTEGER, end_line INTEGER, exported INTEGER DEFAULT 0, unnamed INTEGER DEFAULT 0,
-               parent_id INTEGER, marked_test INTEGER DEFAULT 0);
+               parent_id INTEGER, marked_test INTEGER DEFAULT 0, makes_objects INTEGER DEFAULT 0, constructs INTEGER DEFAULT 0);
              CREATE VIRTUAL TABLE symbols_fts USING fts5(symbol_id UNINDEXED, layer UNINDEXED, terms, doc, signature);
              CREATE VIRTUAL TABLE files_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
              CREATE VIRTUAL TABLE dirs_fts USING fts5(layer UNINDEXED, path UNINDEXED, terms, summary);
              CREATE TABLE areas (id TEXT, name TEXT, parent_id TEXT, include TEXT, exclude TEXT, builtin INTEGER);
              CREATE TABLE area_placements (area_id TEXT, path TEXT, qualified_name TEXT);
+             CREATE TABLE edges (layer TEXT, dst_id INTEGER, dst_name TEXT, kind TEXT, hint TEXT, resolution TEXT, call_state TEXT);
              INSERT INTO areas VALUES ('t', 'tests', NULL, '[\"tests/**\"]', '[]', 1);",
         )
         .unwrap();
@@ -1638,6 +1779,168 @@ mod tests {
         );
         assert_eq!(named(&db, "Card", None), rows(&[("a.css", ".Card")]));
         assert_eq!(named(&db, "CARD", None).len(), 3);
+    }
+
+    /// A graph of nested code, each stored under its full name alone, as the build stores all but a method.
+    fn nested(symbols: &[(&str, &str, &str)]) -> Connection {
+        let db = graph_of(&[]);
+        for (path, kind, name) in symbols {
+            add_node(&db, path, kind, name, name);
+        }
+        db
+    }
+
+    #[test]
+    fn a_name_no_code_has_exactly_stands_for_the_code_whose_full_name_ends_in_it() {
+        let db = nested(&[
+            ("a.h", "type", "n.Status"),
+            ("b.h", "type", "m.Status"),
+            ("a.h", "function", "n.Status.ok"),
+            ("c.ts", "function", "status"),
+            ("c.ts", "function", "open.total"),
+            ("d.ts", "function", "total"),
+            ("e.ts", "function", "open.subtotal"),
+        ]);
+        // Several are all of them, before the code that differs by case.
+        assert_eq!(
+            named(&db, "Status", None),
+            rows(&[("a.h", "n.Status"), ("b.h", "m.Status")])
+        );
+        assert_eq!(
+            named(&db, "Status.ok", None),
+            rows(&[("a.h", "n.Status.ok")])
+        );
+        // Code that has the name exactly means itself alone, and the file narrows first.
+        assert_eq!(named(&db, "total", None), rows(&[("d.ts", "total")]));
+        assert_eq!(
+            named(&db, "total", Some("c.ts")),
+            rows(&[("c.ts", "open.total")])
+        );
+        assert_eq!(named(&db, "tatus", None), rows(&[]));
+        assert_eq!(named(&db, "", None), rows(&[]));
+    }
+
+    #[test]
+    fn an_ending_in_other_letter_case_comes_last() {
+        let db = nested(&[
+            ("a.ts", "function", "open.graphStore"),
+            ("b.ts", "function", "shut.GraphStore"),
+            ("c.ts", "type", "Total"),
+            ("c.ts", "function", "sum.tOTAL"),
+        ]);
+        assert_eq!(
+            named(&db, "graphstore", None),
+            rows(&[("a.ts", "open.graphStore"), ("b.ts", "shut.GraphStore")])
+        );
+        assert_eq!(
+            named(&db, "GraphStore", None),
+            rows(&[("b.ts", "shut.GraphStore")])
+        );
+        assert_eq!(named(&db, "total", None), rows(&[("c.ts", "Total")]));
+    }
+
+    #[test]
+    fn an_ending_that_differs_by_case_gives_way_to_a_name_the_project_writes() {
+        let db = nested(&[
+            ("a.java", "field", "Store.file"),
+            ("b.java", "type", "n.Reader"),
+            ("c.java", "field", "Store.Path"),
+            ("d.java", "type", "n.Writer"),
+            ("e.java", "type", "n.Saver"),
+            ("f.java", "type", "Loader"),
+        ]);
+        db.execute_batch(
+            "INSERT INTO edges VALUES
+               ('base', NULL, 'File', 'instantiates', NULL, 'unresolved', 'external'),
+               ('base', NULL, 'READER', 'references', NULL, 'unresolved', NULL),
+               ('base', NULL, 'Path', 'calls', NULL, 'unresolved', 'unresolved'),
+               ('base', NULL, 'loader', 'calls', NULL, 'unresolved', 'external'),
+               ('base', 4, 'WRITER', 'calls', NULL, 'exact', 'resolved'),
+               ('other', NULL, 'SAVER', 'calls', NULL, 'unresolved', 'external');",
+        )
+        .unwrap();
+        let found = |name| named_rows(&db, "base", name, None).unwrap().matched;
+        assert_eq!(found("File"), None);
+        assert_eq!(found("READER"), None);
+        assert_eq!(found("FILE"), Some(NameMatch::OtherCase));
+        assert_eq!(found("Path"), Some(NameMatch::Ending));
+        // Code whose full name differs by case keeps answering.
+        assert_eq!(found("loader"), Some(NameMatch::OtherCase));
+        assert_eq!(found("Loader"), Some(NameMatch::Exact));
+        // A call that leads to code, and one of another layer, leave the name free.
+        assert_eq!(found("WRITER"), Some(NameMatch::OtherCase));
+        assert_eq!(found("SAVER"), Some(NameMatch::OtherCase));
+    }
+
+    #[test]
+    fn an_ending_is_compared_letter_by_letter_whatever_it_holds() {
+        let names = [
+            "a._",
+            "a.$",
+            "a.x_y",
+            "a.xzy",
+            "a.100%",
+            "a.it's",
+            "a.\"q\"",
+            "a.HTTPServer2",
+            "a.größe",
+            "a.订单",
+        ];
+        let db = nested(&names.map(|name| ("a.ts", "function", name)));
+        for name in names {
+            assert_eq!(named(&db, &name[2..], None), rows(&[("a.ts", name)]));
+        }
+        assert_eq!(named(&db, "%", None), rows(&[]));
+    }
+
+    #[test]
+    fn a_key_gives_way_to_an_ending_unless_it_is_written_in_full() {
+        let db = nested(&[
+            ("a.ts", "function", "open.retries"),
+            ("a.ts", "function", "open.server.port"),
+        ]);
+        for key in ["retries", "server.port"] {
+            add_node(&db, "a.json", "setting", key, key);
+        }
+        assert_eq!(
+            named(&db, "retries", None),
+            rows(&[("a.ts", "open.retries")])
+        );
+        assert_eq!(
+            named_rows(&db, "base", "retries", None).unwrap().left_out,
+            1
+        );
+        assert_eq!(
+            named(&db, "retries", Some("a.json")),
+            rows(&[("a.json", "retries")])
+        );
+        assert_eq!(
+            named(&db, "server.port", None),
+            rows(&[("a.json", "server.port")])
+        );
+        // A key is found by its own name alone, never by its ending.
+        assert_eq!(
+            named(&db, "port", None),
+            rows(&[("a.ts", "open.server.port")])
+        );
+    }
+
+    #[test]
+    fn a_type_an_ending_finds_comes_before_its_own_constructor() {
+        let db = nested(&[("a.h", "type", "n.A.A")]);
+        db.execute_batch(
+            "UPDATE symbols SET makes_objects = 1 WHERE qualified_name = 'n.A.A';
+             INSERT INTO symbols (layer, path, kind, qualified_name, name, constructs, parent_id)
+               SELECT 'base', 'a.h', 'method', 'n.A.A.A', 'A', 1, id FROM symbols WHERE qualified_name = 'n.A.A';",
+        )
+        .unwrap();
+        let found = named_rows(&db, "base", "A.A", None).unwrap();
+        let names = |rows: &[SymbolRow]| -> Vec<String> {
+            rows.iter().map(|row| row.qualified_name.clone()).collect()
+        };
+        assert_eq!(names(&found.rows), ["n.A.A"]);
+        assert_eq!(names(&found.constructors), ["n.A.A.A"]);
+        assert_eq!(named(&db, "A.A.A", None), rows(&[("a.h", "n.A.A.A")]));
     }
 
     #[test]

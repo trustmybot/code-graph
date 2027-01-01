@@ -63,7 +63,9 @@ use crate::python_env::{
 };
 use crate::python_init::Constructions;
 use crate::python_scripts::answer_with_scripts;
-use crate::python_types::{ClassId, Nodes, PythonModules, PythonTool, PythonTypes, RunAgain};
+use crate::python_types::{
+    ClassId, Nodes, PythonModules, PythonTool, PythonTypes, RunAgain, named_types,
+};
 use crate::python_values::{Infer, answer_values};
 use crate::running::output_of;
 use crate::scratch::{ScratchPlace, plain};
@@ -1707,12 +1709,13 @@ impl TyTypes {
     }
 
     /// The answers for the graph's accesses: a read whose every definition ty gives is a method of
-    /// the repo, and no accessor, gives those methods. One that names no method of the repo is not
-    /// asked about. None where ty ended before it had answered.
+    /// the repo, and no accessor, gives those methods, and one whose every definition is outside the
+    /// repo is outside it, unless what it is read on may be something else too. One that names no method
+    /// and no accessor of the repo is not asked about. None where ty ended before it had answered.
     fn answer_accesses(&self, nodes: &[ToolNode], accesses: &[ToolCall]) -> Vec<AccessAnswer> {
         let defs = self.repo.sources.iter().flat_map(|s| s.defs.values());
         let methods: HashSet<&str> = defs
-            .filter(|d| d.class.is_some() && !d.property)
+            .filter(|d| d.class.is_some())
             .map(|d| d.name.as_str())
             .collect();
         let mut asked = self.places_of(accesses);
@@ -1725,8 +1728,14 @@ impl TyTypes {
             let Ok(definitions) = self.ask_each(&places) else {
                 return out;
             };
-            for ((i, _), definition) in asked.iter().zip(definitions) {
+            // The reads ty finds outside the repo alone, each with the place of what it is read on.
+            let mut outside: Vec<(usize, At)> = Vec::new();
+            for ((i, at), definition) in asked.iter().zip(definitions) {
                 let goals = definition.and_then(|d| self.goals(&d)).unwrap_or_default();
+                if !goals.is_empty() && goals.iter().all(|goal| *goal == Goal::Outside) {
+                    outside.extend(self.object_before(*at).map(|object| (*i, object)));
+                    continue;
+                }
                 let found = goals
                     .iter()
                     .map(|goal| self.method_at(goal, &accesses[*i].name, &by_name))
@@ -1736,8 +1745,47 @@ impl TyTypes {
                 found.dedup();
                 out[*i].methods = found;
             }
+            let places: Vec<(&'static str, At)> = outside
+                .iter()
+                .flat_map(|(_, at)| [(TYPE_DEFINITION, *at), (HOVER, *at)])
+                .collect();
+            let Ok(objects) = self.ask_each(&places) else {
+                return out;
+            };
+            for ((i, _), object) in outside.iter().zip(objects.chunks(2)) {
+                if let [Some(of_type), Some(hover)] = object {
+                    out[*i].outside = self.is_known_type(of_type, hover_text(hover));
+                }
+            }
         }
         out
+    }
+
+    /// The place of the last character of what the attribute at `at` is read on, when a name ends there.
+    fn object_before(&self, (f, line, column): At) -> Option<At> {
+        let mut before = self.texts[f].split('\n').nth(line as usize)?.encode_utf16();
+        let units: Vec<u16> = before.by_ref().take(column as usize).collect();
+        let text = String::from_utf16(&units).ok()?;
+        let object = text.trim_end().strip_suffix('.')?.trim_end();
+        let is_name = object.ends_with(|c: char| c == '_' || c.is_alphanumeric());
+        is_name.then(|| (f, line, object.encode_utf16().count() as u32 - 1))
+    }
+
+    /// Whether ty knows all that a value may be: one type, or several that are each outside the repo,
+    /// by the definitions of its type and how ty shows it.
+    fn is_known_type(&self, of_type: &Value, shown: &str) -> bool {
+        let goals = self.goals(of_type).unwrap_or_default();
+        let text = shown.trim_start_matches("```python").trim_start();
+        let text = text.lines().next().unwrap_or_default();
+        // `Self@method (invariant)` is one type: the class the method is in, or one below it.
+        let first = text.split(" (").next().unwrap_or_default();
+        if first.starts_with("Self@") && !first.contains(' ') {
+            return true;
+        }
+        named_types(text).is_some_and(|types| {
+            goals.len() == 1 && types.len() == 1
+                || !goals.is_empty() && goals.iter().all(|goal| *goal == Goal::Outside)
+        })
     }
 
     /// The one node of the method `name`, no accessor, whose `def` a definition of ty's is.

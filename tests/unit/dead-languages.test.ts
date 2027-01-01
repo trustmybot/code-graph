@@ -181,6 +181,18 @@ const PYTHON: Record<string, string> = {
     "Hooks().start()",
   ),
   "app/usepkg.py": lines("from pkg import used", "used()"),
+  "app/lots.py": lines(
+    "class Lot:",
+    "    @property",
+    "    def worth(self): return 1",
+    "    @property",
+    "    def spare(self): return 2",
+    "    @property",
+    "    def checked(self): return 3",
+    "def price(lot): return lot.worth, lot.checked",
+    "Lot(); price(None)",
+  ),
+  "tests/test_lots.py": lines("from app.lots import Lot", "def test_spare(lot): assert lot.spare"),
 };
 
 inBoth("python", PYTHON, { runs: true, required: true, name: "pyrefly" }, (layer, { unused, listed, reached, db }) => {
@@ -205,6 +217,12 @@ inBoth("python", PYTHON, { runs: true, required: true, name: "pyrefly" }, (layer
   test("a method only read as a value, on self or on cls, is used; one nobody uses stays unused", () => {
     each(["Hooks.argument", "Hooks.assigned"], (name) => expect(listed(layer)).not.toContain(name));
     expect(reached(layer, "Hooks.ignored")).toBe("unused");
+  });
+
+  test("a property read on a value nothing proves has an unresolved use, so it is not among the surest unused rows", () => {
+    const uses = (name: string) => deadCode(db(), layer, { limit: 200 }).rows.find((row) => row.category === "unused" && row.qualifiedName === name)?.unresolvedSameName;
+    expect([uses("Lot.worth"), uses("Lot.checked"), uses("Lot.spare")]).toEqual([1, 1, 1]);
+    expect(uses("Hooks.ignored")).toBe(0);
   });
 
   test("a name only a package's __init__ imports is re-export-only", () => {

@@ -8,10 +8,11 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { BASE_LAYER, FIND_MAX, type Hit, openGraphDb, upsertArea } from "../../../src/index.ts";
+import { BASE_LAYER, buildLayer, FIND_MAX, type Hit, openGraphDb, upsertArea } from "../../../src/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
-import { type AreaOptions, findNative, nearestNamesNative } from "../../../src/native/index.ts";
+import { type AreaOptions, findNative, impactNative, lookupSymbolNative, nearestNamesNative, scopeNative, unresolvedCallsNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
+import { gitRepo } from "../../lib/project.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
 import type { Actor, Store } from "../../lib/workspace.ts";
 import { ensureNativeAddon } from "./parity.ts";
@@ -297,5 +298,79 @@ describe("find and nearestNames from the Rust addon, narrowed to areas", () => {
       frozen.expect(`nearestNames ${JSON.stringify("openGrph")}`, nearestNamesNative(dbFile, BASE_LAYER, "openGrph", areas));
       expect(findInParity("src/store/", areas)[0]).toMatchObject({ kind: "dir", path: "src/store" });
     }
+  });
+});
+
+// The order a lookup reads a name in (docs/CODE_GRAPH.md, "A lookup by name takes the exact name first").
+describe("the order a name is read in", () => {
+  const LAYER = "layer";
+  let repo: string;
+  let graph: string;
+
+  beforeAll(async () => {
+    repo = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-names-")));
+    const sha = gitRepo(repo, {
+      ".gitignore": ".code-graph/\n",
+      "src/build.cc": "namespace build {\nint run() { return 1; }\nint retries() { return 2; }\nint sumUp() { return 3; }\n}\n",
+      "src/check.cc": "namespace check {\nint run() { return 1; }\nint total() { return 2; }\n}\n",
+      "src/total.cc": "int total() { return 1; }\nint SUMUP() { return 2; }\n",
+      "src/status.h": "namespace n {\nstruct Status {\n  struct Code { int value; };\n  bool ok() { return true; }\n};\n}\n",
+      "src/call.ts": "export function call(box) { return box.Status(); }\n",
+      "config/app.json": '{ "retries": 3 }\n',
+    });
+    const db = openGraphDb(repo, null);
+    try {
+      await buildLayer(db, repo, sha, LAYER, { force: true, strategy: "name-based" });
+    } finally {
+      db.close();
+    }
+    graph = graphDbPath(repo);
+  }, 120_000);
+
+  afterAll(() => rmSync(repo, { recursive: true, force: true }));
+
+  /** What `symbol` and `impact` both answer for the name, as path#name. */
+  function found(name: string, file?: string): string[] {
+    const cards = lookupSymbolNative(graph, LAYER, name, file).cards.map((c) => `${c.symbol.path}#${c.symbol.qualifiedName}`).sort();
+    const answer = impactNative(graph, LAYER, name, file === undefined ? {} : { path: file });
+    const symbols = answer.symbol === null ? (answer.miss.candidates ?? []) : [answer.symbol];
+    expect(symbols.map((s) => `${s.path}#${s.qualifiedName}`).sort()).toEqual(cards);
+    return cards;
+  }
+
+  test("code that has the name exactly answers alone, though nested code ends in it", () => {
+    expect(found("total")).toEqual(["src/total.cc#total"]);
+  });
+
+  test("then the code whose full name ends in it: a nested function, a type and a dotted ending", () => {
+    expect(found("Status")).toEqual(["src/status.h#n.Status"]);
+    expect(found("Code")).toEqual(["src/status.h#n.Status.Code"]);
+    expect(found("Status.Code")).toEqual(["src/status.h#n.Status.Code"]);
+    expect(found("Status.ok")).toEqual(["src/status.h#n.Status.ok"]);
+    expect(found("sumUp")).toEqual(["src/build.cc#build.sumUp"]);
+    expect(scopeNative(graph, LAYER, { objective: "", anchors: ["sumUp"] }).files.filter((f) => f.via.includes("anchor")).map((f) => f.path)).toEqual(["src/build.cc"]);
+  });
+
+  test("several are all candidates, and a file picks one, also where another file has the name exactly", () => {
+    expect(found("run")).toEqual(["src/build.cc#build.run", "src/check.cc#check.run"]);
+    expect(found("run", "src/check.cc")).toEqual(["src/check.cc#check.run"]);
+    expect(found("src/check.cc#total")).toEqual(["src/check.cc#check.total"]);
+  });
+
+  test("then both with letter case ignored, the whole name first", () => {
+    expect(found("sumup")).toEqual(["src/total.cc#SUMUP"]);
+    expect(found("RUN")).toEqual(["src/build.cc#build.run", "src/check.cc#check.run"]);
+    expect(found("STATUS.code")).toEqual(["src/status.h#n.Status.Code"]);
+  });
+
+  test("a settings key gives way to nested code of its name, and its file reaches it", () => {
+    expect(found("retries")).toEqual(["src/build.cc#build.retries"]);
+    expect(lookupSymbolNative(graph, LAYER, "retries").leftOut).toBe(1);
+    expect(found("config/app.json#retries")).toEqual(["config/app.json#retries"]);
+  });
+
+  test("a name that finds nothing is still a miss, and the unresolved calls of a nested name are listed", () => {
+    expect(found("tatus")).toEqual([]);
+    expect(unresolvedCallsNative(graph, LAYER, { name: "Status" }).totalCalls).toBe(1);
   });
 });

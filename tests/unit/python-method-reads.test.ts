@@ -147,6 +147,76 @@ const FILES: Record<string, string> = {
     "def field_comp(xs):",
     "    [1 for App.slot in xs]",
   ),
+  "app/members.py": lines(
+    "from functools import cached_property",
+    "from not_installed import far_property",
+    "class own_property:",
+    "    def __init__(self, func): self.func = func",
+    "    def __get__(self, instance, owner=None): return self.func(instance)",
+    "class Ticket:",
+    "    limit = 10",
+    "    @property",
+    "    def token(self): return 1",
+    "    @property",
+    "    def name(self): return 1",
+    "    @property",
+    "    def idle(self): return 1",
+    "    @cached_property",
+    "    def summary(self): return 1",
+    "    @own_property",
+    "    def digest(self): return 1",
+    "    @far_property",
+    "    def origin(self): return 1",
+    "    def hook(self): pass",
+    "    def title(self): pass",
+    "    def has_it(self): return self.token",
+    "    @classmethod",
+    "    def class_has_it(cls): return cls.token",
+    "",
+    "class Plain:",
+    "    def has_it_not(self): return self.token, self.hook",
+    "",
+    "def helper(): pass",
+  ),
+  "app/reads.py": lines(
+    "import os",
+    "import threading",
+    "from pathlib import Path, PurePath",
+    "from not_installed import Outer, outer",
+    "from app import members",
+    "from app.members import Plain, Ticket",
+    "",
+    "def reads_property(r): return r.token, r.token",
+    "def reads_method(r): return [r.hook]",
+    "def reads_deeper(r, make): return r.ticket.token, make().hook",
+    "def reads_before_a_call(r): return r.token.upper()",
+    "class Worker(threading.Thread):",
+    "    def base_outside(self): return self.hook",
+    "class Route(PurePath):",
+    "    def found_outside(self): return self.name",
+    "",
+    "def no_member(r): return r.limit, r.helper, r.Ticket, r.elsewhere",
+    "def on_module(): return members.token, os.token, outer.token",
+    "def on_builtin(): return str.title, 'a'.title",
+    "def writes_it(r):",
+    "    r.token = 1",
+    "    r.token += 1",
+    "    del r.token",
+    "def binds_it(r, xs, cm):",
+    "    for r.token in xs: pass",
+    "    with cm as r.hook: pass",
+    "def calls_it(r): return r.hook()",
+    "def by_text(r): return getattr(r, 'token')",
+    "def in_annotation(r):",
+    "    x: r.token = 1",
+    "",
+    "def one_outside(p: Path): return p.name",
+    "def each_outside(p: Path | threading.Thread): return p.name",
+    "def or_unknown(p: Path | Outer): return p.name",
+    "def or_without_it(p: Path | Plain): return p.name",
+    "def or_of_the_repo(p: Path | Ticket): return p.name",
+    "def typed(t: Ticket): return t.token, t.summary, t.digest, t.origin",
+  ),
 };
 
 let project: string;
@@ -249,13 +319,73 @@ for (const layer of ["name-based", ...PYTHON_TOOLS] as const) {
       }
     });
 
-    test("an unproven read leaves no edge and no unresolved row, and the method stays unused", () => {
-      const unresolved = db.query("SELECT dst_name FROM edges WHERE layer = ? AND dst_id IS NULL AND dst_name = 'nobody'").all(layer);
-      expect(unresolved).toEqual([]);
-      const unused = deadCode(db, layer, { limit: 200 }).rows.filter((row) => row.category === "unused").map((row) => row.qualifiedName);
-      expect(unused).toContain("Flask.nobody");
-      expect(unused).not.toContain("Flask.handler");
-      expect(unused).not.toContain("Flask.finalize");
+    /** The names `reader` has as unresolved references, which are no calls. */
+    const unproven = (reader: string): string[] => {
+      const rows = db
+        .query(
+          `SELECT e.dst_name AS name FROM edges e JOIN symbols s ON s.id = e.src_id
+            WHERE e.layer = ? AND s.qualified_name = ? AND e.kind = 'references' AND e.dst_id IS NULL AND e.call_state IS NULL ORDER BY name`,
+        )
+        .all(layer, reader) as { name: string }[];
+      return rows.map((row) => row.name);
+    };
+
+    /** The unused rows with no unresolved use of their name, which the listing puts first. */
+    const surest = (): string[] =>
+      deadCode(db, layer, { limit: 200 })
+        .rows.filter((row) => row.category === "unused" && row.unresolvedSameName === 0)
+        .map((row) => row.qualifiedName);
+
+    test("a property or a method read on a value nothing proves is one unresolved reference for a reader", () => {
+      expect(unproven("reads_property")).toEqual(["token"]);
+      expect(unproven("reads_method")).toEqual(["hook"]);
+      expect(unproven("reads_deeper")).toEqual(["hook", "token"]);
+      expect(unproven("reads_before_a_call")).toEqual(["token"]);
+      expect(unproven("unproven")).toEqual(["nobody"]);
+    });
+
+    test("a read on self is kept when a base outside the repo may have the name", () => {
+      expect(unproven("Worker.base_outside")).toEqual(["hook"]);
+    });
+
+    test("such a read takes its method or property out of the surest unused rows, and one nothing reads stays", () => {
+      const rows = surest();
+      expect(rows).toContain("Ticket.idle");
+      for (const read of ["Ticket.token", "Ticket.hook", "Flask.nobody", "Flask.handler"]) expect(rows).not.toContain(read);
+    });
+
+    test("a name no method or property of the repo has is not kept", () => {
+      expect(unproven("no_member")).toEqual([]);
+    });
+
+    test("a read on self or cls of a class known to have the name, or not to, is not kept", () => {
+      expect(unproven("Ticket.has_it")).toEqual([]);
+      expect(unproven("Ticket.class_has_it")).toEqual([]);
+      expect(unproven("Plain.has_it_not")).toEqual([]);
+    });
+
+    test("a read on a module, a package's name or a built-in is not kept", () => {
+      expect(unproven("on_module")).toEqual([]);
+      expect(unproven("on_builtin")).toEqual([]);
+    });
+
+    test("a write, a deletion, a target, a callee, a getattr and an annotation are no read to keep", () => {
+      for (const reader of ["writes_it", "binds_it", "calls_it", "by_text", "in_annotation", "writes", "on_object"]) expect(unproven(reader)).toEqual([]);
+    });
+
+    test("a read the tool finds outside the repo is not kept; by name its type is not known", () => {
+      const kept = strategy === "type-based" ? [] : ["name"];
+      expect(unproven("one_outside")).toEqual(kept);
+      expect(unproven("each_outside")).toEqual(kept);
+      expect(unproven("Route.found_outside")).toEqual(kept);
+    });
+
+    test("a property read on a value typed as its class is kept, whatever makes it one: no tool's answer links it", () => {
+      expect(unproven("typed")).toEqual(["digest", "origin", "summary", "token"]);
+    });
+
+    test("a read on a union with a type not known, or one of the repo, is kept", () => {
+      for (const reader of ["or_unknown", "or_without_it", "or_of_the_repo"]) expect(unproven(reader)).toEqual(["name"]);
     });
   });
 }

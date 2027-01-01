@@ -623,6 +623,20 @@ fn py_field_nodes<'t>(cls: Node<'t>, src: &Source16) -> Vec<(String, Node<'t>)> 
     fields
 }
 
+/// The built-in type an expression of this kind has by its form alone.
+fn literal_type(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "string" | "concatenated_string" => "str",
+        "integer" => "int",
+        "float" => "float",
+        "list" | "list_comprehension" => "list",
+        "dictionary" | "dictionary_comprehension" => "dict",
+        "set" | "set_comprehension" => "set",
+        "tuple" => "tuple",
+        _ => return None,
+    })
+}
+
 /// `fieldAccess`: what an attribute does to the field it names.
 fn field_access(attribute: Node<'_>) -> Option<&'static str> {
     let parent = attribute.parent();
@@ -1017,11 +1031,21 @@ impl<'t> Py<'t> {
         });
     }
 
-    /// `edge` of an attribute read or written as a field.
+    /// `edge` of an attribute read or written as a field. A read on one of Python's built-ins, or on a
+    /// literal of one, is marked with it.
     fn field_edge(&mut self, attribute: Node<'_>, src: usize, e: Edge<'_>) {
-        let no_value = e.kind == "reads_field" && !gives_value(attribute);
+        let reads = e.kind == "reads_field";
+        let no_value = reads && !gives_value(attribute);
+        let object = attribute.child_by_field_name("object");
+        let external = object
+            .filter(|_| reads && !no_value && e.bound.is_none() && e.key.is_none())
+            .and_then(|object| match object.kind() {
+                "identifier" => self.external_mark(object, &self.text(object), Some(&e.dst)),
+                kind => literal_type(kind).map(ExternalLookup::builtin),
+            });
         self.out.push_edge(ExtractedEdge {
             no_value: no_value.then_some(1),
+            external,
             ..written(src, e)
         });
     }

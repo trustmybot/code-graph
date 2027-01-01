@@ -6,9 +6,8 @@
 //! runs that one alone, and none of the class's others.
 use crate::card::{TYPE_KIND, TYPE_USE_EDGE, json_ids};
 use crate::dead_code::{IN_SCRIPT, extends_class};
-use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
-use crate::words::split_words;
-use rusqlite::{Connection, params};
+use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, code_ending_in, symbol_row};
+use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
 /// The rule of a possible call into one constructor of a class with several.
@@ -144,10 +143,11 @@ pub(crate) struct TypesOfName {
 }
 
 /// The types of the constructors among `rows` that `name` finds by their short name, and the further
-/// types whose full name ends in it, unless a row is a type of that very name. One query, and none when
-/// no row is named as such a constructor is.
+/// types whose full name ends in it, unless a row is a type of that very name. No query when no row is
+/// named as such a constructor is.
 pub(crate) fn types_of_name(
     db: &Connection,
+    layer: &str,
     rows: &[SymbolRow],
     name: &str,
 ) -> rusqlite::Result<TypesOfName> {
@@ -158,43 +158,47 @@ pub(crate) fn types_of_name(
         })
         .collect();
     let mut found = TypesOfName::default();
-    let Some(first) = named.first() else {
+    if named.is_empty() {
         return Ok(found);
-    };
+    }
     let ids: Vec<i64> = named.iter().map(|row| row.id).collect();
+    let constructs: bool = db
+        .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM symbols WHERE id IN (SELECT value FROM json_each(?)) AND constructs = 1)",
+        )?
+        .query_row([json_ids(&ids)], |row| row.get(0))?;
+    if !constructs {
+        return Ok(found);
+    }
     let in_full = rows
         .iter()
         .any(|row| row.kind == TYPE_KIND && row.qualified_name.eq_ignore_ascii_case(name));
-    // A type's search terms are the words of its full name, then its kind, so this phrase finds the
-    // full names that end in the words of the short one without reading every symbol.
-    let words = format!("terms : \"{} {TYPE_KIND}\"", split_words(&first.name));
+    if !in_full {
+        found.below = code_ending_in(db, layer, name)?;
+        found.below.retain(|row| row.kind == TYPE_KIND);
+        found.below.sort_by_key(|row| row.id);
+    }
     let class_name = "substr(c.qualified_name, 1, length(c.qualified_name) - length(c.name) - 1)";
     let mut statement = db.prepare_cached(&format!(
         "WITH named AS MATERIALIZED (
            SELECT c.id, c.layer, {class_name} AS class_name, p.id AS class_id
            FROM symbols c LEFT JOIN symbols p ON p.id = c.parent_id AND p.kind = '{TYPE_KIND}' AND p.makes_objects = 1
-           WHERE c.id IN (SELECT value FROM json_each(?1)) AND c.constructs = 1)
+           WHERE c.id IN (SELECT value FROM json_each(?)) AND c.constructs = 1)
          SELECT {SYMBOL_ROW_COLUMNS}, n.id FROM named n CROSS JOIN symbols s ON s.id = n.class_id
          UNION ALL
          SELECT {SYMBOL_ROW_COLUMNS}, n.id FROM named n CROSS JOIN symbols s ON s.layer = n.layer AND s.qualified_name = n.class_name COLLATE NOCASE
-           WHERE n.class_id IS NULL AND s.qualified_name = n.class_name AND s.kind = '{TYPE_KIND}' AND s.makes_objects = 1
-         UNION ALL
-         SELECT {SYMBOL_ROW_COLUMNS}, NULL FROM (SELECT layer FROM named LIMIT 1) n CROSS JOIN symbols_fts f CROSS JOIN symbols s ON s.id = f.symbol_id
-           WHERE ?3 AND f.symbols_fts MATCH ?2 AND s.layer = n.layer AND s.kind = '{TYPE_KIND}' AND s.unnamed = 0
-             AND substr(s.qualified_name, -length(?4) - 1) = '.' || ?4 COLLATE NOCASE"
+           WHERE n.class_id IS NULL AND s.qualified_name = n.class_name AND s.kind = '{TYPE_KIND}' AND s.makes_objects = 1"
     ))?;
-    let types = statement.query_map(params![json_ids(&ids), words, !in_full, name], |row| {
-        Ok((row.get::<_, Option<i64>>(10)?, symbol_row(row)?))
+    let types = statement.query_map([json_ids(&ids)], |row| {
+        Ok((row.get::<_, i64>(10)?, symbol_row(row)?))
     })?;
     for of in types {
-        match of? {
-            (Some(constructor), class) => found
-                .of_constructor
-                .entry(constructor)
-                .or_default()
-                .push(class),
-            (None, below) => found.below.push(below),
-        }
+        let (constructor, class) = of?;
+        found
+            .of_constructor
+            .entry(constructor)
+            .or_default()
+            .push(class);
     }
     Ok(found)
 }

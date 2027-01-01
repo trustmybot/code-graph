@@ -434,7 +434,8 @@ mod tests {
         // Written as code too, the read is proven and stored once.
         assert_eq!(in_function("let n = dbg!(RATE); n + RATE"), ["pay -> RATE"]);
         // A macro written as a statement may declare an item of the name: the block proves none.
-        assert_eq!(in_function("dbg!(1); RATE"), [""; 0]);
+        assert_eq!(in_function("make!(1); RATE"), [""; 0]);
+        assert_eq!(in_function("dbg!(1); RATE"), ["pay -> RATE"]);
         // A member, a path's segment, a macro's name, a declared or bound name, a named argument,
         // a field's name, a tuple struct and a name in an attribute are no reads there.
         assert_eq!(

@@ -10,6 +10,7 @@ use code_graph_extract::contract::{
     JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, ON_TYPE, RE_EXPORT, READS_FILE, RUNS,
     TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
+use code_graph_extract::rust::statement_macros::RESTS_ON_STANDARD;
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
 
@@ -1780,6 +1781,57 @@ impl Resolver {
         }
     }
 
+    /// Whether an attribute read with no call may be of a method or a property of the repo's Python
+    /// code, for one nothing links: some class there has one of its name, and what the attribute is
+    /// read on does not settle it.
+    pub fn may_read_method(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        self.is_python(from)
+            && edge.no_value.is_none()
+            && self
+                .named(&edge.dst_name)
+                .any(|c| c.kind == labels::METHOD && self.is_python(&c.path))
+            && call_state(self, from, edge, None) == CallState::Unresolved
+            && !self.settles_read(from, edge)
+    }
+
+    /// Whether what a Python attribute is read on is known to have it or not to: a module, the
+    /// class of `self` or `cls`, or a class by its own name. A class above that is not of the repo leaves
+    /// it open, and so does a class's own name where a class above has the attribute, which no read
+    /// links.
+    fn settles_read(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        let name = edge.dst_name.as_str();
+        let on_self = edge.bound.as_deref() == Some("self");
+        let cls = if edge.key.is_some() {
+            match self.receiver(from, edge) {
+                Ok(Some(Held::Module(_))) => return true,
+                Ok(Some(held)) => self.held_class(&held),
+                Ok(None) | Err(NotKnown) => None,
+            }
+        } else if edge.bound.is_none() || on_self {
+            let named = edge.hint.as_deref();
+            named.and_then(|cls| self.class_of(from, cls, Some(edge.line)).ok()?)
+        } else {
+            None
+        };
+        let has = |cls: &Candidate| {
+            reads_no_method(cls, name)
+                || self.own_field(cls, name).is_some()
+                || !self.own_methods(cls, name).is_empty()
+        };
+        cls.is_some_and(|cls| {
+            has(cls)
+                || match self.inherited(cls, |cls| match has(cls) {
+                    // Which class has it does not matter.
+                    true => Member::Found(0),
+                    false => Member::Absent,
+                }) {
+                    Member::Found(_) => on_self,
+                    Member::Absent => true,
+                    Member::Unproven => false,
+                }
+        })
+    }
+
     /// Whether a symbol is a method its class gives a read of its name as a value.
     pub fn is_plain_method(&self, id: u64) -> bool {
         self.candidate(id)
@@ -2123,9 +2175,13 @@ impl Resolver {
     }
 
     /// Whether what the file `from` writes is all that may give the name of `edge`: not so where
-    /// that rests on no `include!` taking the file in, and one does.
+    /// that rests on no `include!` taking the file in, and one does, or on a macro being the standard
+    /// library's, and it may be another.
     pub fn holds_every_name(&self, from: &str, edge: &ExtractedEdge) -> bool {
-        edge.unless_included != Some(1) || !self.rust_modules.is_included(from)
+        let rests = edge.unless_included.unwrap_or(0);
+        let on_standard = rests & RESTS_ON_STANDARD != 0;
+        (rests & 1 == 0 || !self.rust_modules.is_included(from))
+            && (!on_standard || self.rust_modules.has_standard_macros(from))
     }
 
     /// The symbol a Rust value read, or a call, of the module at the path `module` names, `name`

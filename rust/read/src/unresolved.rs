@@ -3,7 +3,7 @@
 //! of a value too, as a symbol's card and the diff count them.
 use crate::areas::AreaFilter;
 use crate::card::{NAMED_SOURCE, UNRESOLVED_REFERENCE};
-use crate::find::{NamedRows, SymbolRow, named_rows};
+use crate::find::{NameMatch, NamedRows, SymbolRow, is_written, named_rows, written_as};
 use crate::impact::{VALUE_REFERENCE, page};
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::{Either, to_js_in_order};
@@ -240,54 +240,35 @@ fn sites_cap(asked: Option<f64>) -> usize {
     cap
 }
 
-/// The SQL condition, with its values, that keeps the references to `name`: those written as the whole
-/// name, those of the member `name` ends in on the receiver written before it, and those a symbol
-/// of that name may be meant by, which are all to its short name (`unresolved_references`). The
-/// symbols are looked up as every lookup by name does; one that differs by case is taken only when
-/// no unresolved reference is written as asked.
+/// The SQL condition, with its values, that keeps the references to `name`: those written as it
+/// (`written_as`), and those a symbol of that name may be meant by, which are all to its short name
+/// (`unresolved_references`). The symbols are looked up as every lookup by name does; one that differs
+/// by case is taken only when no unresolved reference is written as asked.
 fn name_condition(
     db: &Connection,
     layer: &str,
     name: &str,
 ) -> rusqlite::Result<(String, Vec<String>)> {
-    let mut condition = "e.dst_name = ?".to_string();
-    let mut values = vec![name.to_string()];
-    // A dot neither first nor last: `receiver.member`, or the whole name.
-    if let Some(dot) = name.rfind('.')
-        && dot > 0
-        && dot + 1 < name.len()
-    {
-        condition.push_str(" OR (e.dst_name = ? AND e.hint = ?)");
-        values.extend([name[dot + 1..].to_string(), name[..dot].to_string()]);
-    }
+    let (mut condition, mut values) = written_as(name);
     // A type in a namespace is stored under its full name, and its constructors under the short one.
     let NamedRows {
-        rows: mut symbols,
+        rows,
+        matched,
         constructors,
         ..
     } = named_rows(db, layer, name, None)?;
-    symbols.extend(constructors);
-    let exact = symbols
-        .iter()
-        .any(|row| row.qualified_name == name || row.name == name);
-    let written = || {
-        let sql = format!(
-            "SELECT EXISTS (SELECT 1 FROM edges e WHERE e.layer = ? AND ({condition}) AND {UNRESOLVED_REFERENCE})"
-        );
-        let values = std::iter::once(layer).chain(values.iter().map(String::as_str));
-        db.query_row(&sql, params_from_iter(values), |r| r.get::<_, bool>(0))
-    };
-    if exact || !written()? {
-        let short: BTreeSet<String> = symbols
-            .into_iter()
-            .filter(SymbolRow::is_code)
-            .map(|row| row.name)
-            .collect();
-        for name in short {
-            condition.push_str(" OR e.dst_name = ?");
-            values.push(name);
-        }
+    if matched == Some(NameMatch::OtherCase) && is_written(db, layer, name, UNRESOLVED_REFERENCE)? {
+        return Ok((format!("({condition})"), values));
     }
+    let short: BTreeSet<String> = rows
+        .into_iter()
+        .chain(constructors)
+        .filter(SymbolRow::is_code)
+        .map(|row| row.name)
+        .collect();
+    // One list, as a name that many types hold, such as `Meta`, would pass the depth SQLite allows.
+    condition.push_str(" OR e.dst_name IN (SELECT value FROM json_each(?))");
+    values.push(serde_json::json!(short).to_string());
     Ok((format!("({condition})"), values))
 }
 

@@ -1,7 +1,8 @@
 // A folder path as a scope's anchor (CODE_GRAPH.md "Consumers"): every file under it, at any depth,
 // is in scope with the reason `anchor`, and widens to its callers, importers and tests as a file
 // anchor does, up to a bound past which the files are listed and counted as not widened. A file or a
-// symbol of the same name wins, and a path that names the repo's root or no folder stays unresolved.
+// symbol of exactly the same name wins, a symbol whose full name only ends in it or differs by case does
+// not, and a path that names the repo's root or no folder stays unresolved.
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -38,6 +39,13 @@ const FILES: Record<string, string> = {
   // A folder and a function of one name.
   "ledger/book.ts": "export function openBook(): number {\n  return 1;\n}\n",
   "src/entries.ts": "export function ledger(): number {\n  return 2;\n}\n",
+  // A folder, a file and nested code of one short name each, code with the name of none of them, and a
+  // folder whose name a function has in another case.
+  "vault/door.ts": "export function openDoor(): number {\n  return 1;\n}\n",
+  gate: "No language code-graph reads.\n",
+  "depot/shelf.ts": "export function fillShelf(): number {\n  return 1;\n}\n",
+  "src/bank.cc": "namespace bank {\nint vault() { return 1; }\nint gate() { return 2; }\nint teller() { return 3; }\n}\n",
+  "src/stock.ts": "export function Depot(): number {\n  return 4;\n}\n",
   // A folder of more files than one scope widens, each used by its own file.
   ...Object.fromEntries(Array.from({ length: PARTS }, (_, i) => [part(i), `export function make${pad(i)}(): number {\n  return ${i};\n}\n`])),
   ...Object.fromEntries(
@@ -135,6 +143,14 @@ describe("a path that is no folder anchor", () => {
     expect(anchored(await scoped(["src/billing.ts"]))).toEqual(["src/billing.ts"]);
     expect(anchored(await scoped(["ledger"]))).toEqual(["src/entries.ts"]);
     expect(anchored(await scoped(["ledger/"]))).toEqual(["ledger/book.ts"]);
+  });
+
+  test("a folder or a file wins over code whose full name ends in its name or that differs by case, and such code is found where neither has the name", async () => {
+    expect(anchored(await scoped(["vault"]))).toEqual(["vault/door.ts"]);
+    expect(anchored(await scoped(["gate"]))).toEqual(["gate"]);
+    expect(anchored(await scoped(["depot"]))).toEqual(["depot/shelf.ts"]);
+    for (const anchor of ["teller", "bank.vault", "bank.gate"]) expect(anchored(await scoped([anchor]))).toEqual(["src/bank.cc"]);
+    for (const anchor of ["Depot", "DEPOT"]) expect(anchored(await scoped([anchor]))).toEqual(["src/stock.ts"]);
   });
 
   test("the repo's root, an empty path and a folder in another case stay unresolved", async () => {

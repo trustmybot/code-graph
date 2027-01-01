@@ -664,20 +664,28 @@ fn concepts_text(concepts: &[Value]) -> String {
         .join(", ")
 }
 
-/// The calls to a name the project does not define, by call state, each state's callers capped.
-fn calls_to_lines(calls: &Value) -> Vec<String> {
+/// The calls to a name that lead to no code of the project, by call state, each state's callers capped;
+/// `beside_cards` when code that has the name only nested or in another case is given before them.
+fn calls_to_lines(calls: &Value, beside_cards: bool) -> Vec<String> {
     let states = list(calls, "states");
     let counts: Vec<String> = states
         .iter()
         .map(|s| format!("{} {}", text(s, "state"), text(s, "count")))
         .collect();
-    let mut lines = vec![format!(
-        "No symbol {} is defined; the project calls it {} {} ({}):",
-        text(calls, "name"),
+    let name = text(calls, "name");
+    let times = format!(
+        "{} {}",
         text(calls, "total"),
-        plural(number(calls, "total"), "time", "times"),
-        counts.join(", ")
-    )];
+        plural(number(calls, "total"), "time", "times")
+    );
+    let counts = counts.join(", ");
+    let mut lines = vec![if beside_cards {
+        format!(
+            "The project also calls {name} {times} where the graph finds no code for the call ({counts}):"
+        )
+    } else {
+        format!("No symbol {name} is defined; the project calls it {times} ({counts}):")
+    }];
     for state in states {
         lines.extend(list_lines(
             &format!("{} ({})", text(state, "state"), text(state, "count")),
@@ -691,10 +699,11 @@ fn calls_to_lines(calls: &Value) -> Vec<String> {
 
 pub fn symbol_lines(answer: &Value) -> Vec<String> {
     let cards = list(answer, "cards");
+    let calls = answer.get("callsTo").filter(|c| truthy(Some(c)));
     let mut lines = if !cards.is_empty() {
         cards.iter().flat_map(card_lines).collect()
-    } else if let Some(calls) = answer.get("callsTo").filter(|c| truthy(Some(c))) {
-        calls_to_lines(calls)
+    } else if let Some(calls) = calls {
+        calls_to_lines(calls, false)
     } else {
         let mut lines = vec![if truthy(answer.get("unreadFile")) {
             "No symbols.".to_string()
@@ -730,6 +739,11 @@ pub fn symbol_lines(answer: &Value) -> Vec<String> {
                 "selectors and settings keys"
             )
         ));
+    }
+    if let Some(calls) = calls
+        && !cards.is_empty()
+    {
+        lines.extend(calls_to_lines(calls, true));
     }
     lines
 }

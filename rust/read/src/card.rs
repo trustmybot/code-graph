@@ -5,7 +5,7 @@ use crate::constructors::{
     self, CONSTRUCTION, MAY_CONSTRUCTION, MAY_COPY, Run, SEVERAL_CONSTRUCTORS, class_named_twice,
 };
 use crate::find::{
-    self, FILE_KIND, NamedRows, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row,
+    self, FILE_KIND, NameMatch, NamedRows, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row,
 };
 use crate::impact::{self, NotFollowed, RUN_EDGE, TestThrough};
 use crate::js_order::{Either, Null};
@@ -1532,29 +1532,20 @@ pub fn symbol_card(
     })
 }
 
+/// Whether an edge `e` is a call that leads to no code of the project, as SQL: a read of a value is no
+/// call, and a run whose script cannot be known names nothing.
+pub(crate) const CALL_TO_NO_CODE: &str = "e.dst_id IS NULL AND e.kind IN ('calls', 'instantiates', 'runs', 'sources') AND e.hint IS NOT '<unknown path>'";
+
 /// `callsTo`: the calls in the layer to `name` that reach no project symbol, or none when there are
 /// none; `obj.method` also matches a call of `method` with the receiver hint `obj`.
 fn calls_to(db: &Connection, layer: &str, name: &str) -> rusqlite::Result<Option<CallsTo>> {
-    let member = name
-        .rfind('.')
-        .filter(|&dot| dot > 0 && dot + 1 < name.len())
-        .map(|dot| (&name[..dot], &name[dot + 1..]));
+    let (condition, written) = find::written_as(name);
     let sql = format!(
         "SELECT s.id, s.qualified_name, s.kind, s.path, e.line, e.call_state FROM edges e {NAMED_SOURCE}
-          WHERE e.layer = ? AND e.dst_id IS NULL AND e.kind IN ({}) AND e.kind <> 'references'
-            AND e.hint IS NOT '<unknown path>'
-            AND (e.dst_name = ?{})
-          ORDER BY s.path, e.line",
-        placeholders(CALL_EDGES.len()),
-        if member.is_some() { " OR (e.dst_name = ? AND e.hint = ?)" } else { "" }
+          WHERE e.layer = ? AND {CALL_TO_NO_CODE} AND ({condition})
+          ORDER BY s.path, e.line"
     );
-    let mut values: Vec<Value> = vec![text(layer)];
-    values.extend(CALL_EDGES.iter().map(|kind| text(kind)));
-    values.push(text(name));
-    if let Some((hint, member_name)) = member {
-        values.push(text(member_name));
-        values.push(text(hint));
-    }
+    let values = std::iter::once(layer).chain(written.iter().map(String::as_str));
     let rows: Vec<(Ref, Option<String>)> = db
         .prepare(&sql)?
         .query_map(params_from_iter(values), |row| {
@@ -1631,7 +1622,9 @@ pub(crate) fn module_of(
 
 /// `lookupSymbol(db, layer, name, path)`: cards for every symbol named `name` (or the file at that
 /// path), at most ten, with a count of the selectors and settings keys left out and the full names of the
-/// constructors a type stands for; else the calls to that name as `callsTo`; else the nearest names.
+/// constructors a type stands for. `callsTo` gives the calls of the name that lead to no code when no
+/// symbol has it in its letters as its full or short name, beside the cards of code that has it only
+/// nested or in another case. With neither, the nearest names.
 pub fn lookup_symbol(
     db: &Connection,
     layer: &str,
@@ -1641,11 +1634,13 @@ pub fn lookup_symbol(
     let asked = find::asked(db, layer, name, path)?;
     let NamedRows {
         rows,
+        matched,
         left_out,
         constructors,
     } = match module_of(db, layer, asked.name)? {
         Some(module) => NamedRows {
             rows: vec![module],
+            matched: Some(NameMatch::Exact),
             left_out: 0,
             constructors: Vec::new(),
         },
@@ -1665,15 +1660,21 @@ pub fn lookup_symbol(
         calls_to: None,
         nearest: None,
     };
-    if !rows.is_empty() {
-        return Ok(answer);
-    }
+    // A settings key or a selector of the name keeps its card alone.
+    let may_be_outside = |rows: &[SymbolRow], matched| {
+        matched != Some(NameMatch::Exact) && rows.iter().all(SymbolRow::is_code)
+    };
     // With a file, a symbol of that name elsewhere still defines it: its calls are not to an undefined name.
-    if asked.file.is_none() || find::symbol_rows_named(db, layer, asked.name, None)?.is_empty() {
+    let outside = may_be_outside(&rows, matched)
+        && (asked.file.is_none() || {
+            let anywhere = find::named_rows(db, layer, asked.name, None)?;
+            may_be_outside(&anywhere.rows, anywhere.matched)
+        });
+    if outside {
         answer.calls_to = calls_to(db, layer, asked.name)?;
-        if answer.calls_to.is_some() {
-            return Ok(answer);
-        }
+    }
+    if !rows.is_empty() || answer.calls_to.is_some() {
+        return Ok(answer);
     }
     let nearest = near::nearest_names(db, layer, asked.name, None)?;
     if !nearest.is_empty() {

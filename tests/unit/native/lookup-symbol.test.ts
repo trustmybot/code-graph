@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, openGraphDb, type SymbolCard, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
-import { lookupSymbolNative, type SymbolLookup, testsForNative } from "../../../src/native/index.ts";
+import { impactNative, lookupSymbolNative, type SymbolLookup, symbolLinesNative, testsForNative, unresolvedCallsNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
@@ -304,5 +304,109 @@ describe("lookupSymbol from the Rust addon: no symbol of the name", () => {
     expect(lookupParity("pricee").nearest?.map((n) => n.qualifiedName)).toContain("price");
     const none = lookupParity("zzqqxxvv");
     expect(none).toEqual({ cards: [], more: 0 });
+  });
+});
+
+describe("lookupSymbol from the Rust addon: a name only called and nested code of the name", () => {
+  /** The project's own graph, by name alone: no language's tool has a say in what a name stands for. */
+  const NAMES: Record<string, string> = {
+    ".gitignore": ".code-graph/\n",
+    // A class of the JDK, and a field whose name differs from it by case.
+    "Store.java": lines(
+      "import java.io.File;",
+      "public class Store {",
+      "  private final File file;",
+      "  Store(String p) { this.file = new File(p); }",
+      "  File child(String n) { return new File(n); }",
+      "}",
+    ),
+    // A field, and calls of a method of the same letters whose receiver has no known type.
+    "box.py": lines("class Box:", "    append = None", "", "def one(rows):", "    rows.append(2)", "", "def other(rows):", "    rows.append(3)"),
+    // Classes whose full names differ by case from a name that is called and from one that is only read.
+    "form.py": lines("class Search:", "    pass", "", "class Request:", "    def form(self):", "        return 1", "", "def page(request, db):", "    db.search(1)", "    return request.form"),
+  };
+  let dir: string;
+  let names: Store;
+  let graph: string;
+  const lookup = (name: string, file?: string) => lookupSymbolNative(graph, BASE_LAYER, name, file);
+  const cardNames = (answer: SymbolLookup) => answer.cards.map((c) => c.symbol.qualifiedName);
+
+  beforeAll(async () => {
+    dir = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-native-called-")));
+    git(dir, "init", "-q", "-b", "main");
+    for (const [file, text] of Object.entries(NAMES)) writeFileSync(path.join(dir, file), text);
+    git(dir, "add", "-A");
+    git(dir, "commit", "-q", "-m", "fixture");
+    const opened = openProjectStore(dir, { create: true });
+    if (!opened.ok) throw opened.error;
+    names = opened.store;
+    writeSetting(names, HUMAN, "base_branch", "main");
+    writeSetting(names, HUMAN, "graph_resolution", "name-based");
+    await indexProject(dir, names, { rebuild: false });
+    graph = graphDbPath(dir);
+  });
+
+  afterAll(() => {
+    names?.close();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("nested code whose ending differs from a called name by case gives way to the calls, in every lookup", () => {
+    for (const file of [undefined, "Store.java"]) {
+      const answer = lookup("File", file);
+      expect(answer.cards).toEqual([]);
+      expect(answer.callsTo?.total).toBe(2);
+      expect(answer.callsTo?.states.flatMap((s) => s.callers.map((c) => c.qualifiedName))).toEqual(["Store.Store", "Store.child"]);
+      expect(symbolLinesNative(answer)[0]).toStartWith("No symbol File is defined; the project calls it 2 times (");
+    }
+    expect(impactNative(graph, BASE_LAYER, "File").symbol).toBeNull();
+    expect(unresolvedCallsNative(graph, BASE_LAYER, { name: "File", by: "name" }).groups.every((g) => "name" in g && g.name === "File")).toBe(true);
+    // Nothing is written in these letters, so the field answers.
+    expect(cardNames(lookup("FILE"))).toEqual(["Store.file"]);
+    expect(lookup("FILE").callsTo).toBeUndefined();
+  });
+
+  test("code whose full name differs by case from a called name is given, and beside it the calls", () => {
+    for (const file of [undefined, "form.py"]) {
+      const answer = lookup("search", file);
+      expect(cardNames(answer)).toEqual(["Search"]);
+      expect(answer.callsTo?.total).toBe(1);
+      expect(answer.callsTo?.states.flatMap((s) => s.callers.map((c) => c.qualifiedName))).toEqual(["page"]);
+      const text = symbolLinesNative(answer);
+      expect(text[0]).toContain("Search");
+      expect(text.findIndex((l) => l.startsWith("The project also calls search 1 time where the graph finds no code for the call ("))).toBeGreaterThan(0);
+    }
+    expect(impactNative(graph, BASE_LAYER, "search").symbol?.qualifiedName).toBe("Search");
+  });
+
+  test("code whose full name differs by case from a name that is only read is given alone", () => {
+    const answer = lookup("request.form");
+    expect(cardNames(answer)).toEqual(["Request.form"]);
+    expect(answer.callsTo).toBeUndefined();
+    expect(impactNative(graph, BASE_LAYER, "request.form").symbol?.qualifiedName).toBe("Request.form");
+  });
+
+  test("nested code of exactly the name is given, and beside it the calls that lead to no code", () => {
+    for (const file of [undefined, "box.py"]) {
+      const answer = lookup("append", file);
+      expect(cardNames(answer)).toEqual(["Box.append"]);
+      expect(answer.callsTo?.total).toBe(2);
+      expect(answer.callsTo?.states.flatMap((s) => s.callers.map((c) => c.qualifiedName))).toEqual(["one", "other"]);
+      const text = symbolLinesNative(answer);
+      const calls = text.findIndex((l) => l.startsWith("The project also calls append 2 times where the graph finds no code for the call ("));
+      expect(text[0]).toContain("Box.append");
+      expect(calls).toBeGreaterThan(0);
+      expect(text.join("\n")).not.toContain("No symbol append");
+    }
+    // Its full name names it alone.
+    expect(cardNames(lookup("Box.append"))).toEqual(["Box.append"]);
+    expect(lookup("Box.append").callsTo).toBeUndefined();
+  });
+
+  test("a name no code has and nothing calls has neither", () => {
+    const answer = lookup("chil");
+    expect(answer.cards).toEqual([]);
+    expect(answer.callsTo).toBeUndefined();
+    expect(answer.nearest?.map((n) => n.qualifiedName)).toContain("Store.child");
   });
 });

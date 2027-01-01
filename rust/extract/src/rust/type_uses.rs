@@ -2,12 +2,10 @@
 //! trait-bounds.html), with the type of the file it means or the module that may declare it. The
 //! type an implementation is for says where its items live, and the trait it is of has its heritage
 //! clause's edge: neither is a use, but their generic arguments are.
-use std::collections::HashSet;
-
 use tree_sitter::Node;
 
 use super::paths::{names_of, used};
-use super::{Binding, IMPL_ITEM, RustFile, SELF_TYPE, Space, impl_self};
+use super::{Binding, IMPL_ITEM, Kept, RustFile, SELF_TYPE, Space, impl_self};
 use crate::contract::{BY_GLOB, ExtractedEdge, TYPE_USE};
 use crate::tree16::start_line;
 
@@ -66,14 +64,16 @@ fn is_implemented_for(node: Node<'_>) -> bool {
 impl<'t> RustFile<'_, 't> {
     /// Writes an edge from the owner of each use of a type to what it names, one for each target.
     pub(super) fn write_type_uses(&mut self) {
-        let mut seen = HashSet::new();
+        let mut kept = Kept::new();
         for (at, owner) in std::mem::take(&mut self.type_uses) {
             let Some(edge) = self.type_named(at, owner) else {
                 continue;
             };
-            if seen.insert((owner, edge.target, edge.hint.clone(), edge.key.clone())) {
-                self.out.push_edge(edge);
-            }
+            let key = (owner, edge.target, edge.hint.clone(), edge.key.clone());
+            kept.keep(key, edge);
+        }
+        for edge in kept.edges {
+            self.out.push_edge(edge);
         }
     }
 
@@ -85,6 +85,7 @@ impl<'t> RustFile<'_, 't> {
         if first == SELF_TYPE || self.generic_around(at, first) {
             return None;
         }
+        self.assumed_here.clear();
         let edge = ExtractedEdge {
             src: owner,
             kind: TYPE_USE.to_string(),
@@ -97,8 +98,10 @@ impl<'t> RustFile<'_, 't> {
         if names.len() == 1 {
             let written = self.text(at);
             let Some((found, alone)) = self.lookup_used(at, &written, Space::Types, false) else {
+                let module = self.module_with_globs(at, &written)?;
                 return Some(ExtractedEdge {
-                    hint: Some(self.module_with_globs(at, &written)?),
+                    hint: Some(module),
+                    unless_included: self.rests_on(false),
                     key: Some(names),
                     bound: Some(BY_GLOB.to_string()),
                     ..edge
@@ -109,7 +112,7 @@ impl<'t> RustFile<'_, 't> {
                 Binding::Enum(item) | Binding::Trait(item) | Binding::Type(item) => {
                     return Some(ExtractedEdge {
                         target: Some(*self.node_of.get(&item.id())?),
-                        unless_included: alone.then_some(1),
+                        unless_included: self.rests_on(alone),
                         ..edge
                     });
                 }
@@ -137,7 +140,7 @@ impl<'t> RustFile<'_, 't> {
             dst_name: name.clone(),
             hint: Some(module),
             key: Some(vec![name]),
-            unless_included: unless_included.then_some(1),
+            unless_included: self.rests_on(unless_included),
             ..edge
         })
     }

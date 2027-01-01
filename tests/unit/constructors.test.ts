@@ -183,8 +183,10 @@ const OVERLOADS = {
   "a/Unsure.java": lines("package a;", "class Unsure {", "  Unsure(int n) {}", "  Unsure(Object o) {}", "  Unsure(int n, int idle) {}", "}"),
   // `super(gone)` may run either.
   "a/Above.java": lines("package a;", "class Above {", "  Above(int n) {}", "  Above(Object o) {}", "}", "class Under extends Above {", "  Under(Gone gone) { super(gone); }", "  Under() { super(1); }", "}"),
-  // A class nothing constructs, used by its static method.
+  // A class nothing constructs, used by its static method: its one constructor goes with it.
   "a/Tool.java": lines("package a;", "class Tool {", "  private Tool() {}", "  static void run() {}", "}"),
+  // A class nothing uses.
+  "a/Idle.java": lines("package a;", "class Idle {", "  Idle() {}", "}"),
   "a/Main.java": lines(
     "package a;",
     "import java.util.function.*;",
@@ -206,14 +208,14 @@ const unusedOverloads = (db: Database) =>
     .sort();
 
 over("Java overloads", () => OVERLOADS, "type-based", (db) => {
-  test("one nobody calls is unused, and one that a this(…), an implicit super(), an enum constant or a reference runs is not, nor one an unproven construction may run", () => {
-    expect(unusedOverloads(db())).toEqual(["Base.Base@4", "Hue.Hue@6", "Over.Over@5", "Ref.Ref@5", "Tool.Tool@3", "Under.Under@7"]);
+  test("one nobody calls is unused, and one that a this(…), an implicit super(), an enum constant or a reference runs is not, nor one an unproven construction may run or the only one of a used class", () => {
+    expect(unusedOverloads(db())).toEqual(["Base.Base@4", "Hue.Hue@6", "Idle.Idle@3", "Over.Over@5", "Ref.Ref@5", "Under.Under@7"]);
   });
 }, jdkDescribe);
 
 over("Java overloads by name", () => OVERLOADS, "name-based", (db) => {
-  test("a constructor goes with its class", () => {
-    expect(unusedOverloads(db())).toEqual(["Tool.Tool@3"]);
+  test("a constructor goes with its class: unused when nothing uses the class, used when a call names it before a dot", () => {
+    expect(unusedOverloads(db())).toEqual(["Idle.Idle@3"]);
   });
 });
 

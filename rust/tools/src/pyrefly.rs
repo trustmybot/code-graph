@@ -41,7 +41,7 @@ use crate::python_env::{
 use crate::python_ignored::lay_out;
 use crate::python_init::Constructions;
 use crate::python_scripts::answer_with_scripts;
-use crate::python_types::{Nodes, PythonModules, PythonTool, PythonTypes, RunAgain};
+use crate::python_types::{Nodes, PythonModules, PythonTool, PythonTypes, RunAgain, named_types};
 use crate::running::output_of;
 use crate::scratch::{ScratchPlace, plain};
 use crate::spawn::{absolute, command_in, command_in_own_folder, spawn_failure};
@@ -194,6 +194,16 @@ impl Text {
         self.units.binary_search(&pos).ok()
     }
 
+    /// The character after what the attribute that starts at `name` is read on, `app` in `app . name`.
+    fn object_end(&self, name: usize) -> Option<usize> {
+        let before = |at: usize| {
+            let blank = |c: &&char| c.is_whitespace() || **c == '\\';
+            at - self.chars[..at].iter().rev().take_while(blank).count()
+        };
+        let dot = before(name).checked_sub(1)?;
+        (self.chars[dot] == '.').then(|| before(dot))
+    }
+
     /// The character after the identifier written at `from`. The graph names a call of a name
     /// imported under an alias by the name imported, `from m import f as g` then `g()` is a call of
     /// `f`, while Pyrefly's report places the call by the name written, `g`.
@@ -308,14 +318,16 @@ enum SiteKind {
 }
 
 /// A call site of a file, as characters of its text: where the call starts and ends, what it is,
-/// whether its attribute holds data or is an accessor, and its targets, none when Pyrefly leaves it
-/// unresolved.
+/// whether its attribute holds data or is an accessor, its targets, none when Pyrefly leaves it
+/// unresolved, and what Pyrefly names there, the getters a read of it runs included: each function's
+/// module and own name.
 struct Site {
     start: usize,
     end: usize,
     kind: SiteKind,
     data: bool,
     targets: Vec<Target>,
+    named: Vec<(u64, String)>,
 }
 
 /// One error Pyrefly reports, as characters of its file's text.
@@ -587,6 +599,16 @@ impl Report {
         None
     }
 
+    /// The names of the repo's modules, those a module from outside it shares included.
+    fn repo_modules(&self) -> HashSet<&str> {
+        let others = self.other_names.iter().map(|(name, _)| name);
+        self.names
+            .values()
+            .chain(others)
+            .map(String::as_str)
+            .collect()
+    }
+
     fn read_definitions(&mut self, module: u64, defs: &Value) {
         let line_of =
             |v: &Value| -> Option<u32> { Some(range_of(v.get("name_location")?.as_str()?)?.0.0) };
@@ -826,13 +848,23 @@ fn sites_of(graphs: &Value, text: &Text) -> Vec<Site> {
                     });
                 }
             }
+            let getters = value.pointer("/AttributeAccess/property_getters");
             out.push(Site {
                 start,
                 end,
                 kind,
                 data: value.pointer("/AttributeAccess/is_attribute") == Some(&Value::Bool(true))
-                    || value.pointer("/AttributeAccess/property_getters").is_some(),
+                    || getters.is_some(),
                 targets,
+                named: [call.get("call_targets"), getters]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_array)
+                    .flatten()
+                    .filter_map(|t| t.get("target")?.as_object()?.values().next())
+                    .filter_map(|f| Some((function_of(f)?.0, f.get("function_name")?.as_str()?)))
+                    .map(|(module, name)| (module, name.to_string()))
+                    .collect(),
             });
         }
     }
@@ -1219,7 +1251,8 @@ pub fn answer_calls(
 }
 
 /// The answers for the graph's accesses: a read of an attribute that holds no data gives each method of
-/// the repo of its name that Pyrefly says a call of it would run.
+/// the repo of its name that Pyrefly says a call of it would run. One that Pyrefly finds on a type
+/// outside the repo, or by functions outside it alone, is outside it.
 fn answer_accesses(
     nodes: &[ToolNode],
     accesses: &[ToolCall],
@@ -1274,11 +1307,67 @@ fn answer_accesses(
         found.dedup();
         Some(found)
     };
+    // The names a read of which may be of a method or an accessor of the repo.
+    let of_repo: HashSet<&str> = report
+        .defs
+        .iter()
+        .filter(|((module, _), def)| def.class.is_some() && report.modules.contains_key(module))
+        .map(|(_, def)| def.name.as_str())
+        .collect();
+    // The longest expression that ends at each character of a file, with its type.
+    let mut objects: HashMap<&str, HashMap<usize, (usize, &str)>> = HashMap::new();
+    for rel in &read {
+        let of_file = objects.entry(rel).or_default();
+        for ((start, end), ty) in report.types.get(*rel).into_iter().flatten() {
+            let longest = of_file.entry(*end).or_insert((*start, ty));
+            if *start < longest.0 {
+                *longest = (*start, ty);
+            }
+        }
+    }
+    let repo_modules = report.repo_modules();
+    let outside = |access: &ToolCall| -> Option<bool> {
+        let path = access.path.as_str();
+        let text = texts.get(path)?;
+        let start = text.of_unit(access.pos)?;
+        let end = start + access.name.chars().count();
+        let missing = |e: &Error| {
+            e.start < end && e.end > start && NO_DECLARATION_ERRORS.contains(&e.kind.as_str())
+        };
+        if report.errors.get(path).into_iter().flatten().any(missing) {
+            return None;
+        }
+        let (_, object) = objects.get(path)?.get(&text.object_end(start)?)?;
+        let types = named_types(object)?;
+        let sites = ends.get(&(path, end)).into_iter().flatten();
+        let named: Vec<&(u64, String)> = sites.flat_map(|site| &site.named).collect();
+        if named.iter().any(|(m, _)| report.modules.contains_key(m)) {
+            return None;
+        }
+        // What is named as the attribute is, is the attribute. Any other function is one of the value it
+        // holds, as a `__call__`, or of what wraps it, as the `__get__` of a cached property.
+        let is_named = !named.is_empty() && named.iter().all(|(_, name)| *name == access.name);
+        // A type outside the repo, as `requests.models.Response`: no part of its name is a module of it.
+        let is_outside = |ty: &String| {
+            let mut modules = ty.match_indices('.').map(|(at, _)| &ty[..at]).peekable();
+            modules.peek().is_some() && modules.all(|m| !repo_modules.contains(m))
+        };
+        Some(types.iter().all(is_outside) || types.len() == 1 && is_named)
+    };
     accesses
         .iter()
-        .map(|access| AccessAnswer {
-            methods: methods(access).filter(|_| access.read).unwrap_or_default(),
-            ..AccessAnswer::default()
+        .map(|access| {
+            if !access.read {
+                return AccessAnswer::default();
+            }
+            let methods = methods(access).unwrap_or_default();
+            AccessAnswer {
+                outside: methods.is_empty()
+                    && of_repo.contains(access.name.as_str())
+                    && outside(access) == Some(true),
+                methods,
+                ..AccessAnswer::default()
+            }
         })
         .collect()
 }
@@ -2426,6 +2515,7 @@ mod tests {
                     receiver: None,
                     constructs: false,
                 }],
+                named: Vec::new(),
             }],
         );
         let mut answer = |aliases: bool| {

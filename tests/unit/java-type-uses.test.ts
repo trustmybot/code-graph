@@ -1,6 +1,6 @@
 // Uses of a type in Java (docs/CODE_GRAPH.md, "A use of a type is a `uses_type` edge"): a type named
 // in a parameter, a return type, a field, a variable, a type argument, a bound, a cast, a type test, a
-// `throws` or a `catch` has an edge from the symbol that writes it, to the type its canonical name
+// `throws`, a `catch` or before a dot has an edge from the symbol that writes it, to the type its canonical name
 // proves (JLS 6.4.1, 6.5.5). The edges expected are written by hand from the language's rules, and
 // are the same by name and by type, but where only javac knows what a type outside the repo has.
 import { expect, setDefaultTimeout, test } from "bun:test";
@@ -50,7 +50,7 @@ const USERS = [
   ...["Sub", "Point", "Member.save", "function"].flatMap((user) => uses(user, "Row")),
   ...["Use", "Use.bound"].flatMap((user) => uses(user, "Store")),
   ...["Use.thrown", "Use.caught"].flatMap((user) => uses(user, "Fault")),
-  ...uses("Use.nested", "Row.Part"),
+  ...uses("Use.nested", "Row", "Row.Part"),
 ].sort();
 /** Those of the class's fields: the symbol that writes them is the class. */
 const OF_FIELDS = uses("Use", "Row");
@@ -69,7 +69,6 @@ import app.rows.Row;
 import java.util.List;
 class None {
   <Row> Row generic(Row r) { return r; }
-  int qualifies() { return Row.help(); }
   List<String> outside(Integer n, StringBuilder b) { var v = n; return null; }
 }
 `,
@@ -122,11 +121,77 @@ class Lost extends lib.Missing {
   Row lost(Row r) { return r; }
 }
 `,
+  // A type named before a dot, one method for each form.
+  "app/dots/Kit.java": `package app.dots;
+public class Kit {
+  public static final int SIZE = 1;
+  public static int open() { return 1; }
+  public static int open(int n) { return n; }
+  public static int shut() { return 1; }
+  public @interface Mark { int value() default 0; }
+  public static class Part { public static int bolt() { return 1; } }
+}
+`,
+  "app/dots/Step.java": "package app.dots;\npublic interface Step { default int go() { return 1; } }\n",
+  "app/dots/Forms.java": `package app.dots;
+import java.util.function.Supplier;
+class Forms implements Step {
+  int method() { return Kit.shut(); }
+  int overload() { return Kit.open(1); }
+  int missing() { return Kit.lost(); }
+  int constant() { return Kit.SIZE; }
+  int inner() { return Kit.Part.bolt(); }
+  int whole() { return app.dots.Kit.shut(); }
+  Object creation() { return new Kit.Part(); }
+  Supplier<Integer> reference() { return Kit::shut; }
+  Supplier<?> constructor() { return Kit::new; }
+  @Kit.Mark int mark() { return 1; }
+  @Kit.Mark(Kit.SIZE) int marked() { return 1; }
+  public int go() { return Step.super.go(); }
+  static class Own extends Kit.Part { }
+  class Deep { class Deeper { Object self() { return Forms.this; } } }
+}
+`,
+  // A variable of the name comes first, wherever it is declared (JLS 6.4.2).
+  "app/dots/Variables.java": `package app.dots;
+import static app.dots.Names.*;
+class Variables {
+  int parameter(Other Kit) { return Kit.shut(); }
+  int local() { Other Kit = null; return Kit.shut(); }
+  int type() { return Kit.shut(); }
+}
+class WithField { Other Kit; int field() { return Kit.shut(); } }
+class Above { Other Kit; }
+class Inherits extends Above { int inherited() { return Kit.shut(); } }
+class Imports { int imported() { return Step.shut(); } }
+class Other { int shut() { return 1; } }
+`,
+  "app/dots/Names.java": "package app.dots;\nclass Names { static Other Step; }\n",
+  "app/dots/Around.java": `package app.dots;
+import app.far.Holds;
+class Around extends Holds {
+  static class Tag { static int id() { return 1; } }
+  static class Mine { static int id() { return 1; } }
+  int hidden() { return Tag.id(); }
+  int shown() { return Mine.id(); }
+}
+class Library extends lib.Missing {
+  static class Mine { static int id() { return 1; } }
+  int shown() { return Mine.id(); }
+  int unknown() { return Kit.shut(); }
+}
+`,
+  "app/far/Holds.java": "package app.far;\npublic class Holds { protected String Tag; }\n",
+  "app/dead/Called.java": "package app.dead;\nclass Called { static void run() { } }\n",
+  "app/dead/Read.java": "package app.dead;\nclass Read { static final int ONE = 1; }\n",
+  "app/dead/Built.java": "package app.dead;\nclass Built { }\n",
+  "app/dead/Within.java": "package app.dead;\nclass Within { static int id() { return 1; } static class In { int own() { return Within.id(); } Object self() { return new Object() { int deep() { return Within.id(); } }; } } }\n",
+  "app/dead/Shadowed.java": "package app.dead;\nclass Shadowed { int id() { return 1; } }\n",
   "app/dead/Signature.java": "package app.dead;\nclass Signature { }\n",
   "app/dead/Field.java": "package app.dead;\nclass Field { }\n",
   "app/dead/Alone.java": "package app.dead;\nclass Alone { Alone next; Alone copy() { return null; } }\n",
   "app/dead/Idle.java": "package app.dead;\nclass Idle { }\n",
-  "app/dead/Main.java": "package app.dead;\npublic class Main { private Field kept; public static void main(String[] args) { take(null); } static void take(Signature s) { } }\n",
+  "app/dead/Main.java": "package app.dead;\npublic class Main { private Field kept; public static void main(String[] args) { take(null); Called.run(); java.util.function.Supplier<Object> s = Built::new; } static void take(Signature s) { int n = Read.ONE; } static int hides(Main Shadowed) { return Shadowed.id(); } int id() { return 1; } }\n",
 };
 
 describeTypeUses("Java", FILES, { runs: javaFound, required: jdkRequired, name: "JDK" }, ({ from, edges, db, layer }) => {
@@ -140,7 +205,7 @@ describeTypeUses("Java", FILES, { runs: javaFound, required: jdkRequired, name: 
   });
 
   test("has an edge below a type outside the repo when javac alone knows what that type has", () => {
-    expect(from("app/below/Outside.java")).toEqual(layer === "type-based" ? [...uses("Closes.closes", "Row"), "Closes.Low -> app/below/Outside.java#Closes.Shelf", ...uses("inThread", "Row")].sort() : []);
+    expect(from("app/below/Outside.java")).toEqual(layer === "type-based" ? [...uses("Closes.closes", "Row"), "Closes.Low -> app/below/Outside.java#Closes", "Closes.Low -> app/below/Outside.java#Closes.Shelf", ...uses("inThread", "Row")].sort() : []);
   });
 
   test("has an edge for each way to write it, in the package, through each import and by its whole name", () => {
@@ -164,6 +229,23 @@ describeTypeUses("Java", FILES, { runs: javaFound, required: jdkRequired, name: 
     expect(db().query("SELECT count(*) AS n FROM edges WHERE kind = 'uses_type' AND dst_id IS NULL").get()).toEqual({ n: 0 });
   });
 
+  test("has an edge from what names it before a dot, also when its member is not resolved", () => {
+    const at = (user: string, ...types: string[]): string[] => types.map((type) => `${user} -> app/dots/${type.split(".")[0]}.java#${type}`);
+    const kit = ["method", "overload", "missing", "constant", "whole", "reference", "creation", "mark", "marked"].flatMap((user) => at(`Forms.${user}`, "Kit"));
+    // The reference to a constructor has the edge to its class where javac answers it, and there is one.
+    const constructor = at("Forms.constructor", "Kit");
+    expect(edges("app/dots/Forms.java", "references").filter((edge) => edge === constructor[0])).toEqual(layer === "type-based" ? constructor : []);
+    const expected = [...kit, ...(layer === "type-based" ? [] : constructor), ...at("Forms.inner", "Kit", "Kit.Part"), ...at("Forms.go", "Step"), ...at("Forms.Own", "Kit", "Kit.Part"), ...at("Forms", "Step"), ...at("Forms.Deep.Deeper.self", "Forms")];
+    expect(from("app/dots/Forms.java")).toEqual(expected.sort());
+  });
+
+  test("has none where a variable of the name is in scope", () => {
+    expect(from("app/dots/Variables.java").filter((edge) => edge.endsWith("#Kit") || edge.endsWith("#Step"))).toEqual(["Variables.type -> app/dots/Kit.java#Kit"]);
+    // `Holds` has a field `Tag`; what `lib.Missing` has, nothing tells.
+    const shown = (holder: string): string => `${holder}.shown -> app/dots/Around.java#${holder}.Mine`;
+    expect(from("app/dots/Around.java").filter((edge) => !edge.startsWith("Around -> "))).toEqual([shown("Around"), shown("Library")]);
+  });
+
   test("is read by a card and by impact, one step", () => {
     const card = lookupSymbol(db(), layer, "Fault", "app/rows/Fault.java").cards[0]!;
     const files = ["app/all/Use.java", "app/full/Use.java", "app/one/Use.java", "app/rows/Use.java"];
@@ -174,9 +256,9 @@ describeTypeUses("Java", FILES, { runs: javaFound, required: jdkRequired, name: 
     expect(answer.callers.map((c) => [c.qualifiedName, c.depth, c.typeUse])).toEqual(Array(4).fill(["Use.nested", 1, "Use.nested uses Row.Part as a type"]));
   });
 
-  test("a class named only in a signature or a field is not unused; one only it names is", () => {
+  test("a class named only in a signature, a field or before a dot is not unused; one only code inside it names is", () => {
     const unused = deadCode(db(), layer, { category: "unused", kind: "type", limit: 200 }).rows.filter((row) => row.path.startsWith("app/dead/")).map((row) => row.qualifiedName);
-    for (const name of ["Alone", "Idle"]) expect(unused).toContain(name);
-    for (const name of ["Signature", "Field"]) expect(unused).not.toContain(name);
+    for (const name of ["Alone", "Idle", "Within", "Shadowed"]) expect(unused).toContain(name);
+    for (const name of ["Signature", "Field", "Called", "Read", "Built"]) expect(unused).not.toContain(name);
   });
 });

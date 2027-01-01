@@ -12,8 +12,8 @@ use super::conditions::{
     modules_written_around, paths_of, places_of,
 };
 use super::{
-    Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, UNNAMED, field_text, is_module_scope, scope_of,
-    sole,
+    BLOCK, Binding, IMPL_ITEM, MOD_ITEM, RustFile, Space, UNNAMED, field_text, is_module_scope,
+    scope_of, sole,
 };
 use crate::contract::{
     ExtractedEdge, ExtractedExport, IMPLEMENTS, ModuleItem, RE_EXPORT, Seen, TYPE_USE, TypeItem,
@@ -24,9 +24,9 @@ use crate::tree16::{self, Source16, ancestors, named, start, start_line};
 /// The most `use` declarations a path is followed through in its file.
 const STEPS_MAX: usize = 8;
 /// The path of the file's own module.
-const OWN_MODULE: &str = "self";
+pub(super) const OWN_MODULE: &str = "self";
 /// The module around a module.
-const PARENT_MODULE: &str = "super";
+pub(super) const PARENT_MODULE: &str = "super";
 /// The names a path may start with that are no item's (paths.html#path-qualifiers).
 const KEYWORDS_OF_PATHS: [&str; 3] = ["crate", OWN_MODULE, PARENT_MODULE];
 /// The crates of the standard library.
@@ -44,7 +44,7 @@ pub(super) struct Used {
 }
 
 /// An identifier as it is looked up: `r#type` is `type` (identifiers.html#raw-identifiers).
-fn plain(name: &str) -> String {
+pub(super) fn plain(name: &str) -> String {
     name.strip_prefix("r#").unwrap_or(name).to_string()
 }
 
@@ -126,7 +126,7 @@ fn modules_around(node: Node<'_>, src: &Source16) -> Vec<String> {
 }
 
 /// The modules that may name the item or what the `use` brings in (visibility-and-privacy.html).
-fn seen_by(item: Node<'_>, src: &Source16) -> Seen {
+pub(super) fn seen_by(item: Node<'_>, src: &Source16) -> Seen {
     let written = named(item)
         .into_iter()
         .find(|c| c.kind() == "visibility_modifier");
@@ -238,7 +238,7 @@ impl<'t> RustFile<'_, 't> {
                 if is_local || self.generic_around(at, &name) {
                     return None;
                 }
-                let found = self.lookup_used(at, &name, space, past_open)?;
+                let found = self.lookup_given(at, &name, space, past_open)?;
                 let (Binding::Used(declaration), alone) = found else {
                     return None;
                 };
@@ -346,7 +346,7 @@ impl<'t> RustFile<'_, 't> {
         let scope = self
             .scopes
             .entry(holder.id())
-            .or_insert_with(|| scope_of(holder, src));
+            .or_insert_with(|| scope_of(holder, src, &self.macros));
         let called: BTreeSet<Option<String>> = scope.macros.iter().cloned().collect();
         if called.is_empty() {
             return;
@@ -369,7 +369,7 @@ impl<'t> RustFile<'_, 't> {
         let scope = self
             .scopes
             .entry(root.id())
-            .or_insert_with(|| scope_of(root, src));
+            .or_insert_with(|| scope_of(root, src, &self.macros));
         let entry = scope.open || !scope.named(MAIN, Space::Values).is_empty();
         let own = |name: &str, is: ModuleItem| ExtractedExport::Item {
             module: String::new(),
@@ -396,7 +396,7 @@ impl<'t> RustFile<'_, 't> {
         let scope = self
             .scopes
             .entry(holder.id())
-            .or_insert_with(|| scope_of(holder, src));
+            .or_insert_with(|| scope_of(holder, src, &self.macros));
         let names: BTreeSet<&String> = scope.values.keys().chain(scope.types.keys()).collect();
         let is_proof = |b: &Binding<'_>| !(scope.open && b.is_conditional(src));
         let held: Vec<_> = names
@@ -617,13 +617,13 @@ impl<'t> RustFile<'_, 't> {
         let is_use = node.kind() == "use_declaration";
         for holder in ancestors(node) {
             let is_module = is_module_scope(holder);
-            if holder.kind() != "block" && !is_module {
+            if holder.kind() != BLOCK && !is_module {
                 continue;
             }
             let scope = self
                 .scopes
                 .entry(holder.id())
-                .or_insert_with(|| scope_of(holder, src));
+                .or_insert_with(|| scope_of(holder, src, &self.macros));
             // What a `use` brings in is not what its own path starts from.
             let mut others = scope
                 .named(first, Space::Types)
@@ -631,7 +631,7 @@ impl<'t> RustFile<'_, 't> {
                 .filter(|b| !matches!(b, Binding::Used(d) if d.id() == node.id()));
             match (others.next().copied(), others.next()) {
                 (None, _) if scope.open && !is_use => return None,
-                (None, _) => {}
+                (None, _) => self.assumed_here.extend(&scope.standard),
                 (Some(found @ Binding::Used(declaration)), None)
                     if !found.may_be_missing(node, src) =>
                 {
@@ -661,31 +661,15 @@ impl<'t> RustFile<'_, 't> {
     /// The path of the module `node` is in, when a glob import there may give a name that no scope
     /// around `node` declares and nothing nearer may hold.
     pub(super) fn module_with_globs(&mut self, node: Node<'t>, name: &str) -> Option<String> {
-        let src = self.src;
-        for holder in ancestors(node) {
-            let is_module = is_module_scope(holder);
-            if holder.kind() != "block" && !is_module {
-                continue;
-            }
-            let scope = self
-                .scopes
-                .entry(holder.id())
-                .or_insert_with(|| scope_of(holder, src));
-            if !scope.named(name, Space::Types).is_empty() || (scope.open && !is_module) {
-                return None;
-            }
-            if is_module {
-                let is_local = ancestors(holder).any(|n| n.kind() == "block");
-                return (scope.glob && !is_local).then(|| {
-                    let around = modules_around(holder, src);
-                    iter::once(OWN_MODULE.to_string())
-                        .chain(around)
-                        .collect::<Vec<_>>()
-                        .join("::")
-                });
-            }
-        }
-        None
+        let holder = self.glob_holder(node, name, Space::Types)?;
+        let is_local = ancestors(holder).any(|n| n.kind() == BLOCK);
+        (!is_local).then(|| {
+            let around = modules_around(holder, self.src);
+            iter::once(OWN_MODULE.to_string())
+                .chain(around)
+                .collect::<Vec<_>>()
+                .join("::")
+        })
     }
 
     /// `followed` with what it says of the paths of an edition before 2018 written down.
@@ -747,7 +731,13 @@ impl<'t> RustFile<'_, 't> {
         }
         let src = self.src;
         let bindings = self.bindings(node, first, Space::Types, false);
-        let found = module_among(bindings, first, past_uses, src)?;
+        // A `use` under `pub` and a trait an implementation is of are proven by the names their
+        // scopes write alone.
+        let found = if bindings.is_empty() && past_uses && node.kind() != "use_declaration" {
+            self.given_by_glob(node, first, Space::Types)?.0
+        } else {
+            module_among(bindings, first, past_uses, src)?
+        };
         // In a build without the item, a crate may have the name of a path's first
         // (names/preludes.html#extern-prelude), whatever the scopes hold.
         if past_uses && found.may_be_missing(node, src) {
@@ -885,6 +875,7 @@ impl<'t> RustFile<'_, 't> {
     /// implements: a trait of the file by its row, any other by the module it is in.
     fn trait_of(&mut self, item: Node<'t>, of: usize) -> Option<ExtractedEdge> {
         debug_assert_eq!(item.kind(), IMPL_ITEM);
+        self.assumed_here.clear();
         // `impl !Send for T` implements nothing.
         if tree16::children(item).iter().any(|c| c.kind() == "!") {
             return None;
@@ -908,6 +899,7 @@ impl<'t> RustFile<'_, 't> {
         {
             return Some(ExtractedEdge {
                 target: Some(*self.node_of.get(&declared.id())?),
+                unless_included: self.rests_on(false),
                 ..edge
             });
         }
@@ -917,6 +909,7 @@ impl<'t> RustFile<'_, 't> {
             dst_name: name.clone(),
             hint: Some(path.join("::")).filter(|m| !m.is_empty()),
             key: Some(vec![name]),
+            unless_included: self.rests_on(false),
             ..edge
         })
     }

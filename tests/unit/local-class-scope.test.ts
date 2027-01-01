@@ -276,4 +276,46 @@ describe("Java: a local class is named only in the block around it", () => {
     const created = (name: string, line: number) => edgeAt("garden/Main.java", name, line)?.replace(" in garden/Main.java", "") ?? null;
     expect([6, 7, 8, 9, 15, 18, 19, 22, 25, 26].map((line) => created("X", line))).toEqual(["X@30", "X@7", "X@7", "X@7", "X@30", "X@18", "X@30", null, "X@24", null]);
   });
+
+  const MEMBERS = lines(
+    "package garden;", //                                                           1
+    "class Out extends far.Base {", //                                              2
+    "  static class M { }", //                                                      3
+    "  Object own() { return new M(); }", //                                        4
+    "  Object other() { return new N(); }", //                                      5: far.Base may have an N
+    "  static class In { Object up() { return new M(); } }", //                     6
+    "  static class Low extends far.Base { Object up() { return new M(); } }", //   7: far.Base may have an M
+    "  static class Near extends far.Base { static class M { } Object own() { return new M(); } }", // 8
+    "  static class Two extends In { static class M { } Object own() { return new M(); } }", // 9
+    "  static class Three extends Two { Object own() { return new M(); } }", //     10: the M of Two
+    "}", //                                                                         11
+    "class N { }", //                                                               12
+    "class Top { static class M { } }", //                                          13
+    "class Hides extends Top { static class M { } Object own() { return new M(); } }", // 14
+    "class Below extends Hides { Object own() { return new M(); } }", //            15
+    "class Keeps { private static class N { } }", //                                16
+    "class Under extends Keeps { Object own() { return new N(); } }", //            17: a private one is not inherited
+  );
+  const MADE: [number, string, string | null][] = [
+    [4, "M", "Out.M@3"],
+    [5, "N", null],
+    [6, "M", "Out.M@3"],
+    [7, "M", null],
+    [8, "M", "Out.Near.M@8"],
+    [9, "M", "Out.Two.M@9"],
+    [10, "M", "Out.Two.M@9"],
+    [14, "M", "Hides.M@14"],
+    [15, "M", "Hides.M@14"],
+    [17, "N", "N@12"],
+  ];
+
+  test("a member type is the one the class itself declares, whatever that class extends (JLS 8.5)", async () => {
+    const edgeAt = await edgesOf({ "garden/Out.java": MEMBERS });
+    expect(MADE.map(([line, name]) => [line, name, edgeAt("garden/Out.java", name, line)?.replace(" in garden/Out.java", "") ?? null])).toEqual(MADE);
+  });
+
+  jdkTest("javac makes no creation another class's", async () => {
+    const edgeAt = await edgesOf({ "garden/Out.java": MEMBERS }, "type-based");
+    for (const [line, name, made] of MADE) expect([null, made]).toContain(edgeAt("garden/Out.java", name, line)?.replace(" in garden/Out.java", "") ?? null);
+  });
 });

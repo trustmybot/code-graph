@@ -1177,7 +1177,7 @@ fn apply_layer(
         }
         if let Some(field_kind) = FIELD_EDGES.iter().copied().find(|k| *k == kind) {
             let access = accessed(index, edge);
-            if let Some(access) = access.filter(|a| a.methods.is_empty()) {
+            if let Some(access) = access.filter(|a| a.methods.is_empty() && !a.outside) {
                 // The tool's answer decides an access it answered: each field it reaches, and each
                 // accessor it runs instead, as a call.
                 for dst in &access.fields {
@@ -1203,14 +1203,33 @@ fn apply_layer(
                     .iter()
                     .flat_map(|a| a.methods.iter().map(|dst| *dst as u64))
                     .collect();
-                let (methods, provenance) = if typed.is_empty() {
+                let (mut methods, provenance): (Vec<u64>, _) = if typed.is_empty() {
                     let named = resolver.method_read(file, edge);
                     (named.into_iter().collect(), NAME_BASED)
                 } else {
                     (typed, TYPE_BASED)
                 };
+                // A read of an accessor runs it, and gives no method.
+                methods.retain(|dst| resolver.is_plain_method(*dst));
+                // Like a member read elsewhere, one that may mean a method of the repo is told with its
+                // name alone.
+                if methods.is_empty()
+                    && !access.is_some_and(|a| a.outside)
+                    && resolver.may_read_method(file, edge)
+                    && unproven_reads.insert((*symbol_index, &pending[index].2.dst_name))
+                {
+                    written += 1;
+                    write::write_edge(
+                        db,
+                        layer,
+                        &EdgeRow {
+                            kind: VALUE_REFERENCE.to_string(),
+                            ..edge_row(*symbol_index, edge)
+                        },
+                    )?;
+                }
                 for dst in methods {
-                    if !resolver.is_plain_method(dst) || !value_reads.insert((*symbol_index, dst)) {
+                    if !value_reads.insert((*symbol_index, dst)) {
                         continue;
                     }
                     written += 1;
@@ -1387,6 +1406,10 @@ fn apply_layer(
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
+                // `Row::new` has the edge of the constructor's reference to `Row` where a tool gives it.
+                && !(kind == TYPE_USE
+                    && edge.hint.as_deref() == Some(CONSTRUCTOR_REFERENCE)
+                    && value_reads.contains(&(*symbol_index, proof.dst)))
                 && (kind != TYPE_USE || type_uses.insert((*symbol_index, proof.dst)))
             {
                 // These two use nothing, so they are no references of the layer's count.
