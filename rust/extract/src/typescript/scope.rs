@@ -216,15 +216,20 @@ pub fn binding<'t>(node: Node<'t>, name: &str, src: &Source16) -> Option<(Local,
 
 /// The class a `this` inside it is an instance of (`thisClass`).
 pub fn this_class(node: Node<'_>) -> Option<Node<'_>> {
+    this_body(node)?
+        .parent()
+        .filter(|c| CLASS_DECLARATIONS.contains(&c.kind()))
+}
+
+/// The body of the class, a class expression too, that a `this` is an instance of.
+pub fn this_body(node: Node<'_>) -> Option<Node<'_>> {
     for at in ancestors(node) {
         let kind = at.kind();
         if kind == "arrow_function" {
             continue;
         }
         if kind == "class_body" {
-            return at
-                .parent()
-                .filter(|c| CLASS_DECLARATIONS.contains(&c.kind()));
+            return Some(at);
         }
         let method =
             kind == "method_definition" && at.parent().is_some_and(|p| p.kind() == "class_body");
@@ -718,6 +723,11 @@ impl<'t, 's> ReceiverTypes<'t, 's> {
         (local_binding(ctor, &name, self.src) != Some(Local::Value)
             || !self.loaded.modules.is_empty() && loaded())
         .then_some(ctor)
+    }
+
+    /// The type a declarator or a parameter is written with.
+    pub fn annotated(&self, decl: Node<'t>) -> Receiver {
+        self.sole_type(&[decl])
     }
 
     /// The one type every declaration names, or `Unknown` (`soleType`).

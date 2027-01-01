@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
     BY_GLOB, ExternalLookup, ExtractedEdge, ExtractedExport, GO_IMPORT, GO_PACKAGE, IMPLEMENTS,
-    JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, RE_EXPORT, READS_FILE, RUNS, TYPE_USE,
-    TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
+    JavaFacts, JavaUse, LOADED, LOADED_VARIABLE, Meaning, ON_TYPE, RE_EXPORT, READS_FILE, RUNS,
+    TYPE_USE, TYPE_USE_OF_VALUE, UNKNOWN_PATH, WHOLE_EXPORT, WHOLE_MODULE, WHOLE_READ, labels,
 };
 use code_graph_extract::settings::keys::setting_name;
 use serde::{Deserialize, Serialize};
@@ -133,6 +133,9 @@ pub struct Candidate {
     /// 1 on the getter of an accessor that has a setter too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// 1 on a TypeScript or JavaScript field of the type itself and not of its objects.
+    #[serde(default, rename = "onType", skip_serializing_if = "Option::is_none")]
+    pub on_type: Option<u32>,
     /// What a name written in another Java file asks of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub java: Option<Box<JavaFacts>>,
@@ -1598,6 +1601,9 @@ impl Resolver {
                 .and_then(|id| self.candidate(id));
             return Ok(of.and_then(|of| self.own_field(of, name)));
         }
+        if builtins::is_script(from) {
+            return Ok(self.script_field(from, edge));
+        }
         if let Some(held) = self.receiver(from, edge)? {
             // What a module holds under a name is no field, whatever class shares the module's name.
             let cls = self.held_class(&held);
@@ -1627,6 +1633,59 @@ impl Resolver {
             ..edge.clone()
         };
         self.type_target(from, &of_type)
+    }
+
+    /// The field a TypeScript or JavaScript access reaches: the one the type of its object, or for
+    /// `on_type` the type itself, declares under that name, or the nearest type it extends does. A
+    /// method of the name, a parent that is not known, or two fields leave it unproven.
+    fn script_field(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
+        let on_type = (edge.bound.as_deref() == Some(ON_TYPE)).then_some(1);
+        let mut names = edge.hint.as_deref()?.split('.');
+        let mut types = self.types_named(from, names.next()?, Some(edge.line));
+        for name in names {
+            types = types
+                .iter()
+                .flat_map(|t| self.held_in(t, name, labels::TYPE))
+                .collect();
+        }
+        let name = edge.dst_name.as_str();
+        let mut seen = HashSet::new();
+        let mut found = None;
+        let mut ahead = vec![types];
+        while let Some(types) = ahead.pop() {
+            if types.is_empty() || types.iter().any(|t| !self.own_methods(t, name).is_empty()) {
+                return None;
+            }
+            let held = |t: &&Candidate| self.held_in(t, name, labels::FIELD);
+            let own: Vec<u64> = types
+                .iter()
+                .flat_map(held)
+                .filter(|c| c.on_type == on_type)
+                .map(|c| c.id)
+                .collect();
+            match own[..] {
+                [] => {}
+                [one] if found.is_none_or(|f| f == one) => {
+                    found = Some(one);
+                    continue;
+                }
+                _ => return None,
+            }
+            for t in types {
+                if seen.insert(t.id) {
+                    let bases = t.bases.iter().flatten();
+                    ahead.extend(bases.map(|base| self.types_named(&t.path, base, t.line)));
+                }
+            }
+        }
+        found
+    }
+
+    /// The symbols of a kind `holder` itself holds under `name`: its fields, or the namespaces written in it.
+    fn held_in(&self, holder: &Candidate, name: &str, kind: &str) -> Vec<&Candidate> {
+        self.named(&format!("{}.{name}", holder.qualified_name))
+            .filter(|c| c.kind == kind && c.parent == Some(holder.id))
+            .collect()
     }
 
     /// The method an attribute of a Python object read with no call gives, `self.handler`, on the
@@ -2434,6 +2493,7 @@ mod tests {
             fields: None,
             data: None,
             getter: None,
+            on_type: None,
             java: None,
         }
     }

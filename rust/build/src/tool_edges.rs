@@ -494,6 +494,7 @@ fn make_nodes(
             fields: None,
             data: None,
             getter: None,
+            on_type: None,
             sql_params: None,
             java: None,
         });
@@ -927,15 +928,16 @@ pub(crate) fn tool_edges(
                 // and so is `Outer.Inner`, written as a field's read is, when it names a type. Python's
                 // tools answer for the methods read alone, and leave the rest to it. go/types names no
                 // field in a file it does not check, and rust-analyzer none in a file it does not load
-                // nor in code it finds an error in.
+                // nor in code it finds an error in. Only Java's tool is asked for a use of a type.
                 let named = if kind == TYPE_USE {
                     &answer.accessors
                 } else {
                     &answer.fields
                 };
-                let by_name = ["java", "python", "go", "rust"]
-                    .iter()
-                    .any(|l| langs.contains(l));
+                let by_name = kind == TYPE_USE
+                    || ["java", "python", "go", "rust"]
+                        .iter()
+                        .any(|l| langs.contains(l));
                 if named.is_empty() && answer.methods.is_empty() && by_name {
                     continue;
                 }

@@ -23,6 +23,9 @@ pub const LOADED: &str = "loaded";
 /// The same, of a name a variable of the file itself holds, `local`: when the module gives no
 /// definition of the repo, the name is that variable.
 pub const LOADED_VARIABLE: &str = "loaded-variable";
+/// The `bound` of an access of a field on a class or a namespace itself, `Cart.count`, in TypeScript
+/// and JavaScript: `hint` names it, and its members are its `on_type` ones.
+pub const ON_TYPE: &str = "type";
 /// The hint of an `imports` edge whose module's path cannot be known from the file, and of a `runs` edge
 /// whose process gets arguments that cannot; its `dst_name` is the text of the path or the arguments. No package name or relative path is spelled so.
 pub const UNKNOWN_PATH: &str = "<unknown path>";
@@ -154,6 +157,10 @@ pub struct ExtractedSymbol {
     /// 1 on the getter of an accessor that has a setter too (`getter`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
+    /// 1 on a TypeScript or JavaScript field of the type itself and not of its objects: a `static`
+    /// one, or a namespace's variable (`onType`).
+    #[serde(rename = "onType", skip_serializing_if = "Option::is_none")]
+    pub on_type: Option<u32>,
     /// The parameters a function hands unchanged to a database call as its SQL (`sqlParams`).
     #[serde(rename = "sqlParams", skip_serializing_if = "Option::is_none")]
     pub sql_params: Option<Vec<ArgumentPlace>>,

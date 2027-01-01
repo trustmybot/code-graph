@@ -48,7 +48,8 @@ import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import type TS from "typescript5";
 import { COMPILER_HOLDS, loadCompiler } from "./load.ts";
-import type { BuiltWith, FoundCopy, LanguageTool, ToolAnswer, ToolCall, ToolInput, ToolNode, ToolRelease, UnresolvedReason } from "../contract.ts";
+import { type AccessName, fieldsAt, fieldsByName, isAccessName } from "./accesses.ts";
+import type { AccessAnswer, BuiltWith, FoundCopy, LanguageTool, ToolAnswer, ToolCall, ToolInput, ToolNode, ToolRelease, UnresolvedReason } from "../contract.ts";
 import { clip, oneLine } from "../kit.ts";
 import { npmRelease } from "../npm.ts";
 import { calleeOf, type CommitFiles, isBodilessMethod, isCallNode, originalNames, type TypeScriptModule } from "./compiler.ts";
@@ -164,8 +165,8 @@ type Question = { keys: string[]; ask: (checker: TS.TypeChecker) => ToolAnswer }
 /**
  * What a file asks of the checker of its program: a question per call, in the order they are
  * written; its call sites by the same keys, the calls the may edge rules read (rules/), none for a
- * shared key; and its members read by name, `r.x` or `r["x"]`, by the same keys, which are no sites
- * of a call.
+ * shared key; its members read by name, `r.x` or `r["x"]`, by the same keys, which are no sites
+ * of a call; and, by the same keys, the names its accesses of a field are asked at.
  */
 type FileCalls = {
   checker: TS.TypeChecker;
@@ -173,18 +174,22 @@ type FileCalls = {
   shared: Set<string>;
   sites: Map<string, CallSite["node"]>;
   members: Map<string, TS.Identifier | TS.PrivateIdentifier | TS.StringLiteralLike>;
+  names: Map<string, AccessName>;
 };
 
 /** The compiler's answers for the graph's calls and members read as a value, one each, in order. */
-function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInput, note: (text: string) => void, readFrom: (places: readonly string[]) => void): ToolAnswer[] {
+function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInput, note: (text: string) => void, readFrom: (places: readonly string[]) => void, accessed?: (answers: readonly AccessAnswer[]) => void): ToolAnswer[] {
   const root = path.resolve(repoDir);
   // The programs read the source files and the settings files of the commit, the default library of
   // code-graph's copy, and the installed packages of the working tree. Each file with calls is answered
   // in the program of the project that owns it (projects.ts).
   const texts = new Map<string, string>([...input.configs, ...input.files]);
   const files: CommitFiles = { texts, installed: true, library, read: input.read, lookedIn: (dir) => readFrom([dir]) };
-  const owned = new Set(input.calls.map((call) => call.path));
+  const called = new Set(input.calls.map((call) => call.path));
+  const owned = new Set([...called, ...(input.accesses ?? []).map((access) => access.path)]);
   const failures = new Failures();
+  const accessKeys = new Map<string, Set<string>>();
+  for (const { path: file, pos, name } of input.accesses ?? []) accessKeys.set(file, (accessKeys.get(file) ?? new Set()).add(placeKey(pos, name)));
   const projects = projectsOf(ts, root, files, owned, failures);
   // What is read of the programs there are now, and forgotten with them (startOver).
   const read = new Map<string, FileCalls | null>();
@@ -510,7 +515,8 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     const sf = program?.getSourceFile(path.join(root, file));
     if (program === undefined || sf === undefined) return null;
     const original = originalNames(ts, sf);
-    const out: FileCalls = { checker: program.getTypeChecker(), questions: [], shared: new Set(), sites: new Map(), members: new Map() };
+    const out: FileCalls = { checker: program.getTypeChecker(), questions: [], shared: new Set(), sites: new Map(), members: new Map(), names: new Map() };
+    const asked = accessKeys.get(file);
     const take = (keys: ReadonlySet<string>, node: CallSite["node"], ask: Question["ask"]): void => {
       const fresh = [...keys].filter((key) => !out.sites.has(key));
       for (const key of keys) if (out.sites.has(key)) out.shared.add(key);
@@ -545,6 +551,10 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
       }
       const member = ts.isPropertyAccessExpression(node) ? node.name : ts.isElementAccessExpression(node) ? stringKeyOf(node) : null;
       if (member !== null) out.members.set(placeKey(member.getStart(sf), member.text), member);
+      if (asked !== undefined && isAccessName(ts, node)) {
+        const key = placeKey(node.getStart(sf), node.text);
+        if (asked.has(key)) out.names.set(key, node);
+      }
       const children: TS.Node[] = [];
       ts.forEachChild(node, (child) => {
         children.push(child);
@@ -664,7 +674,7 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
         seen.add(file.fileName);
         found.push({ file, checker });
       };
-      for (const file of owned) {
+      for (const file of called) {
         const program = programOf(file);
         if (program !== undefined) take(program.getSourceFile(path.join(root, file)), program.getTypeChecker());
       }
@@ -785,6 +795,26 @@ function answerCalls({ ts, library }: Compiler, repoDir: string, input: ToolInpu
     },
   };
   const answered = withMayEdgeRules(mayEdgeRules(), rules, reasoned, sites);
+  // The accesses of a field come last, so that none changes a call's answer. One the compiler fails at reaches no field.
+  const fields = fieldsByName(input.fields ?? []);
+  accessed?.(
+    (input.accesses ?? []).map((access): AccessAnswer => {
+      const key = keyOf(access);
+      const none = { fields: [], accessors: [] };
+      if (!failures.asksAccesses() || failures.errorAt(access.path, projects.configOf(access.path)) !== undefined) return none;
+      answering(access.path);
+      const calls = callsIn(access.path);
+      const name = calls?.names.get(key);
+      if (calls === null || name === undefined) return none;
+      try {
+        return { ...none, fields: fieldsAt(ts, calls.checker, name, access.read === true, fields, (sf) => rel(sf.fileName)) };
+      } catch (error) {
+        failures.accessFailed(`\`${access.name}\` at ${access.path}:${lineAt(access)}`, error);
+        startOver(error);
+        return none;
+      }
+    }),
+  );
   answering(null);
   const failed = failures.note(lost, lineAt);
   if (failed !== null) note(failed);
@@ -968,7 +998,7 @@ export const typescriptCompiler: LanguageTool = {
   open(repoDir: string, found: FoundCopy) {
     const compiler = compilerAt(found.path);
     if ("unavailable" in compiler) return compiler;
-    return { answer: (input: ToolInput, note: (text: string) => void, readFrom: (places: readonly string[]) => void) => answerCalls(compiler, repoDir, input, note, readFrom) };
+    return { answer: (input: ToolInput, note: (text: string) => void, readFrom: (places: readonly string[]) => void, _made?: unknown, accessed?: (answers: readonly AccessAnswer[]) => void) => answerCalls(compiler, repoDir, input, note, readFrom, accessed) };
   },
   // The find order gives the compiler's copy and its version; the installed packages are
   // those of each installed packages' folder the compiler looked in.

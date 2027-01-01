@@ -4,13 +4,13 @@
 // on Bun and talks to it in lines of JSON, one value a line:
 // - it writes the request: the compiler's folder (`compiler`), the repo's folder (`repoDir`, where
 //   the repo's installed packages are read), the files and settings files of ToolInput as pairs of
-//   path and text, and the graph's nodes and calls;
+//   path and text, and the graph's nodes, calls, fields and accesses of a field;
 // - each file of the commit the compiler asks for besides them, the script asks for by `{"read": path}`
 //   and is answered `{"text": text}`, or `{}` when the commit has no such file;
 // - the script says which file's calls it goes on to answer by `{"answering": path}`, null for none, so
 //   that a process that dies is known to have died on that file;
-// - the script's last line is its answer: `{ answers, notes, readFrom }` as tool.ts answers in the
-//   build, `{ unavailable }` when the compiler cannot run, or `{ error }`, the message tool.ts throws.
+// - the script's last line is its answer: `{ answers, notes, readFrom, accesses }` as tool.ts answers in the
+//   build, `accesses` the fields of each access by index, `{ unavailable }` when the compiler cannot run, or `{ error }`, the message tool.ts throws.
 // Every line the script writes starts with a mark the adapter makes up for the run and gives as the
 // script's argument. Anything else that reaches standard output, from the compiler, a setting of
 // the repo's config that makes it print, or the runtime, has no mark and is no answer.
@@ -19,7 +19,7 @@ import { readSync, writeSync } from "node:fs";
 import * as nodeModule from "node:module";
 import { Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import type { ToolAnswer, ToolCall, ToolNode } from "../contract.ts";
+import type { ToolAnswer, ToolCall, ToolField, ToolNode } from "../contract.ts";
 
 /** The request Rust's adapter writes. */
 type Request = {
@@ -29,10 +29,12 @@ type Request = {
   configs: [string, string][];
   nodes: ToolNode[];
   calls: ToolCall[];
+  fields: ToolField[];
+  accesses: ToolCall[];
 };
 
 /** The script's last line. */
-type Reply = { answers: ToolAnswer[]; notes: string[]; readFrom: string[] } | { unavailable: string } | { error: string };
+type Reply = { answers: ToolAnswer[]; notes: string[]; readFrom: string[]; accesses: (readonly number[])[] } | { unavailable: string } | { error: string };
 
 const STDIN = 0;
 const STDOUT = 1;
@@ -130,6 +132,7 @@ async function answer(request: Request): Promise<Reply> {
   if ("unavailable" in opened) return { unavailable: opened.unavailable };
   const notes: string[] = [];
   const readFrom: string[] = [];
+  const accesses: (readonly number[])[] = [];
   try {
     const answered = await opened.answer(
       {
@@ -138,13 +141,19 @@ async function answer(request: Request): Promise<Reply> {
         read: readOfCommit,
         nodes: request.nodes,
         calls: request.calls,
+        fields: request.fields,
+        accesses: request.accesses,
         answering: (path) => writeLine({ answering: path }),
       },
       (text) => notes.push(Buffer.from(text, "utf8").toString("utf8")),
       (places) => readFrom.push(...places),
+      undefined,
+      (given) => {
+        for (const { fields } of given) accesses.push(fields);
+      },
     );
     if ("unavailable" in answered) return { unavailable: answered.unavailable };
-    return { answers: answered, notes, readFrom };
+    return { answers: answered, notes, readFrom, accesses };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   }

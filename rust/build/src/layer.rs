@@ -90,6 +90,8 @@ pub(crate) struct Symbol {
     pub(crate) fields: Option<Vec<String>>,
     pub(crate) data: Option<Vec<String>>,
     pub(crate) getter: Option<u32>,
+    #[serde(rename = "onType")]
+    pub(crate) on_type: Option<u32>,
     #[serde(rename = "sqlParams")]
     pub(crate) sql_params: Option<Vec<ArgumentPlace>>,
     pub(crate) java: Option<Box<JavaFacts>>,
@@ -348,6 +350,7 @@ fn candidate_of(
         fields: s.fields.clone(),
         data: s.data.clone(),
         getter: s.getter,
+        on_type: s.on_type,
         java: s.java.clone(),
     })
 }

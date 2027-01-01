@@ -551,6 +551,7 @@ mod tests {
                     fields: None,
                     data: None,
                     getter: None,
+                    on_type: None,
                     java: None,
                 });
             }

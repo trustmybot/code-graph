@@ -9,6 +9,7 @@
 //! is started again without that file's calls, MAX_RETRIES times at most. A Node too old for
 //! the script is passed over for Bun, and named when there is none. A runtime that does not start, a process that ends before it answers and one that runs past its time are each
 //! the adapter's failure, worded as the other adapters word theirs.
+use std::collections::HashSet;
 use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::Stdio;
@@ -19,9 +20,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::contract::{
-    Answered, BuiltWith, FoundCopy, LanguageTool, LibraryCopy, MayEdgeGroup, Opened, OpenedTool,
-    ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCopy, ToolInput, ToolRelease, ToolSink,
-    UnresolvedReason,
+    AccessAnswer, Answered, BuiltWith, FoundCopy, LanguageTool, LibraryCopy, MayEdgeGroup, Opened,
+    OpenedTool, ReleaseArchive, ReleaseAsset, ToolAnswer, ToolCall, ToolCopy, ToolInput,
+    ToolRelease, ToolSink, UnresolvedReason,
 };
 use crate::environment::ProcessEnv;
 use crate::kit::{CopyPlaces, PATH_DELIMITER, join, on_path};
@@ -127,6 +128,7 @@ enum Reply {
         answers: Vec<ToolAnswer>,
         notes: Vec<String>,
         read_from: Vec<String>,
+        accesses: Vec<Vec<usize>>,
     },
     Unavailable(String),
     /// The runtime cannot run the script, and why; another may.
@@ -206,6 +208,12 @@ fn reply_of(value: &Value) -> Result<Reply, String> {
         answers: answers.iter().map(answer_of).collect::<Result<_, _>>()?,
         notes: strings_of(object.get("notes"))?,
         read_from: strings_of(object.get("readFrom"))?,
+        accesses: match object.get("accesses") {
+            None => Vec::new(),
+            Some(given) => {
+                serde_json::from_value(given.clone()).map_err(|error| error.to_string())?
+            }
+        },
     })
 }
 
@@ -235,8 +243,8 @@ fn failed(why: &str) -> String {
 
 impl OpenedTypeScript {
     /// The request's line: the compiler's folder and the repo's, absolute as the process starts in
-    /// another folder, the repo's files and settings files, and the graph's nodes and calls but those
-    /// of the files left out.
+    /// another folder, the repo's files and settings files, and the graph's nodes, its fields, and its
+    /// calls and accesses but those of the files left out.
     fn request(&self, input: &ToolInput, left_out: &[(String, String)]) -> String {
         let calls: Vec<_> = input
             .calls
@@ -250,6 +258,8 @@ impl OpenedTypeScript {
             "configs": input.configs,
             "nodes": input.nodes,
             "calls": calls,
+            "fields": input.fields.as_deref().unwrap_or_default(),
+            "accesses": asked_accesses(input, left_out).map(|(_, access)| access).collect::<Vec<_>>(),
         })
         .to_string()
     }
@@ -386,6 +396,20 @@ fn is_left_out(left_out: &[(String, String)], path: &str) -> bool {
     left_out.iter().any(|(file, _)| file == path)
 }
 
+/// The accesses of a field the process is asked about, each with its place in the input: those of a
+/// name some field has, in a file that is not left out. No other can reach a field.
+fn asked_accesses<'a>(
+    input: &'a ToolInput,
+    left_out: &[(String, String)],
+) -> impl Iterator<Item = (usize, &'a ToolCall)> {
+    let fields = input.fields.as_deref().unwrap_or_default();
+    let names: HashSet<&str> = fields.iter().map(|field| field.name.as_str()).collect();
+    let accesses = input.accesses.as_deref().unwrap_or_default();
+    accesses.iter().enumerate().filter(move |(_, access)| {
+        names.contains(access.name.as_str()) && !is_left_out(left_out, &access.path)
+    })
+}
+
 /// The answers of a run for every call of the input: each of a file left out is unresolved, the tool
 /// having failed at it.
 fn with_left_out(
@@ -436,11 +460,12 @@ impl OpenedTool for OpenedTypeScript {
                 answers,
                 notes,
                 read_from,
+                accesses,
             } => {
                 for (file, why) in &left_out {
                     let why = cut(why, NOTE_ERROR_CHARS);
                     sink.note(&format!(
-                        "it failed while it answered about {file}, so the calls and member reads of that file are stored unresolved ({why})"
+                        "it failed while it answered about {file}, so the calls and member reads of that file are stored unresolved and no read or write of a field links in it ({why})"
                     ));
                 }
                 for note in &notes {
@@ -449,6 +474,12 @@ impl OpenedTool for OpenedTypeScript {
                 if !read_from.is_empty() {
                     sink.read_from(&read_from);
                 }
+                let count = input.accesses.as_ref().map_or(0, Vec::len);
+                let mut given = vec![AccessAnswer::default(); count];
+                for ((i, _), fields) in asked_accesses(input, &left_out).zip(accesses) {
+                    given[i].fields = fields;
+                }
+                sink.accessed(given);
                 Ok(Answered::Answers(with_left_out(input, &left_out, answers)))
             }
             Reply::Unavailable(why) | Reply::RuntimeTooOld(why) => Ok(Answered::Unavailable(why)),
@@ -987,7 +1018,7 @@ mod tests {
         assert_eq!(
             notes,
             vec![
-                "it failed while it answered about b.ts, so the calls and member reads of that file are stored unresolved (the TypeScript compiler's process failed: it ended with exit status: 3 before it answered (out of memory))"
+                "it failed while it answered about b.ts, so the calls and member reads of that file are stored unresolved and no read or write of a field links in it (the TypeScript compiler's process failed: it ended with exit status: 3 before it answered (out of memory))"
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

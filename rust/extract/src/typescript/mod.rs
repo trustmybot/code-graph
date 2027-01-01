@@ -5,6 +5,7 @@
 //! of repair.ts.
 mod data_members;
 mod exports;
+mod field_uses;
 mod files;
 mod function_values;
 pub mod globals;
@@ -40,6 +41,7 @@ use crate::tree16::{
     end_point, normalized_hash, signature_of, start, start_point,
 };
 use data_members::{DataMembers, interface_bases};
+use field_uses::{FieldUse, NamespaceFields, may_use_field};
 use files::FilesUsed;
 use function_values::FunctionValues;
 use load::{Loads, Taken, UNKNOWN_TEXT_MAX};
@@ -1514,6 +1516,11 @@ struct Walk<'t, 's> {
     classes: HashMap<String, Node<'t>>,
     /// The functions and classes met as values so far, joined at the end (`write_function_values`).
     function_values: FunctionValues<'t>,
+    /// The accesses of a field met so far, looked up once every symbol is made (`write_field_uses`).
+    field_uses: Vec<FieldUse<'t>>,
+    namespace_fields: NamespaceFields,
+    /// Whether the file declares a namespace, whose variables a bare name may read.
+    has_namespace: bool,
 }
 
 impl<'t> Walk<'t, '_> {
@@ -2028,6 +2035,12 @@ impl<'t> Walk<'t, '_> {
                 heritage: in_heritage(node) && (at.written_type.is_some() || at.cls.is_some()),
             });
         }
+        if may_use_field(t) && (self.has_namespace || !t.contains("identifier")) {
+            self.field_uses.push(FieldUse {
+                scope: at.scope,
+                at: node,
+            });
+        }
         if t == "jsx_attribute" {
             for used in selectors::selector_uses(src, node) {
                 self.push_once(ExtractedEdge {
@@ -2081,8 +2094,10 @@ impl<'t> Walk<'t, '_> {
                     .map_or_else(|| n.clone(), |c| format!("{c}.{n}"));
                 let key = format!("field\u{0}{}", start(f));
                 let row = self.definition(f, labels::FIELD, qualified, at.container, Some(key));
+                let symbol = self.out.symbol_mut(row);
+                symbol.on_type = is_static(f).then_some(1);
                 if at.cls.is_none() {
-                    self.out.symbol_mut(row).reach = Some("member".to_string());
+                    symbol.reach = Some("member".to_string());
                 }
             }
         } else if t == "interface_declaration" {
@@ -2100,6 +2115,10 @@ impl<'t> Walk<'t, '_> {
                 inner.container = row;
                 inner.written_type = Some(row);
             }
+        } else if t == "property_signature" {
+            self.property_field(node, at.container);
+        } else if t == "internal_module" || t == "module" {
+            self.namespace(node);
         } else if METHOD_SIGNATURES.contains(&t) {
             if let Some((owner, method, key)) = bodiless_method(src, node) {
                 let row = self.definition(
@@ -3039,6 +3058,9 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         rows_named: 0,
         classes: classes_by_place(&text, root),
         function_values: FunctionValues::default(),
+        field_uses: Vec::new(),
+        namespace_fields: NamespaceFields::default(),
+        has_namespace: !descendants_of_type(root, &["internal_module", "module"]).is_empty(),
     };
     let top = Around {
         scope: 0,
@@ -3049,6 +3071,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     };
     walk.visit(root, &top);
     walk.write_type_uses(root);
+    walk.write_field_uses();
     walk.keep_sql_params(root);
     let own_exports = exports::own_exports(&text, root, rel_path, &walk.bindings, &walk.loads);
     let in_place = own_exports.iter().filter_map(|(_, own)| match own {
