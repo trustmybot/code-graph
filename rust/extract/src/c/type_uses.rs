@@ -957,7 +957,7 @@ impl<'t> Reader<'t, '_> {
                             && p.child_by_field_name("name").is_none()
                     }),
                     bases,
-                    open: dependent || calls_macro(body, &own, self.src),
+                    open: dependent || self.cpp && calls_macro(body, &own, self.src),
                 };
                 self.keep(node, &around, &own, is, facts);
             }

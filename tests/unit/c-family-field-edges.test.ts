@@ -256,6 +256,8 @@ struct Derived : Base {
   int g() { return this->open; } // site:this-enumerator
   int h() { return Base::open; } // site:past-enumerator
 };
+Base apart;
+int* at_file_level = &apart.size; // site:file-level
 int through(Derived* p, Base* b) {
   take(p->open); // site:arrow-enumerator
   return b->size; // site:arrow-base
@@ -446,6 +448,7 @@ const NESTING_EDGES: Record<string, string[]> = {
   "qualified-method": [],
   "this-enumerator": [],
   "past-enumerator": ["Derived.h reads Base.open"],
+  "file-level": ["at_file_level reads Base.size"],
   "arrow-enumerator": [],
   "arrow-base": ["through reads Base.size"],
 };

@@ -276,11 +276,11 @@ impl<'t> Reader<'t, '_> {
         };
         let (scope, is_class_known) = self.scope(one, shared)?;
         let is_own = matches!(value.object, CObject::This | CObject::Bare { .. });
-        let is_known = |around: Rc<Around>| around.is_known;
+        let is_unknown = |around: Rc<Around>| !around.is_known;
         if is_own
             && (one.in_local_class
                 || !is_class_known
-                || !self.around(one, shared).is_some_and(is_known))
+                || self.around(one, shared).is_some_and(is_unknown))
         {
             return None;
         }
@@ -805,22 +805,38 @@ pub(super) fn misread_from(body: Node<'_>) -> Option<usize> {
 }
 
 /// The names a member `m` of the class `own` may declare by what the parser could not read: each name
-/// in an error, and in a macro called among the members. A macro such as one that forbids copies says
+/// an error declares, and each in a macro called among the members. A macro such as one that forbids copies says
 /// nothing of a base's field, so a name it makes of none written there is not seen.
 pub(super) fn unread_names(m: Node<'_>, own: &str, src: &Source16) -> Vec<String> {
     const WORDS: &[&str] = &["identifier", "field_identifier", "type_identifier"];
     let words = |n: Node<'_>| {
-        let all = descendants_of_type(n, WORDS).into_iter();
+        let own = Some(n).filter(|n| WORDS.contains(&n.kind()));
+        let all = own.into_iter().chain(descendants_of_type(n, WORDS));
         all.map(|w| src.text(w)).collect::<Vec<_>>()
     };
-    if is_macro_call(m, own, src) {
-        return words(m);
+    if is_macro_call(m, own, src) && !m.is_error() {
+        // `M(a) { … }` is code after the macro, which declares no member.
+        let parts = named(m).into_iter();
+        return parts
+            .filter(|n| n.kind() != "compound_statement")
+            .flat_map(words)
+            .collect();
     }
     if m.kind() == "using_declaration" && names_enumerators(m) {
         return vec![ANY_NAME.to_string()];
     }
+    // An error may take in the code of whole functions, which declares no member.
+    let is_declarator =
+        |n: &Node<'_>| WORDS.contains(&n.kind()) || n.kind().ends_with("_declarator");
     let errors = named(m).into_iter().filter(Node::is_error);
-    errors.flat_map(words).collect()
+    Some(m)
+        .filter(Node::is_error)
+        .into_iter()
+        .chain(errors)
+        .flat_map(named)
+        .filter(is_declarator)
+        .flat_map(words)
+        .collect()
 }
 
 /// Whether a macro is called among the members `body` of the class `own` holds, those of a conditional
