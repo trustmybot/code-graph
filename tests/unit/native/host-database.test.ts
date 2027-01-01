@@ -17,8 +17,16 @@ setDefaultTimeout(60_000);
 
 /** Each runtime with the code that gives its SQLite library's class as `Sqlite`. */
 const RUNTIMES = [
-  { runtime: "node", library: 'const { DatabaseSync: Sqlite } = await import("node:sqlite");' },
-  { runtime: "bun", library: 'const { Database: Sqlite } = await import("bun:sqlite");' },
+  {
+    runtime: "node",
+    library:
+      'const { DatabaseSync: Sqlite } = await import("node:sqlite");',
+  },
+  {
+    runtime: "bun",
+    library:
+      'const { Database: Sqlite } = await import("bun:sqlite");',
+  },
 ];
 
 const exporting = (name: string): string => `export function ${name}(): number {\n  return 1;\n}\n`;

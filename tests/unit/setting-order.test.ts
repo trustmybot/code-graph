@@ -93,7 +93,8 @@ test("find ranks the code symbol before a setting of the same name", async () =>
   const typeTest = await withView((db, layer) => find(db, layer, "test", 20));
   expect(typeTest.find((hit) => hit.kind === "symbol")).toMatchObject({ qualifiedName: "Test", path: "src/kinds.ts" });
   expect(typeTest.some((hit) => isSetting(hit) && hit.path === "bunfig.toml")).toBe(true);
-  expect(settingsLast(typeTest)).toBe(true);
+  // What the query names comes first, the type and then the key. `Test.a` and `test.root` match only by their words: code, then the key.
+  expect(typeTest.filter((hit) => hit.kind === "symbol").map((hit) => hit.qualifiedName)).toEqual(["Test", "test", "Test.a", "test.root"]);
 });
 
 test("a full-text match lists code symbols before settings too", async () => {
