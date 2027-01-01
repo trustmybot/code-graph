@@ -52,13 +52,16 @@ pub struct ToolField {
 
 /// The tool's answer for one access: the fields it proves the access reaches and the accessors it
 /// proves the access runs instead, by index; and the methods, no accessor among them, it proves a read
-/// to give as a value. All empty when it proves none.
+/// to give as a value. All empty when it proves none. `outside` when it names what a read of Python
+/// reaches, and all of it is outside the repo; unset, that is not known.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 pub struct AccessAnswer {
     pub fields: Vec<usize>,
     pub accessors: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub methods: Vec<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 /// Why an unresolved call has no target, from the tool's own facts at the call: one closed set for

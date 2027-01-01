@@ -1177,7 +1177,7 @@ fn apply_layer(
         }
         if let Some(field_kind) = FIELD_EDGES.iter().copied().find(|k| *k == kind) {
             let access = accessed(index, edge);
-            if let Some(access) = access.filter(|a| a.methods.is_empty()) {
+            if let Some(access) = access.filter(|a| a.methods.is_empty() && !a.outside) {
                 // The tool's answer decides an access it answered: each field it reaches, and each
                 // accessor it runs instead, as a call.
                 for dst in &access.fields {
@@ -1209,6 +1209,23 @@ fn apply_layer(
                 } else {
                     (typed, TYPE_BASED)
                 };
+                // Like a member read elsewhere, one that may mean a method of the repo is told with its
+                // name alone.
+                if methods.is_empty()
+                    && !access.is_some_and(|a| a.outside)
+                    && resolver.may_read_method(file, edge)
+                    && unproven_reads.insert((*symbol_index, &pending[index].2.dst_name))
+                {
+                    written += 1;
+                    write::write_edge(
+                        db,
+                        layer,
+                        &EdgeRow {
+                            kind: VALUE_REFERENCE.to_string(),
+                            ..edge_row(*symbol_index, edge)
+                        },
+                    )?;
+                }
                 for dst in methods {
                     if !resolver.is_plain_method(dst) || !value_reads.insert((*symbol_index, dst)) {
                         continue;

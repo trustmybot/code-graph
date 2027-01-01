@@ -122,12 +122,14 @@ fn own_name(qualified_name: &str) -> &str {
 }
 
 /// A tool's answer for an access of a field, by symbol rows: the fields it reaches and the
-/// accessors it runs instead, or the type a use of a type names; and the methods a read of it gives.
+/// accessors it runs instead, or the type a use of a type names; the methods a read of it gives; and
+/// whether what a read reaches is all outside the repo.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldAccess {
     pub fields: Vec<usize>,
     pub accessors: Vec<usize>,
     pub methods: Vec<usize>,
+    pub outside: bool,
 }
 
 /// What the tools answered for a commit: each call's answer and each access's, by the edge's row in
@@ -938,7 +940,7 @@ pub(crate) fn tool_edges(
                     || ["java", "python", "go", "rust"]
                         .iter()
                         .any(|l| langs.contains(l));
-                if named.is_empty() && answer.methods.is_empty() && by_name {
+                if named.is_empty() && answer.methods.is_empty() && !answer.outside && by_name {
                     continue;
                 }
                 accesses.insert(
@@ -947,6 +949,7 @@ pub(crate) fn tool_edges(
                         fields: answer.fields.iter().map(|f| field_rows[*f]).collect(),
                         accessors: answer.accessors.iter().map(|n| node_rows[*n]).collect(),
                         methods: answer.methods.iter().map(|n| node_rows[*n]).collect(),
+                        outside: answer.outside,
                     },
                 );
             }
@@ -1008,6 +1011,7 @@ pub(crate) fn tool_edges(
                     fields: access.fields.into_iter().map(row).collect(),
                     accessors: access.accessors.into_iter().map(row).collect(),
                     methods: access.methods.into_iter().map(row).collect(),
+                    outside: access.outside,
                 },
             )
         })

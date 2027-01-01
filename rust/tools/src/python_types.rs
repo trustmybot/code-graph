@@ -145,6 +145,47 @@ pub type RunAgain<'a> = &'a dyn Fn(&[(String, String)]) -> Result<Box<dyn Python
 /// unset, the find order below chooses.
 pub const PYTHON_TOOL_ENV: &str = "CODE_GRAPH_PYTHON_TOOL";
 
+/// What a type checker shows for a type it does not know, and for one that says nothing of its value.
+const UNKNOWN_TYPES: [&str; 7] = [
+    "Unknown",
+    "Any",
+    "Todo",
+    "Divergent",
+    "Never",
+    "NoReturn",
+    "object",
+];
+
+/// The names of the types a value may be of, as a type checker shows its type: one, or each part of a
+/// union or an intersection, without its arguments and without what narrowing takes out of it
+/// (`Path & ~AlwaysFalsy`). None when a part is not known, or is written in a form that is no name.
+pub(crate) fn named_types(shown: &str) -> Option<Vec<String>> {
+    let mut names = vec![String::new()];
+    let mut depth = 0usize;
+    for c in shown.trim().chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth = depth.checked_sub(1)?,
+            _ if depth > 0 => {}
+            '|' | '&' => names.push(String::new()),
+            _ => names.last_mut()?.push(c),
+        }
+    }
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| name.trim().trim_matches(['(', ')']).trim().to_string())
+        .filter(|name| !name.starts_with('~'))
+        .collect();
+    let is_known = |name: &String| {
+        let last = name.rsplit('.').next().unwrap_or_default();
+        !UNKNOWN_TYPES.contains(&last)
+            && name.split('.').all(|part| {
+                !part.is_empty() && part.chars().all(|c| c == '_' || c.is_alphanumeric())
+            })
+    };
+    (depth == 0 && !names.is_empty() && names.iter().all(is_known)).then_some(names)
+}
+
 /// The tool a value of [`PYTHON_TOOL_ENV`] names: ty for `ty`, else Pyrefly.
 pub fn python_tool_named(chosen: Option<&str>) -> &'static dyn LanguageTool {
     match chosen.map(str::trim) {
