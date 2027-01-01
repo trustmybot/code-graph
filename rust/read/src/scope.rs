@@ -5,7 +5,7 @@ use crate::card::{
     Judged, NAMED_SOURCE, TestJudge, is_table_node, listed_callers_and_importers, module_of,
 };
 use crate::find::{
-    self, FILE_KIND, Found, NamedRows, SYMBOL_ROW_COLUMNS, SymbolRow, named_rows_and_exact,
+    self, FILE_KIND, Found, NameMatch, NamedRows, SYMBOL_ROW_COLUMNS, SymbolRow, named_rows,
     symbol_row, symbol_rows_named,
 };
 use crate::impact;
@@ -460,15 +460,15 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             continue;
         }
         let asked = find::asked(db, layer, text, input.path)?;
-        let (named, exact) = named_rows_and_exact(db, layer, asked.name, asked.file)?;
         let NamedRows {
             mut rows,
+            matched,
             constructors,
             ..
-        } = named;
+        } = named_rows(db, layer, asked.name, asked.file)?;
         // A folder's path gives way only to a name in exactly its letters, not to a name's ending or to
         // one in another case.
-        if !exact {
+        if matched != Some(NameMatch::Exact) {
             let below = files_under(db, layer, text)?;
             if !below.is_empty() {
                 for path in &below {

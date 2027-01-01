@@ -305,8 +305,8 @@ export function nearestNamesNative(db: GraphArg, layer: string, query: string, a
 
 /**
  * Cards for every symbol of `layer` named `name` (or the file at that path), at most ten, from graph.db
- * `db` opened read-only: the Rust twin of `lookupSymbol`. With none, the calls to that name as
- * `callsTo`, else the nearest names as `nearest`; a graph of another schema throws as statsNative does.
+ * `db` opened read-only: the Rust twin of `lookupSymbol`. The calls to a name no symbol has in full as
+ * `callsTo`, and with neither, the nearest names as `nearest`; a graph of another schema throws as statsNative does.
  */
 export function lookupSymbolNative(db: GraphArg, layer: string, name: string, path?: string): SymbolLookup {
   return loadAddon().lookupSymbol(db, layer, name, path);
