@@ -575,7 +575,51 @@ const BROKEN_SOURCE = `class Torn {
   int m, kept;
   void pointer(int *__ptr32 m) { take(m, kept); } // site:pointer
   void aligned() { int ALIGNED(4) m; take(m, kept); } // site:aligned
+  void valued() { int ALIGNED(4) m = 2; take(m, kept); } // site:valued
+  void placeholder() { auto ALIGNED(4) m = 2; take(m, kept); } // site:placeholder
+  void array() { char ALIGNED(16) m[4]; take(m[0], kept); } // site:array
+  void arrays() { char ALIGNED(16) b[4], m[4]; take(m[0], kept); } // site:arrays
+  void pointer_to_array() { char ALIGNED(16) (*m)[4]; take(m, kept); } // site:pointer-to-array
+  void condition() { if (int ALIGNED(4) m = 2) take(m, kept); } // site:condition
+  void block() { { auto ALIGNED(4) m = 2; } take(m); } // site:after-block
+  void sized() { char ALIGNED(16) b[sizeof(kept)]; take(m); } // site:size
+  void statements() { int b(4); m = b; kept += m; } // site:statements
+  void unended() { int b = 4 NOTHING(b) m = b; } // site:after-value
+  void ended() { Torn MAKE(4) m += 2; take(m); } // site:after-ended-macro
 };
+`;
+
+// A pointer to a member behind a typedef is a field with a node. What `->*` and `.*` give is the member
+// it points to: their right operand is read, whatever is done to the whole ([expr.mptr.oper]).
+const THROUGH_SOURCE = `struct Leaf { int tip; };
+struct Twig { Leaf* leaf; };
+struct Cell { int len; };
+typedef int Cell::*Ref;
+typedef Leaf* Twig::*Link;
+struct Opt {
+  Ref r_; Link l_; Twig* t_; Cell* p_; Cell n_; Opt* o_;
+  void increment() { (p_->*r_)++; } // site:increment
+  void decrement() { --(p_->*r_); } // site:decrement
+  void decrement_bare() { --p_->*r_; } // site:decrement-bare
+  void augment() { (p_->*r_) += 2; } // site:augment
+  void nested() { ((p_->*r_)) = 2; } // site:parentheses
+  void assign(int v) { p_->*r_ = v; } // site:assign
+  void dot() { n_.*r_ = 1; } // site:dot
+  void dot_increment() { (n_.*r_)++; } // site:dot-increment
+  void own() { p_->*this->r_ = 1; } // site:own
+  void dot_own() { n_.*this->r_ = 1; } // site:dot-own
+  void object() { (o_->p_->*r_)++; } // site:object
+  void repoint(Opt* o) { o->r_ = r_; r_ = o->r_; } // site:repoint
+  void past() { (t_->*l_)->tip = 1; } // site:past
+};
+void chain(Cell* p, Opt* o) { p->*o->r_ = 1; } // site:chain
+void chain_dot(Cell& n, Opt& o) { n.*o.r_ += 1; } // site:chain-dot
+void chain_far(Cell* p, Opt* o) { p->*o->o_->r_ = 1; } // site:chain-far
+void chain_group(Cell* p, Opt* o) { p->*(o->r_) = 1; } // site:chain-group
+void chain_increment(Cell* p, Opt* o) { (p->*o->r_)++; } // site:chain-increment
+void group_increment(Cell* p, Opt* o) { (p->*(o->r_))++; } // site:group-increment
+void product(int by, Opt* o) { by * (o->n_.len = 2); } // site:product
+void local(Cell* p, Ref r_) { p->*r_ = 1; (p->*r_)++; } // site:local
 `;
 
 // From fmt's gtest-extra-test.cc: an error in what is read as a list of parameters holds the code after it.
@@ -608,6 +652,7 @@ const FILES: Record<string, string> = {
   "declarators.cc": DECLARATORS_SOURCE,
   "pointers.cc": MEMBER_POINTERS_SOURCE,
   "unsure.cc": UNSURE_SOURCE,
+  "through.cc": THROUGH_SOURCE,
   "broken.cc": BROKEN_SOURCE,
   "torn.cc": TORN_CALLS,
 };
@@ -623,7 +668,7 @@ beforeAll(() => {
   // The unproven files are left out of the database: they do not compile.
   mkdirSync(path.join(project, "build"));
   const entry = (file: string, command: string) => ({ directory: project, file, command: `${command} -c ${file}` });
-  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([...["jar.c", "declared.c"].map((file) => entry(file, "cc -std=c11")), ...["cart.cc", "hiding.cc", "nesting.cc", "declarators.cc", "pointers.cc", "unsure.cc"].map((file) => entry(file, "c++ -std=c++20"))]));
+  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([...["jar.c", "declared.c"].map((file) => entry(file, "cc -std=c11")), ...["cart.cc", "hiding.cc", "nesting.cc", "declarators.cc", "pointers.cc", "through.cc", "unsure.cc"].map((file) => entry(file, "c++ -std=c++20"))]));
 });
 
 afterAll(() => {
@@ -781,6 +826,40 @@ const UNKNOWN_EDGES: Record<string, string[]> = {
 const BROKEN_EDGES: Record<string, string[]> = {
   pointer: ["Torn.pointer reads Torn.kept"],
   aligned: ["Torn.aligned reads Torn.kept"],
+  valued: ["Torn.valued reads Torn.kept"],
+  placeholder: ["Torn.placeholder reads Torn.kept"],
+  array: ["Torn.array reads Torn.kept"],
+  arrays: ["Torn.arrays reads Torn.kept"],
+  "pointer-to-array": ["Torn.pointer_to_array reads Torn.kept"],
+  condition: ["Torn.condition reads Torn.kept"],
+  "after-block": ["Torn.block reads Torn.m"],
+  size: ["Torn.sized reads Torn.kept", "Torn.sized reads Torn.m"],
+  statements: ["Torn.statements reads Torn.m", "Torn.statements writes Torn.kept", "Torn.statements writes Torn.m"],
+  "after-ended-macro": ["Torn.ended reads Torn.m", "Torn.ended writes Torn.m"],
+  "after-value": ["Torn.unended writes Torn.m"],
+};
+
+const THROUGH_EDGES: Record<string, string[]> = {
+  increment: ["Opt.increment reads Opt.r_"],
+  decrement: ["Opt.decrement reads Opt.r_"],
+  "decrement-bare": ["Opt.decrement_bare reads Opt.p_", "Opt.decrement_bare reads Opt.r_"],
+  augment: ["Opt.augment reads Opt.r_"],
+  parentheses: ["Opt.nested reads Opt.r_"],
+  assign: ["Opt.assign reads Opt.p_", "Opt.assign reads Opt.r_"],
+  dot: ["Opt.dot reads Opt.n_", "Opt.dot reads Opt.r_"],
+  "dot-increment": ["Opt.dot_increment reads Opt.n_", "Opt.dot_increment reads Opt.r_"],
+  own: ["Opt.own reads Opt.p_", "Opt.own reads Opt.r_"],
+  "dot-own": ["Opt.dot_own reads Opt.n_", "Opt.dot_own reads Opt.r_"],
+  object: ["Opt.object reads Opt.o_", "Opt.object reads Opt.p_"],
+  repoint: ["Opt.repoint reads Opt.r_", "Opt.repoint writes Opt.r_"],
+  chain: ["chain reads Opt.r_"],
+  "chain-dot": ["chain_dot reads Opt.r_"],
+  "chain-far": ["chain_far reads Opt.o_", "chain_far reads Opt.r_"],
+  "chain-group": ["chain_group reads Opt.r_"],
+  "chain-increment": ["chain_increment reads Opt.r_"],
+  "group-increment": ["group_increment reads Opt.r_"],
+  product: ["product reads Opt.n_", "product writes Cell.len"],
+  local: [],
 };
 
 const DECLARED_C_EDGES: Record<string, string[]> = {
@@ -845,6 +924,7 @@ for (const strategy of ["name-based", "type-based"] as const) {
       ["unknown.cc", UNKNOWN_EDGES],
       ["declared.c", DECLARED_C_EDGES],
       ["pointers.cc", MEMBER_POINTERS_EDGES],
+      ["through.cc", THROUGH_EDGES],
       ["broken.cc", BROKEN_EDGES],
     ] as const) {
       test(`each access in ${file} links its field, and no other does`, () => {
@@ -888,6 +968,11 @@ for (const strategy of ["name-based", "type-based"] as const) {
       const object = ["Slot.call reads Slot.method", "Slot.call reads Slot.object"];
       expect(at("pointers.cc", "through-members")).toEqual(object);
       expect(at("pointers.cc", "write-through")).toEqual(["Slot.put reads Slot.object"]);
+    });
+
+    test("a member of what a pointer to a member gives is clangd's to say", () => {
+      const written = strategy === "type-based" ? ["Opt.past writes Leaf.tip"] : [];
+      expect(at("through.cc", "past").sort()).toEqual(["Opt.past reads Opt.l_", ...written].sort());
     });
 
     test("a pointer to a member function that returns a class is no field of the class by the rules alone", () => {

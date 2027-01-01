@@ -1,5 +1,6 @@
 //! Where X lives: the search by words over symbols and files, with its helpers.
 use crate::areas::{self, Area, AreaFilter, SymbolAt, TEST_LANE, TestCode};
+use crate::constructors::{self, TypesOfName};
 use crate::js_text::js_trim;
 use crate::word_endings::other_endings;
 use crate::words::{is_long, query_words, starts_word};
@@ -241,7 +242,7 @@ fn in_full(qualified_name: &str, name: &str) -> bool {
 /// case; else the code whose name differs from it by case. A settings key or a selector answers only
 /// for a name no code has in any case, the exact names first, or when written in full, a selector
 /// with its mark or a key below another with its path, unless code has exactly that name: such code
-/// answers first, alone.
+/// answers first, alone. A name a type shares with its own constructors means the type.
 pub fn symbol_rows_named(
     db: &Connection,
     layer: &str,
@@ -252,10 +253,11 @@ pub fn symbol_rows_named(
 }
 
 /// The symbols a name stands for, and how many selectors and settings keys of that name the code
-/// among them left out.
+/// among them left out. `constructors` are those that gave way to their type.
 pub struct NamedRows {
     pub rows: Vec<SymbolRow>,
     pub left_out: usize,
+    pub constructors: Vec<SymbolRow>,
 }
 
 /// `symbol_rows_named` with the count of what it left out.
@@ -265,11 +267,19 @@ pub fn named_rows(
     name: &str,
     path: Option<&str>,
 ) -> rusqlite::Result<NamedRows> {
-    let mut rows = symbol_rows_in_any_case(db, layer, name)?;
+    let ByTypes {
+        mut rows,
+        brought_in,
+        mut constructors,
+    } = types_for_constructors(db, symbol_rows_in_any_case(db, layer, name)?, name, path)?;
     if let Some(path) = path {
         rows.retain(|row| row.path == path);
     }
-    let exact = |row: &SymbolRow| row.qualified_name == name || row.name == name;
+    let exact = |row: &SymbolRow| {
+        row.qualified_name == name
+            || row.name == name
+            || brought_in.contains(&row.id) && row.qualified_name.rsplit('.').next() == Some(name)
+    };
     let exact_code = rows.iter().any(|row| row.is_code() && exact(row));
     let mut left_out = 0;
     if exact_code
@@ -285,8 +295,63 @@ pub fn named_rows(
     }
     if rows.iter().any(exact) {
         rows.retain(exact);
+        constructors.retain(exact);
     }
-    Ok(NamedRows { rows, left_out })
+    Ok(NamedRows {
+        rows,
+        left_out,
+        constructors,
+    })
+}
+
+/// What a name stands for once each constructor it reaches by its type's short name gave way to the type.
+struct ByTypes {
+    rows: Vec<SymbolRow>,
+    /// The types among `rows` the name alone does not find: one in a namespace or in another type is
+    /// stored under its full name, and a constructor led to it.
+    brought_in: HashSet<i64>,
+    constructors: Vec<SymbolRow>,
+}
+
+/// `rows` with each constructor asked for by its type's short name replaced by the type, and the other
+/// types of that short name beside it. One whose type is not in the file `path`, when given, stays.
+fn types_for_constructors(
+    db: &Connection,
+    rows: Vec<SymbolRow>,
+    name: &str,
+    path: Option<&str>,
+) -> rusqlite::Result<ByTypes> {
+    let TypesOfName {
+        mut of_constructor,
+        below,
+    } = constructors::types_of_name(db, &rows, name)?;
+    let mut listed: HashSet<i64> = rows.iter().map(|row| row.id).collect();
+    let mut brought_in: Vec<SymbolRow> = Vec::new();
+    let mut constructors = Vec::new();
+    let mut kept = Vec::with_capacity(rows.len());
+    let mut bring_in = |mut types: Vec<SymbolRow>| {
+        types.retain(|row| path.is_none_or(|path| row.path == path));
+        let any = !types.is_empty();
+        brought_in.extend(types.into_iter().filter(|row| listed.insert(row.id)));
+        any
+    };
+    for row in rows {
+        if bring_in(of_constructor.remove(&row.id).unwrap_or_default()) {
+            constructors.push(row);
+        } else {
+            kept.push(row);
+        }
+    }
+    bring_in(below);
+    let ids = brought_in.iter().map(|row| row.id).collect();
+    // After the code the name finds itself, and before the selectors and the settings keys.
+    let after_code = kept.partition_point(SymbolRow::is_code);
+    kept.splice(after_code..after_code, brought_in);
+    Ok(ByTypes {
+        rows: kept,
+        brought_in: ids,
+        constructors,
+    })
 }
 
 /// Symbols by qualified or short name, case ignored, files and unnamed functions left out; code

@@ -5,7 +5,8 @@ use crate::card::{
     Judged, NAMED_SOURCE, TestJudge, is_table_node, listed_callers_and_importers, module_of,
 };
 use crate::find::{
-    self, FILE_KIND, Found, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row, symbol_rows_named,
+    self, FILE_KIND, Found, NamedRows, SYMBOL_ROW_COLUMNS, SymbolRow, named_rows, symbol_row,
+    symbol_rows_named,
 };
 use crate::impact;
 use crate::js_text::{js_trim, locale_compare, utf16_compare};
@@ -459,7 +460,13 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
             continue;
         }
         let asked = find::asked(db, layer, text, input.path)?;
-        let rows = symbol_rows_named(db, layer, asked.name, asked.file)?;
+        // A class's constructors stay in scope with it: C++ may define them in another file.
+        let NamedRows {
+            mut rows,
+            constructors,
+            ..
+        } = named_rows(db, layer, asked.name, asked.file)?;
+        rows.extend(constructors);
         if rows.is_empty() {
             let below = files_under(db, layer, text)?;
             if !below.is_empty() {

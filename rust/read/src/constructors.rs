@@ -6,7 +6,9 @@
 //! runs that one alone, and none of the class's others.
 use crate::card::{TYPE_KIND, TYPE_USE_EDGE, json_ids};
 use crate::dead_code::{IN_SCRIPT, extends_class};
-use rusqlite::Connection;
+use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
+use crate::words::split_words;
+use rusqlite::{Connection, params};
 use std::collections::{HashMap, HashSet};
 
 /// The rule of a possible call into one constructor of a class with several.
@@ -116,6 +118,82 @@ pub(crate) fn classes_of_constructors(
     for (constructor, classes) in named {
         if let [class] = classes[..] {
             found.insert(constructor, class);
+        }
+    }
+    Ok(found)
+}
+
+/// The full name of the class a constructor named after it is of, as its own full name gives it:
+/// `n.Cart` of `n.Cart.Cart`. None for a name that does not say its class's twice.
+pub(crate) fn class_named_twice(row: &SymbolRow) -> Option<&str> {
+    let class = row
+        .qualified_name
+        .strip_suffix(row.name.as_str())?
+        .strip_suffix('.')?;
+    (class.rsplit('.').next() == Some(row.name.as_str())).then_some(class)
+}
+
+/// The types a lookup of a short name means by the constructors it finds.
+#[derive(Default)]
+pub(crate) struct TypesOfName {
+    /// The class of each constructor that has its class's short name: the one it is written in or, for
+    /// one defined apart from its class, each class of the layer its full name gives.
+    pub(crate) of_constructor: HashMap<i64, Vec<SymbolRow>>,
+    /// Every type whose full name ends in that short name, when such a constructor is found.
+    pub(crate) below: Vec<SymbolRow>,
+}
+
+/// The types of the constructors among `rows` that `name` finds by their short name, and the further
+/// types whose full name ends in it, unless a row is a type of that very name. One query, and none when
+/// no row is named as such a constructor is.
+pub(crate) fn types_of_name(
+    db: &Connection,
+    rows: &[SymbolRow],
+    name: &str,
+) -> rusqlite::Result<TypesOfName> {
+    let named: Vec<&SymbolRow> = rows
+        .iter()
+        .filter(|row| {
+            class_named_twice(row).is_some() && !row.qualified_name.eq_ignore_ascii_case(name)
+        })
+        .collect();
+    let mut found = TypesOfName::default();
+    let Some(first) = named.first() else {
+        return Ok(found);
+    };
+    let ids: Vec<i64> = named.iter().map(|row| row.id).collect();
+    let in_full = rows
+        .iter()
+        .any(|row| row.kind == TYPE_KIND && row.qualified_name.eq_ignore_ascii_case(name));
+    // A type's search terms are the words of its full name, then its kind, so this phrase finds the
+    // full names that end in the words of the short one without reading every symbol.
+    let words = format!("terms : \"{} {TYPE_KIND}\"", split_words(&first.name));
+    let class_name = "substr(c.qualified_name, 1, length(c.qualified_name) - length(c.name) - 1)";
+    let mut statement = db.prepare_cached(&format!(
+        "WITH named AS MATERIALIZED (
+           SELECT c.id, c.layer, {class_name} AS class_name, p.id AS class_id
+           FROM symbols c LEFT JOIN symbols p ON p.id = c.parent_id AND p.kind = '{TYPE_KIND}' AND p.makes_objects = 1
+           WHERE c.id IN (SELECT value FROM json_each(?1)) AND c.constructs = 1)
+         SELECT {SYMBOL_ROW_COLUMNS}, n.id FROM named n CROSS JOIN symbols s ON s.id = n.class_id
+         UNION ALL
+         SELECT {SYMBOL_ROW_COLUMNS}, n.id FROM named n CROSS JOIN symbols s ON s.layer = n.layer AND s.qualified_name = n.class_name COLLATE NOCASE
+           WHERE n.class_id IS NULL AND s.qualified_name = n.class_name AND s.kind = '{TYPE_KIND}' AND s.makes_objects = 1
+         UNION ALL
+         SELECT {SYMBOL_ROW_COLUMNS}, NULL FROM (SELECT layer FROM named LIMIT 1) n CROSS JOIN symbols_fts f CROSS JOIN symbols s ON s.id = f.symbol_id
+           WHERE ?3 AND f.symbols_fts MATCH ?2 AND s.layer = n.layer AND s.kind = '{TYPE_KIND}' AND s.unnamed = 0
+             AND substr(s.qualified_name, -length(?4) - 1) = '.' || ?4 COLLATE NOCASE"
+    ))?;
+    let types = statement.query_map(params![json_ids(&ids), words, !in_full, name], |row| {
+        Ok((row.get::<_, Option<i64>>(10)?, symbol_row(row)?))
+    })?;
+    for of in types {
+        match of? {
+            (Some(constructor), class) => found
+                .of_constructor
+                .entry(constructor)
+                .or_default()
+                .push(class),
+            (None, below) => found.below.push(below),
         }
     }
     Ok(found)

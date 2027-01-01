@@ -9,12 +9,14 @@
 //! It reads the shapes tree-sitter gives a declarator that are no plain nesting of declarators:
 //! - `N::*m` is a qualified name whose last name is the pointer with what it declares ([dcl.mptr]);
 //! - a statement such as `void (*m)() = f;` or `int (m);` is an expression, a call of its type's name;
-//! - `int N::*m;` in a class is a field `N` whose width is `*m`, after a `:` the grammar does not read.
+//! - `int N::*m;` in a class is a field `N` whose width is `*m`, after a `:` the grammar does not read;
+//! - `int ALIGNED(4) m = 2;` may be a declaration of the macro with no `;`, and the statement `m = 2;`.
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
 use super::family::{DECLARATION_HOLDERS, NAME_TYPES, WRAPPERS, last_part};
+use super::parse::kind_of;
 use super::type_uses::{ANY_NAME, BLOCKS, classes_with_arguments, function_name, template_heads};
 use crate::tree16::{COMMENT_TYPES, Source16, children, end, field_children, named, start};
 
@@ -94,6 +96,7 @@ pub(super) fn hidden_in<'t>(
                 let value = n.child_by_field_name("value");
                 names.extend(value.into_iter().flat_map(|e| misread(e, true, &is_type)));
             }
+            names.extend(after_macro(n));
             names
         } else {
             match kind {
@@ -263,7 +266,7 @@ fn only(list: Node<'_>) -> Option<Node<'_>> {
 }
 
 /// What a call calls, and what an index is into or a `*` is before.
-fn called(node: Node<'_>) -> Option<Node<'_>> {
+pub(super) fn called(node: Node<'_>) -> Option<Node<'_>> {
     node.child_by_field_name("function")
         .or_else(|| node.child_by_field_name("argument"))
 }
@@ -286,13 +289,47 @@ fn in_parentheses(declarator: Node<'_>) -> Option<Node<'_>> {
     None
 }
 
-/// The names a declaration read as an expression may declare: one that starts with a type and a `(` is
-/// a declaration wherever it may be one ([stmt.ambig]). `K (m);` calls `K` unless `K` is a type.
-fn misread<'t>(
-    expression: Node<'t>,
-    needs_value: bool,
-    is_type: impl Fn(Node<'t>) -> bool,
-) -> Vec<Node<'t>> {
+/// The names `declaration` declares after a macro with arguments, where the parser took the macro for the
+/// name and ended the declaration there: it has no `;`, so what follows is the rest of it.
+fn after_macro(declaration: Node<'_>) -> Vec<Node<'_>> {
+    let is_cut = declaration.has_error()
+        && children(declaration)
+            .last()
+            .is_some_and(|end| end.kind() == ";" && end.is_missing());
+    // After a value, `int a = 1 M`, no other name is declared.
+    let last = field_children(declaration, "declarator").pop();
+    let has_arguments = |d: Node<'_>| kind_of(d.child_by_field_name("value")) == "argument_list";
+    if !is_cut || !last.is_some_and(has_arguments) {
+        return Vec::new();
+    }
+    // That of a condition is in an `init_statement`.
+    let holder = declaration
+        .parent()
+        .filter(|p| p.kind() == "init_statement");
+    let mut next = holder.unwrap_or(declaration).next_named_sibling();
+    while let Some(comment) = next.filter(|n| COMMENT_TYPES.contains(&n.kind())) {
+        next = comment.next_named_sibling();
+    }
+    let rest = next.and_then(|n| match n.kind() {
+        "expression_statement" => only(n),
+        _ => Some(n),
+    });
+    let parts = rest.map(between_commas).unwrap_or_default();
+    // `m += 2` declares nothing, so the macro before it ended its own statement.
+    let changes = |n: &Node<'_>| {
+        n.kind() == "assignment_expression" && kind_of(n.child_by_field_name("operator")) != "="
+    };
+    let mut out = Vec::new();
+    if !parts.iter().any(changes) {
+        for part in parts {
+            names_from(part, &mut out);
+        }
+    }
+    out
+}
+
+/// The expressions `expression` has between its commas, in order.
+fn between_commas(expression: Node<'_>) -> Vec<Node<'_>> {
     let mut parts = Vec::new();
     let mut stack = vec![expression];
     while let Some(part) = stack.pop() {
@@ -303,6 +340,17 @@ fn misread<'t>(
             parts.push(part);
         }
     }
+    parts
+}
+
+/// The names a declaration read as an expression may declare: one that starts with a type and a `(` is
+/// a declaration wherever it may be one ([stmt.ambig]). `K (m);` calls `K` unless `K` is a type.
+fn misread<'t>(
+    expression: Node<'t>,
+    needs_value: bool,
+    is_type: impl Fn(Node<'t>) -> bool,
+) -> Vec<Node<'t>> {
+    let mut parts = between_commas(expression);
     let mut out = Vec::new();
     if let Some(first) = first_declarator(parts[0], needs_value, is_type) {
         parts[0] = first;

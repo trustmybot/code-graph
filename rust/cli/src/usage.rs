@@ -159,7 +159,9 @@ pub const FIND_USAGE: &str = r#"Usage: code-graph find <query>
 pub const IMPACT_USAGE: &str = r#"Usage: code-graph impact <name or file> [--path <file>] [--depth <n>] [--include-possible] [--unreachable] [--limit <n>] [--offset <n>]
   List what a change to a symbol (or to each symbol of a file) may break: its callers at every depth
   over proven calls and constructions, each with its depth, then the tests that cover the symbol or
-  any caller. Code that runs a script in a process of its own is listed as running it, and is
+  any caller. Code that reads or writes a field, a settings key or a table is at depth 1 of it, and
+  of the type, the section or the file that holds it, listed as reading or writing it.
+  Code that runs a script in a process of its own is listed as running it, and is
   followed as a caller is. A cycle is walked once. With --include-possible, callers reached
   only through a possible (unproven) call are listed apart and labelled, never counted with the proven ones.
   With --unreachable, what nothing would use once the symbol is removed is listed too, followed to the

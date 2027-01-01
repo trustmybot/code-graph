@@ -77,6 +77,21 @@ const FILES: Record<string, string> = {
     "}",
   ),
   "tests/runners.test.ts": lines('import { start } from "../src/runners";', "start();"),
+  // A field, a settings key and a table, each with code that reads or writes it, and a test that reads the field.
+  "src/basket.ts": lines(
+    "export class Basket { size = 0; }",
+    "export function fill(b: Basket): void { b.size += 1; }",
+    "export function weigh(b: Basket): number { return b.size; }",
+    "export function bill(b: Basket): number { return weigh(b); }",
+  ),
+  "tests/basket.test.ts": lines('import type { Basket } from "../src/basket";', "declare const b: Basket;", "b.size;"),
+  "config/app.json": '{ "server": { "port": 1 } }\n',
+  "src/serve.ts": lines('import conf from "../config/app.json";', "export function servePort(): number { return conf.server.port; }"),
+  "src/rows.ts": lines(
+    "declare const db: { query(sql: string): { all(): unknown[]; run(): void } };",
+    'export function addRow(): void { db.query("INSERT INTO rows_kept (id) VALUES (1)").run(); }',
+    'export function allRows(): unknown[] { return db.query("SELECT id FROM rows_kept").all(); }',
+  ),
   // Two paths of equal length.
   "src/diamond.ts": lines(
     "export function dBottom(): number { return 0; }",
@@ -228,6 +243,28 @@ describe("impact from the Rust addon: paging", () => {
     expect(answer.limit).toBe(IMPACT_LIMIT_MAX + 1);
     expect(answer.callers).toHaveLength(HUB_CALLERS);
     expect(answer.more).toBe(0);
+  });
+});
+
+describe("impact from the Rust addon: data", () => {
+  const uses = (answer: Found) => answer.callers.map((c) => c.dataUse ?? `${c.qualifiedName} calls ${c.calls}`);
+
+  test("the code that reads or writes a field, a settings key or a table, and that of a type's fields and a section's keys", () => {
+    const field = foundParity("Basket.size");
+    expect(uses(field)).toEqual(["fill writes Basket.size", "weigh reads Basket.size", "bill calls weigh"]);
+    expect(field.tests.map((t) => t.test)).toEqual(["tests/basket.test.ts"]);
+    expect(uses(foundParity("server.port"))).toEqual(["servePort reads server.port"]);
+    expect(uses(foundParity("server"))).toEqual(["servePort reads server.port"]);
+    expect(uses(foundParity("rows_kept"))).toEqual(["addRow writes rows_kept", "allRows reads rows_kept"]);
+    const type = foundParity("Basket");
+    expect(uses(type)).toEqual(["bill calls Basket", "fill writes Basket.size", "weigh reads Basket.size"]);
+    expect(type.callers.map((c) => c.typeUse)).toEqual(["bill uses Basket as a type", "fill uses Basket as a type", "weigh uses Basket as a type"]);
+    expect(testsForParity(["Basket.size"]).tests.map((t) => t.test)).toEqual(["tests/basket.test.ts"]);
+  });
+
+  test("a writer does not reach the data's other readers", () => {
+    expect(foundParity("fill")).toMatchObject({ callers: [], tests: [] });
+    expect(foundParity("addRow")).toMatchObject({ callers: [], tests: [] });
   });
 });
 

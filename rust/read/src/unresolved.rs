@@ -3,7 +3,7 @@
 //! of a value too, as a symbol's card and the diff count them.
 use crate::areas::AreaFilter;
 use crate::card::{NAMED_SOURCE, UNRESOLVED_REFERENCE};
-use crate::find::{SymbolRow, symbol_rows_named};
+use crate::find::{NamedRows, SymbolRow, named_rows};
 use crate::impact::{VALUE_REFERENCE, page};
 use crate::js_number::{js_clamp, js_max};
 use crate::js_order::{Either, to_js_in_order};
@@ -260,7 +260,13 @@ fn name_condition(
         condition.push_str(" OR (e.dst_name = ? AND e.hint = ?)");
         values.extend([name[dot + 1..].to_string(), name[..dot].to_string()]);
     }
-    let symbols = symbol_rows_named(db, layer, name, None)?;
+    // A type in a namespace is stored under its full name, and its constructors under the short one.
+    let NamedRows {
+        rows: mut symbols,
+        constructors,
+        ..
+    } = named_rows(db, layer, name, None)?;
+    symbols.extend(constructors);
     let exact = symbols
         .iter()
         .any(|row| row.qualified_name == name || row.name == name);
