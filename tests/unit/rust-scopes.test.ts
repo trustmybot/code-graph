@@ -115,6 +115,14 @@ const TAKEN_OUT: Record<string, string> = {
   "src/calm.rs": lines("fn helper() -> i32 { 1 }", "pub fn called() -> i32 { assert!(true); helper() }"),
 };
 
+/** The same where the crate's root takes the macros of another crate, of any name: one of the
+ *  standard library's crates replaces none. */
+const taking = (crate: string): Record<string, string> => ({
+  "Cargo.toml": FILES["Cargo.toml"]!,
+  "src/lib.rs": lines("#[macro_use]", `extern crate ${crate};`, "pub mod free;"),
+  "src/free.rs": FILES["src/free.rs"]!,
+});
+
 const NAME = "name-based";
 const TYPE = "type-based";
 const HAS_RUST_ANALYZER = spawnSync("rust-analyzer", ["--version"]).status === 0;
@@ -138,10 +146,14 @@ async function built(files: Record<string, string>, strategies: string[]): Promi
 
 let db: Database;
 let takenOut: Database;
+let ofACrate: Database;
+let ofStd: Database;
 
 beforeAll(async () => {
   db = await built(FILES, TYPED ? [NAME, TYPE] : [NAME]);
   takenOut = await built(TAKEN_OUT, [NAME]);
+  ofACrate = await built(taking("loudness"), [NAME]);
+  ofStd = await built(taking("std"), [NAME]);
 }, 600_000);
 
 afterAll(() => {
@@ -155,7 +167,7 @@ const uses = (of: Database, layer: string, file: string): Record<string, string>
     .query(
       `SELECT s.qualified_name || ': ' || e.dst_name AS use, COALESCE(d.path || ' ' || d.qualified_name, 'unresolved') AS target
          FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
-        WHERE e.layer = ? AND e.kind IN ('calls', 'references') AND e.rule IS NULL AND s.path = ? ORDER BY e.pos`,
+        WHERE e.layer = ? AND e.kind IN ('calls', 'references') AND s.path = ? ORDER BY e.pos`,
     )
     .all(layer, file) as { use: string; target: string }[];
   return Object.fromEntries(rows.map((r) => [r.use, r.target.replace("src/", "")]));
@@ -185,7 +197,7 @@ describe("a Rust name past a macro written as a statement", () => {
           WHERE e.layer = ? AND s.qualified_name = 'typed' AND e.kind IN ('uses_type', 'writes_field') ORDER BY e.kind`,
       )
       .all(NAME);
-    expect(rows).toEqual([{ kind: "writes_field", target: "Row.size" }]);
+    expect(rows).toEqual([{ kind: "uses_type", target: "Row" }, { kind: "writes_field", target: "Row.size" }]);
   });
 
   test("a standard macro's name that the repo or an import gives another macro is not taken for the standard one", () => {
@@ -200,6 +212,8 @@ describe("a Rust name past a macro written as a statement", () => {
     expect(uses(db, NAME, "src/free.rs")).toEqual({ "called: helper": "free.rs helper" });
     expect(uses(takenOut, NAME, "src/free.rs")).toEqual({ "called: helper": "unresolved" });
     expect(uses(takenOut, NAME, "src/calm.rs")).toEqual({ "called: helper": "calm.rs helper" });
+    expect(uses(ofACrate, NAME, "src/free.rs")).toEqual({ "called: helper": "unresolved" });
+    expect(uses(ofStd, NAME, "src/free.rs")).toEqual({ "called: helper": "free.rs helper" });
   });
 });
 
@@ -224,9 +238,14 @@ describe("a Rust name a glob import of the same file gives", () => {
 });
 
 test.skipIf(!TYPED)("each name resolved by name is the symbol rust-analyzer gives", () => {
+  // rust-analyzer's index names an item of a block as it names its module's, so this one, which the
+  // macros of the file declare again in blocks, has two definitions there and no answer.
+  const TWICE = "macros.rs helper";
+  // The tool follows a glob into another crate, and so knows that it gives no such name.
+  expect(uses(db, TYPE, "src/globs.rs")["beside.called: local"]).toBe("globs.rs local");
   for (const file of Object.keys(FILES).filter((f) => f.endsWith(".rs"))) {
     const typed = uses(db, TYPE, file);
     for (const [use, target] of Object.entries(uses(db, NAME, file)))
-      if (target !== "unresolved") expect(`${file} ${use} ${typed[use]}`).toBe(`${file} ${use} ${target}`);
+      if (target !== "unresolved") expect(`${file} ${use} ${typed[use]}`).toBe(`${file} ${use} ${target === TWICE ? "unresolved" : target}`);
   }
 });
