@@ -170,6 +170,113 @@ int kegs(Keg<Base>* k) {
 }  // namespace shop
 `;
 
+// What hides a member, each form beside an access of the same member that nothing hides.
+const HIDING_SOURCE = `#include <cstddef>
+#include <functional>
+#include <utility>
+void take(...);
+struct Pair { int first, second; };
+enum class Hue { args, other };
+class Log {
+  int args;
+  std::size_t size;
+  Pair pairs[2];
+  template <typename... Args> void pack(const char* fmt, Args&&... args) { take(fmt, std::forward<Args>(args)...); } // site:pack
+  template <std::size_t size> void value(const char (&text)[size]) { take(text, size); } // site:value-parameter
+  template <std::size_t... size> void values() { take(size...); } // site:value-pack
+  template <auto size> void any() { take(size); } // site:auto-parameter
+  template <int n> void beside() { take(size, n); } // site:beside-parameter
+  template <template <int size> class T> void inner() { take(size); } // site:inner-template
+  template <int size> int declared(int a = size); // site:declared-template
+  int prototype(int size, int a = sizeof(size)); // site:prototype
+  int after_prototype(int a = sizeof(size)); // site:after-prototype
+  void forms(Pair pair, std::function<void(int size)> call, void (*back)(int size));
+};
+void Log::forms(Pair pair, std::function<void(int size)> call, void (*back)(int size)) {
+  take(size); // site:type-parameters
+  { auto [args, b] = pair; take(args); } // site:binding
+  for (auto& [args, b] : pairs) take(args); // site:loop-binding
+  for (auto& pairs : pairs) take(pairs.first); // site:loop-over-member
+  if (int args = 1; args) take(args); // site:if-initializer
+  if (int args = 1) take(args); else take(args); // site:condition
+  while (int args = 0) take(args); // site:while-condition
+  switch (int args = 1) { default: take(args); } // site:switch-condition
+  for (int args = 0; args < 2; args++) take(args); // site:for-initializer
+  try { take(args); } catch (int args) { take(args); } // site:catch
+  auto a = [args = 1] { take(args); }; // site:init-capture
+  auto b = [n = args] { take(n); }; // site:captured-member
+  auto c = []<int args>() { take(args); }; // site:lambda-template
+  { enum { args }; take(args); } // site:local-enumerator
+  { enum class In { args }; take(this->args, args); } // site:scoped-enumerator
+  { using enum Hue; take(args); } // site:using-enum
+  { extern int args(); take(args); } // site:local-function
+  { struct args {}; take(sizeof(args)); } // site:local-tag
+  args = 1; // site:after-blocks
+}
+struct Call {
+  int args;
+  template <typename... A> Call(A&&... args) : args{take2(std::forward<A>(args)...)} {} // site:constructor-pack
+  template <typename... A> static int take2(A&&...);
+};
+`;
+
+const NESTING_SOURCE = `template <typename T> void take(T);
+struct Far { static int n(); enum { kind = 1 }; };
+struct Out {
+  static int cap, n, kind, size, plain, later;
+  struct Enumerator { enum { cap = 3 }; int f() { return cap; } }; // site:enumerator
+  struct Named { enum E { cap }; int f() { return cap; } }; // site:named-enumerator
+  struct Scoped { enum class E { cap }; int f() { return cap; } }; // site:scoped-member-enumerator
+  struct Method { static int n(); auto f() { return &n; } }; // site:method
+  struct Template { template <typename T> static int n(); auto f() { return &n<int>; } }; // site:method-template
+  struct Type { struct n; int f() { return sizeof(n*); } }; // site:nested-type
+  struct Alias { using n = int; int f() { return sizeof(n); } }; // site:alias
+  struct Pointer { typedef int (*n)(int); int f() { return sizeof(n); } }; // site:typedef
+  struct FromBase : Far { int f() { take(&n); return kind; } }; // site:base-member
+  struct Using : Far { using Far::kind; int f() { return kind; } }; // site:using
+  struct Friend { friend int plain(Friend); int f() { return plain; } }; // site:friend
+  struct Free { int f() { return plain; } }; // site:outward
+  template <int size> struct Keg { int f() { return size; } int g() { return plain; } }; // site:class-parameter
+  template <int size> struct Barrel { int f(); };
+  template <typename T> struct Dependent : T { int f() { return plain; } }; // site:dependent-base
+  struct { int cap; int f() { return cap; } } unnamed; // site:unnamed
+  typedef struct { int cap; int f() { return cap; } } Given; // site:typedef-name
+  struct Own { int f() { return later; } int later; }; // site:own-field
+  struct Apart;
+  operator bool();
+};
+Out::operator bool() { return cap; } // site:conversion
+template <int kind> int Out::Barrel<kind>::f() { take(plain); return kind; } // site:out-of-line-parameter
+struct Out::Apart { enum { cap }; int f() { take(plain); return cap; } }; // site:apart
+struct Base { int size; static int open; };
+struct Derived : Base {
+  int size();
+  enum { open };
+  auto f() { return &Derived::size; } // site:qualified-method
+  int g() { return this->open; } // site:this-enumerator
+  int h() { return Base::open; } // site:past-enumerator
+};
+int through(Derived* p, Base* b) {
+  take(p->open); // site:arrow-enumerator
+  return b->size; // site:arrow-base
+}
+`;
+
+/** Classes that do not compile as they stand: a base nothing declares, and macros nothing defines. */
+const UNKNOWN_SOURCE = `struct Deep { static int cap; int held;
+  struct Lost : Missing { int f() { return cap; } }; // site:unknown-base
+  struct Made { DECLARE(cap); int f() { return cap; } }; // site:macro-member
+  struct Filled { MEMBERS(int); int f() { return cap; } }; // site:macro-of-members
+  struct Guarded { int cap GUARDED_BY(mu); int f() { return cap; } }; // site:macro-after
+  class EXPORT Marked { int f() { return cap; } int cap; }; // site:macro-in-head
+  class EXPORT Based : public Deep { int f() { return cap; } int cap; }; // site:macro-before-base
+  struct Known { int f() { return cap; } }; // site:known
+};
+struct Under : Deep { DECLARE(held); int f() { return held; } }; // site:macro-over-base
+struct Copied : Deep { NO_COPY(Copied); int f() { return held; } }; // site:macro-beside-base
+struct Plain : Deep { int f() { return held; } }; // site:plain-over-base
+`;
+
 const UNPROVEN_C = `struct lone { int only; };
 int guess(void *p) {
   return ((struct nowhere *)p)->only + make()->only; /* site:unproven */
@@ -186,6 +293,9 @@ const FILES: Record<string, string> = {
   "cart.hpp": CPP_HEADER,
   "cart.cc": CPP_SOURCE,
   "unproven.c": UNPROVEN_C,
+  "hiding.cc": HIDING_SOURCE,
+  "nesting.cc": NESTING_SOURCE,
+  "unknown.cc": UNKNOWN_SOURCE,
 };
 
 let project: string;
@@ -196,10 +306,10 @@ beforeAll(() => {
   for (const [file, text] of Object.entries(FILES)) writeFileSync(path.join(project, file), text);
   git(project, "add", "-A");
   git(project, "commit", "-q", "-m", "first");
-  // The unproven file is left out of the database: it does not compile, and no rule proves it either.
+  // The unproven files are left out of the database: they do not compile.
   mkdirSync(path.join(project, "build"));
   const entry = (file: string, command: string) => ({ directory: project, file, command: `${command} -c ${file}` });
-  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([entry("jar.c", "cc -std=c11"), entry("cart.cc", "c++ -std=c++20")]));
+  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([entry("jar.c", "cc -std=c11"), ...["cart.cc", "hiding.cc", "nesting.cc"].map((file) => entry(file, "c++ -std=c++20"))]));
 });
 
 afterAll(() => {
@@ -284,6 +394,75 @@ const CPP_HEADER_EDGES: Record<string, string[]> = {
   "template-dependent": [],
 };
 
+const HIDING_EDGES: Record<string, string[]> = {
+  pack: [],
+  "value-parameter": [],
+  "value-pack": [],
+  "auto-parameter": [],
+  "beside-parameter": ["Log.beside reads Log.size"],
+  "inner-template": ["Log.inner reads Log.size"],
+  "declared-template": [],
+  prototype: [],
+  "after-prototype": ["Log reads Log.size"],
+  "type-parameters": ["Log.forms reads Log.size"],
+  binding: [],
+  "loop-binding": ["Log.forms reads Log.pairs"],
+  "if-initializer": [],
+  condition: [],
+  "while-condition": [],
+  "switch-condition": [],
+  "for-initializer": [],
+  catch: ["Log.forms reads Log.args"],
+  "init-capture": [],
+  "lambda-template": [],
+  "local-enumerator": [],
+  "scoped-enumerator": ["Log.forms reads Log.args"],
+  "using-enum": [],
+  "local-function": [],
+  "local-tag": [],
+  "after-blocks": ["Log.forms writes Log.args"],
+  "constructor-pack": ["Call.Call writes Call.args"],
+};
+
+const NESTING_EDGES: Record<string, string[]> = {
+  enumerator: [],
+  "named-enumerator": [],
+  "scoped-member-enumerator": ["Out.Scoped.f reads Out.cap"],
+  method: [],
+  "method-template": [],
+  "nested-type": [],
+  alias: [],
+  typedef: [],
+  "base-member": [],
+  using: [],
+  conversion: ["Out.operator bool reads Out.cap"],
+  friend: ["Out.Friend.f reads Out.plain"],
+  outward: ["Out.Free.f reads Out.plain"],
+  "class-parameter": ["Out.Keg.g reads Out.plain"],
+  "out-of-line-parameter": ["Out.Barrel.f reads Out.plain"],
+  apart: ["Out.Apart.f reads Out.plain"],
+  "own-field": ["Out.Own.f reads Out.Own.later"],
+  unnamed: [],
+  "qualified-method": [],
+  "this-enumerator": [],
+  "past-enumerator": ["Derived.h reads Base.open"],
+  "arrow-enumerator": [],
+  "arrow-base": ["through reads Base.size"],
+};
+
+const UNKNOWN_EDGES: Record<string, string[]> = {
+  "unknown-base": [],
+  "macro-member": [],
+  "macro-of-members": [],
+  "macro-after": [],
+  "macro-in-head": ["Deep.Marked.f reads Deep.Marked.cap"],
+  "macro-before-base": [],
+  known: ["Deep.Known.f reads Deep.cap"],
+  "macro-over-base": [],
+  "macro-beside-base": ["Copied.f reads Deep.held"],
+  "plain-over-base": ["Plain.f reads Deep.held"],
+};
+
 for (const strategy of ["name-based", "type-based"] as const) {
   describe.skipIf(strategy === "type-based" && !HAS_CLANGD && !CLANGD_REQUIRED)(`${strategy} resolution`, () => {
     let db: Database;
@@ -308,6 +487,9 @@ for (const strategy of ["name-based", "type-based"] as const) {
       ["jar.c", C_EDGES],
       ["cart.cc", CPP_EDGES],
       ["cart.hpp", CPP_HEADER_EDGES],
+      ["hiding.cc", HIDING_EDGES],
+      ["nesting.cc", NESTING_EDGES],
+      ["unknown.cc", UNKNOWN_EDGES],
     ] as const) {
       test(`each access in ${file} links its field, and no other does`, () => {
         for (const [marker, expected] of Object.entries(edges)) expect({ marker, edges: at(file, marker) }).toEqual({ marker, edges: expected });
@@ -316,6 +498,16 @@ for (const strategy of ["name-based", "type-based"] as const) {
 
     test("an access in a lambda is the lambda's, as a call there is", () => {
       expect(at("cart.cc", "lambda")).toEqual(["function at line 15 reads shop.Cart.sum_"]);
+    });
+
+    test("what an init-capture is given, and what a loop goes over, is read outside what hides it", () => {
+      expect(at("hiding.cc", "captured-member")).toHaveLength(1);
+      expect(at("hiding.cc", "captured-member")[0]).toEndWith(" reads Log.args");
+      expect(at("hiding.cc", "loop-over-member")).toContain("Log.forms reads Log.pairs");
+    });
+
+    test("a class whose base a template's parameter makes names nothing around it by the rules alone", () => {
+      expect(at("nesting.cc", "dependent-base")).toEqual(strategy === "type-based" ? ["Out.Dependent.f reads Out.plain"] : []);
     });
 
     test("a type nothing proves makes no edge, though one field of the repo has the name", () => {
@@ -330,8 +522,14 @@ for (const strategy of ["name-based", "type-based"] as const) {
       expect(at("cart.cc", "template-object")).toEqual(strategy === "type-based" ? ["shop.kegs reads shop.Keg.level"] : []);
     });
 
+    test("a member of a class that only a typedef names is clangd's to say", () => {
+      expect(at("nesting.cc", "typedef-name")).toEqual(strategy === "type-based" ? ["Out.Given.f reads Out.Given.cap"] : []);
+    });
+
     test("an edge says which strategy proved it", () => {
-      expect([...new Set(rows.map((r) => r.strategy))]).toEqual([strategy]);
+      // clangd compiles no file the database leaves out.
+      const compiled = rows.filter((r) => r.file !== "unknown.cc");
+      expect([...new Set(compiled.map((r) => r.strategy))]).toEqual([strategy]);
     });
 
     test("a field's card lists its readers and its writers apart", () => {

@@ -572,8 +572,8 @@ pub struct CMember {
     /// The type's row in the file, and its candidate's id once handed to the resolver, as `field`'s.
     pub of: usize,
     pub name: String,
-    /// The row of the field. None for a name that is no field's, kept for a class with a base: it
-    /// hides what the base has under that name.
+    /// The row of the field. None for a name that is no field's: it hides what a base, or the class
+    /// around, has under that name. With no name, the class may have a member of any name.
     pub field: Option<usize>,
     /// The one type a field is declared with, looked up in its own, and how many pointers away.
     pub is: Option<(CName, i32)>,
@@ -604,7 +604,9 @@ pub enum CNameIs {
     /// A type with a body: its row in the file, and its candidate's id once handed to the resolver.
     /// `tag` when the name is written after `struct`, `union`, `enum` or `class`, and not given by a
     /// `typedef` (C11 6.2.3). `internal` in an unnamed namespace, whose names no other file means.
-    /// `bases` are a class's, None for one no lookup follows.
+    /// `bases` are a class's, None for one no lookup follows. `open` when it may have a member of any
+    /// name: a template's parameter makes one more base, which `bases` leaves out, or a macro is called
+    /// among its members.
     Type {
         row: usize,
         tag: bool,
@@ -612,6 +614,8 @@ pub enum CNameIs {
         internal: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bases: Vec<Option<CName>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        open: bool,
     },
     /// A type declared with no body, `struct foo;`.
     Forward,
@@ -675,10 +679,13 @@ pub enum CObject {
     This,
     /// The first name, a step's or the field's, is written alone: a member of the class around or of
     /// one around that; where none has it, the file's variable of that name, when one is declared with
-    /// a type.
+    /// a type. `until` is the scope of the innermost class around whose template has a parameter of the
+    /// name: nothing around that class is meant ([temp.local]).
     Bare {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         variable: Option<CTyped>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<String>,
     },
     /// A variable, a cast or a class's name, by its type.
     Typed(CTyped),

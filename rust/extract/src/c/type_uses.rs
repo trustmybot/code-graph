@@ -9,8 +9,9 @@ use tree_sitter::Node;
 
 use super::family::{
     CONDITIONAL_GROUPS, DECLARATION_HOLDERS, MAY_COPY, TYPE_SPECIFIERS, declared,
-    in_macro_arguments, last_part, parts_of,
+    in_macro_arguments, is_scoped_enum, last_part, parts_of,
 };
+use super::field_uses::calls_macro;
 use super::parse::{Blank, kind_of};
 use crate::collector::Collector;
 use crate::contract::{
@@ -56,7 +57,12 @@ const BLOCKS: &[&str] = &[
     "lambda_expression",
     "field_declaration_list",
     "function_definition",
+    "requires_expression",
 ];
+
+/// The name of a local that stands for names the function does not write: those of the enumeration a
+/// `using enum` names ([enum.udecl]).
+pub(super) const ANY_NAME: &str = "";
 
 /// The nodes a type specifier with no body declares a type in, when no declarator follows it.
 const STATEMENT_HOLDERS: &[&str] = &[
@@ -428,17 +434,94 @@ impl Local<'_> {
 
 pub(super) type Locals<'t> = HashMap<String, Vec<Local<'t>>>;
 
-/// Every name the blocks and the parameters of a function bind.
-pub(super) fn locals_of<'t>(function: Node<'t>, src: &Source16) -> Locals<'t> {
+/// The parameters' lists of the templates directly around `node`, outermost first.
+pub(super) fn template_heads<'t>(node: Node<'t>) -> Vec<Node<'t>> {
+    let mut heads: Vec<Node<'t>> = ancestors(node)
+        .take_while(|p| p.kind() == "template_declaration")
+        .filter_map(|p| p.child_by_field_name("parameters"))
+        .collect();
+    heads.reverse();
+    heads
+}
+
+/// The names of a template's parameters, each with its node.
+pub(super) fn parameter_names<'t>(head: Node<'t>, src: &Source16) -> Vec<(String, Node<'t>)> {
+    named(head)
+        .into_iter()
+        .filter_map(|p| Some((parameter_name(p, src)?, p)))
+        .collect()
+}
+
+/// The place in a qualified name of each class it writes with arguments: 1 in `a::K<T>::f`. The
+/// outermost heads around the definition of a member are of these, in order ([temp.mem] p1).
+pub(super) fn classes_with_arguments(name: Node<'_>) -> Vec<usize> {
+    let mut at = Some(name);
+    let mut places = Vec::new();
+    let mut place = 0;
+    while let Some(part) = at.filter(|n| n.kind() == "qualified_identifier") {
+        if let Some(scope) = part.child_by_field_name("scope") {
+            if scope.kind() == "template_type" {
+                places.push(place);
+            }
+            place += 1;
+        }
+        at = part.child_by_field_name("name");
+    }
+    places
+}
+
+/// Whether the parameters of a function's declarator are seen in that declarator alone, as those of a
+/// function's type and of a declaration are ([basic.scope.param]), and not in a body.
+fn is_prototype(declarator: Node<'_>) -> bool {
+    matches!(
+        declarator.kind(),
+        "function_declarator" | "abstract_function_declarator"
+    ) && ancestors(declarator)
+        .find(|p| !p.kind().ends_with("_declarator"))
+        .is_some_and(|holder| {
+            !matches!(
+                holder.kind(),
+                "function_definition" | "lambda_expression" | "ERROR"
+            )
+        })
+}
+
+/// Every name the blocks and the parameters of `root` bind, a function or a member's declaration, and
+/// those of its own template's parameters.
+pub(super) fn locals_of<'t>(root: Node<'t>, src: &Source16) -> Locals<'t> {
     let mut locals: Locals<'t> = HashMap::new();
-    let mut stack: Vec<(Node<'t>, Node<'t>)> = vec![(function, function)];
-    while let Some((n, block)) = stack.pop() {
-        let kind = n.kind();
-        // A loop's variable is the loop's own ([stmt.ranged]).
-        let block = if kind == "for_range_loop" { n } else { block };
-        let mut add = |name: String, at: Node<'t>, is_tag, body_of, declared| {
+    let of_classes = Some(root)
+        .filter(|f| f.kind() == "function_definition")
+        .and_then(function_name)
+        .map_or(0, |name| classes_with_arguments(name).len());
+    for head in template_heads(root).into_iter().skip(of_classes) {
+        for (name, at) in parameter_names(head, src) {
             locals.entry(name).or_default().push(Local {
                 from: start(at),
+                block: root,
+                is_tag: false,
+                body_of: None,
+                declared: None,
+            });
+        }
+    }
+    let mut stack: Vec<(Node<'t>, Node<'t>)> = vec![(root, root)];
+    while let Some((n, block)) = stack.pop() {
+        let kind = n.kind();
+        // A loop's variable is the loop's own ([stmt.ranged]), and a template's parameter the template's.
+        let block = match kind {
+            "for_range_loop" => n,
+            "template_parameter_list" => n.parent().unwrap_or(block),
+            _ => block,
+        };
+        // What a range-based loop goes over is read before its variable is there.
+        let after = n
+            .child_by_field_name("body")
+            .filter(|_| kind == "for_range_loop")
+            .map(start);
+        let mut add = |name: String, at: Node<'t>, is_tag, body_of, declared| {
+            locals.entry(name).or_default().push(Local {
+                from: after.unwrap_or_else(|| start(at)),
                 block,
                 is_tag,
                 body_of,
@@ -484,20 +567,50 @@ pub(super) fn locals_of<'t>(function: Node<'t>, src: &Source16) -> Locals<'t> {
                 .into_iter()
                 .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
             if let Some(name) = name {
-                add(last_part(name, src), name, false, None, None);
+                let bound = if names_enumerators(n) {
+                    ANY_NAME.to_string()
+                } else {
+                    last_part(name, src)
+                };
+                add(bound, name, false, None, None);
             }
-        } else if matches!(
-            kind,
-            "structured_binding_declarator" | "lambda_capture_initializer"
-        ) {
+        } else if kind == "template_parameter_list" {
+            for (name, at) in parameter_names(n, src) {
+                add(name, at, false, None, None);
+            }
+        } else if kind == "structured_binding_declarator" {
+            // In the head of a range-based loop, it is there from the body on as a variable is.
+            let body = ancestors(n)
+                .find(|p| !p.kind().ends_with("_declarator"))
+                .filter(|p| p.kind() == "for_range_loop")
+                .and_then(|p| p.child_by_field_name("body"));
             for c in named(n).into_iter().filter(|c| c.kind() == "identifier") {
-                add(src.text(c), c, false, None, None);
+                add(src.text(c), body.unwrap_or(c), false, None, None);
+            }
+        } else if kind == "lambda_capture_specifier" {
+            // What an init-capture is given is read outside the lambda ([expr.prim.lambda.capture]).
+            for capture in named(n) {
+                if capture.kind() == "lambda_capture_initializer"
+                    && let Some(name) = capture.child_by_field_name("left")
+                    && let Some(next) = n.next_named_sibling()
+                {
+                    add(src.text(name), next, false, None, None);
+                }
             }
         }
-        let next = if BLOCKS.contains(&kind) { n } else { block };
+        let next = if BLOCKS.contains(&kind) || is_scoped_enum(n) || is_prototype(n) {
+            n
+        } else {
+            block
+        };
         stack.extend(named(n).into_iter().rev().map(|c| (c, next)));
     }
     locals
+}
+
+/// Whether a using-declaration names an enumeration, whose enumerators it brings in.
+pub(super) fn names_enumerators(using: Node<'_>) -> bool {
+    children(using).iter().any(|c| c.kind() == "enum")
 }
 
 /// What the function around a use binds its name to.
@@ -835,6 +948,7 @@ impl<'t> Reader<'t, '_> {
         let around = inside(scope, &parts);
         if let Some(body) = body {
             if let Some(&row) = self.rows.get(&node.id()) {
+                let (bases, dependent) = self.bases(node);
                 let is = CNameIs::Type {
                     row,
                     tag: true,
@@ -842,7 +956,8 @@ impl<'t> Reader<'t, '_> {
                         p.kind() == "namespace_definition"
                             && p.child_by_field_name("name").is_none()
                     }),
-                    bases: self.bases(node),
+                    bases,
+                    open: dependent || calls_macro(body, &own, self.src),
                 };
                 self.keep(node, &around, &own, is, facts);
             }
@@ -855,16 +970,16 @@ impl<'t> Reader<'t, '_> {
         }
     }
 
-    /// The base classes a class names. One that a parameter of a template makes is left out: a lookup
-    /// of a name with no qualifier does not look in it ([temp.dep]).
-    fn bases(&self, class: Node<'t>) -> Vec<Option<CName>> {
+    /// The base classes a class names, and whether a parameter of a template makes one more, which is
+    /// left out: a lookup of a name with no qualifier does not look in it ([temp.dep]).
+    fn bases(&self, class: Node<'t>) -> (Vec<Option<CName>>, bool) {
         let clause = named(class)
             .into_iter()
             .find(|c| c.kind() == "base_class_clause");
         let Some(clause) = clause else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        named(clause)
+        let written: Vec<Node<'t>> = named(clause)
             .into_iter()
             .filter(|c| {
                 !matches!(
@@ -872,13 +987,18 @@ impl<'t> Reader<'t, '_> {
                     "access_specifier" | "comment" | "virtual" | "attribute_declaration"
                 )
             })
-            .filter(|base| {
-                let mut names = descendants_of_type(*base, &["type_identifier", "identifier"]);
-                names.push(*base);
-                !names
-                    .into_iter()
-                    .any(|n| is_template_parameter(*base, &self.text(n), self.src))
-            })
+            .collect();
+        let is_dependent = |base: &Node<'t>| {
+            let mut names = descendants_of_type(*base, &["type_identifier", "identifier"]);
+            names.push(*base);
+            names
+                .into_iter()
+                .any(|n| is_template_parameter(*base, &self.text(n), self.src))
+        };
+        let dependent = written.iter().any(is_dependent);
+        let bases = written
+            .into_iter()
+            .filter(|base| !is_dependent(base))
             .map(|base| {
                 matches!(
                     base.kind(),
@@ -886,7 +1006,8 @@ impl<'t> Reader<'t, '_> {
                 )
                 .then(|| name_of(base, false, self.src))
             })
-            .collect()
+            .collect();
+        (bases, dependent)
     }
 
     /// The name of a type that is another's and nothing made from it.
@@ -930,6 +1051,7 @@ impl<'t> Reader<'t, '_> {
                     tag: false,
                     internal: false,
                     bases: Vec::new(),
+                    open: false,
                 },
                 (true, None) => self.plain_name(ty).map_or(CNameIs::Derived, CNameIs::Same),
                 _ => CNameIs::Derived,

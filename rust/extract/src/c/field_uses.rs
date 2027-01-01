@@ -9,11 +9,14 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use super::family::{CONDITIONAL_GROUPS, NAME_TYPES, WRAPPERS, parts_of};
+use super::family::{
+    CONDITIONAL_GROUPS, NAME_TYPES, TYPE_SPECIFIERS, WRAPPERS, declared, last_part, parts_of,
+};
 use super::parse::kind_of;
 use super::type_uses::{
-    Locals, Reader, conditions, function_name, in_macro_head, is_template_parameter, locals_of,
-    name_of, scope_at,
+    ANY_NAME, Locals, Reader, classes_with_arguments, conditions, function_name, in_macro_head,
+    is_template_parameter, locals_of, name_of, names_enumerators, parameter_names, scope_at,
+    template_heads,
 };
 use crate::collector::Collector;
 use crate::contract::{
@@ -96,9 +99,18 @@ impl Value {
     }
 }
 
+/// What the classes around a function or a member's declaration say of a name written in it alone.
+struct Around {
+    /// Whether each of them is read as a class of its name.
+    is_known: bool,
+    /// The parameters of their templates, innermost first, each with the scope of its class.
+    parameters: Vec<(String, String)>,
+}
+
 /// What the accesses of one function share.
 #[derive(Default)]
 struct Shared<'t> {
+    around: HashMap<usize, Rc<Around>>,
     locals: HashMap<usize, Rc<Locals<'t>>>,
     /// The scope a name of a function's body is looked up from, and whether its class is known by it.
     scopes: HashMap<usize, Option<(String, bool)>>,
@@ -264,7 +276,12 @@ impl<'t> Reader<'t, '_> {
         };
         let (scope, is_class_known) = self.scope(one, shared)?;
         let is_own = matches!(value.object, CObject::This | CObject::Bare { .. });
-        if is_own && (one.in_local_class || !is_class_known) {
+        let is_known = |around: Rc<Around>| around.is_known;
+        if is_own
+            && (one.in_local_class
+                || !is_class_known
+                || !self.around(one, shared).is_some_and(is_known))
+        {
             return None;
         }
         let mut steps = value.steps;
@@ -319,6 +336,105 @@ impl<'t> Reader<'t, '_> {
             .clone()
     }
 
+    /// What is around an access a name in it may be declared in: its function, or in a class the
+    /// declaration of the member it is in.
+    fn frame(one: &FieldUse<'t>) -> Option<Node<'t>> {
+        one.function.or_else(|| {
+            let mut member = one.name;
+            for at in ancestors(one.name) {
+                if at.kind() == "field_declaration_list" {
+                    return Some(member);
+                }
+                member = at;
+            }
+            None
+        })
+    }
+
+    /// The names the function or the member's declaration around an access binds.
+    fn locals(&self, one: &FieldUse<'t>, shared: &mut Shared<'t>) -> Option<Rc<Locals<'t>>> {
+        let frame = Self::frame(one)?;
+        let known = shared
+            .locals
+            .entry(frame.id())
+            .or_insert_with(|| Rc::new(locals_of(frame, self.src)));
+        Some(known.clone())
+    }
+
+    fn around(&self, one: &FieldUse<'t>, shared: &mut Shared<'t>) -> Option<Rc<Around>> {
+        let frame = Self::frame(one)?;
+        let known = shared
+            .around
+            .entry(frame.id())
+            .or_insert_with(|| Rc::new(self.read_around(frame)));
+        Some(known.clone())
+    }
+
+    fn read_around(&self, frame: Node<'t>) -> Around {
+        let mut parameters = Vec::new();
+        // A class the parser lost in an error is read as the declaration of a member.
+        let mut is_known = frame.kind() == "function_definition" || !frame.has_error();
+        let mut keep = |head: Node<'t>, scope: &str| {
+            let names = parameter_names(head, self.src).into_iter();
+            parameters.extend(names.map(|(name, _)| (name, scope.to_string())));
+        };
+        if frame.kind() == "function_definition" {
+            // A class with a macro in its head, `class EXPORT Cart {`, may be read as a function.
+            let is_class = |ty: Node<'t>| TYPE_SPECIFIERS.contains(&ty.kind());
+            is_known = !frame.child_by_field_name("type").is_some_and(is_class)
+                || declared(frame.child_by_field_name("declarator")).is_none_or(|(_, fn_)| fn_);
+            if let Some(name) = function_name(frame) {
+                let (path, global) = parts_of(name, self.src);
+                let outer = if global {
+                    None
+                } else {
+                    scope_at(frame, self.src)
+                };
+                let heads = template_heads(frame).into_iter();
+                let of: Vec<_> = heads.zip(classes_with_arguments(name)).collect();
+                for (head, place) in of.into_iter().rev() {
+                    let scope = outer.iter().filter(|o| !o.is_empty());
+                    let parts = scope.chain(&path[..=place]).cloned();
+                    keep(head, &parts.collect::<Vec<_>>().join("::"));
+                }
+            }
+        }
+        let mut member = frame;
+        for at in ancestors(frame) {
+            let is_class = TYPE_SPECIFIERS.contains(&at.kind()) && at != frame;
+            if is_class {
+                let heads = template_heads(at);
+                if !heads.is_empty()
+                    && let Some(scope) = scope_at(member, self.src)
+                {
+                    heads.into_iter().rev().for_each(|head| keep(head, &scope));
+                }
+                // A class with no name is no scope of a lookup, though its members come first. Those
+                // of one with no declarator either are the class's around ([class.union.anon]).
+                is_known &= at.child_by_field_name("name").is_some()
+                    || at
+                        .parent()
+                        .is_none_or(|p| p.child_by_field_name("declarator").is_none());
+            }
+            if at.kind() != "field_declaration_list" {
+                member = at;
+            }
+        }
+        Around {
+            is_known,
+            parameters,
+        }
+    }
+
+    /// Whether a block around an access may declare any name.
+    fn is_unsure(&self, one: &FieldUse<'t>, shared: &mut Shared<'t>) -> bool {
+        let at = start(one.name);
+        self.locals(one, shared).is_some_and(|known| {
+            let any = known.get(ANY_NAME).into_iter().flatten();
+            any.into_iter().any(|l| l.from <= at && l.holds(at))
+        })
+    }
+
     /// The type the local variables `name` nearest to an access are declared with, or None in it when
     /// nothing proves one; None for no such variable.
     fn local(
@@ -327,21 +443,25 @@ impl<'t> Reader<'t, '_> {
         name: &str,
         shared: &mut Shared<'t>,
     ) -> Option<Option<(CName, i32)>> {
-        let function = one.function?;
-        let known = shared
-            .locals
-            .entry(function.id())
-            .or_insert_with(|| Rc::new(locals_of(function, self.src)))
-            .clone();
+        let known = self.locals(one, shared)?;
         let at = start(one.name);
+        // In C++ a class of a block hides a member too ([basic.scope.hiding]).
         let seen: Vec<_> = known
             .get(name)?
             .iter()
-            .filter(|l| !l.is_tag && l.from <= at && l.holds(at))
+            .filter(|l| (self.cpp || !l.is_tag) && l.from <= at && l.holds(at))
             .collect();
         let nearest = seen.iter().map(|l| start(l.block)).max()?;
+        let mut here: Vec<_> = seen
+            .into_iter()
+            .filter(|l| start(l.block) == nearest)
+            .collect();
+        // A variable hides the class of its name in one scope.
+        if here.iter().any(|l| !l.is_tag) {
+            here.retain(|l| !l.is_tag);
+        }
         // Two in one block are in two groups of a conditional.
-        let mut types = seen.iter().filter(|l| start(l.block) == nearest).map(|l| {
+        let mut types = here.into_iter().map(|l| {
             let (declaration, declarator) = l.declared?;
             let ty = self.declared_type(declaration, declarator)?;
             self.is_free(&ty.0, at, &known).then_some(ty)
@@ -476,13 +596,21 @@ impl<'t> Reader<'t, '_> {
                         at: None,
                     })));
                 }
+                if self.is_unsure(one, shared) {
+                    return None;
+                }
                 let (scope, _) = self.scope(one, shared)?;
                 let variable = self.variable(&name, &scope, variables);
                 if !self.cpp {
                     return Some(from(CObject::Typed(variable?)));
                 }
                 // A member of the class around, or of one around that, comes before the file's variables.
-                Some(from(CObject::Bare { variable }).member(name))
+                let until = self.around(one, shared).and_then(|around| {
+                    let mut all = around.parameters.iter();
+                    let (_, class) = all.find(|(parameter, _)| *parameter == name)?;
+                    Some(class.clone())
+                });
+                Some(from(CObject::Bare { variable, until }).member(name))
             }
             _ => None,
         }
@@ -496,15 +624,10 @@ impl<'t> Reader<'t, '_> {
         one: &FieldUse<'t>,
         shared: &mut Shared<'t>,
     ) -> Option<CObject> {
-        if let Some(function) = one.function {
-            let known = shared
-                .locals
-                .entry(function.id())
-                .or_insert_with(|| Rc::new(locals_of(function, self.src)))
-                .clone();
-            if !self.is_free(&name, start(one.name), &known) {
-                return None;
-            }
+        if let Some(known) = self.locals(one, shared)
+            && !self.is_free(&name, start(one.name), &known)
+        {
+            return None;
         }
         Some(CObject::Typed(CTyped {
             name,
@@ -637,8 +760,8 @@ impl<'t> Reader<'t, '_> {
         Some(of(self.typed(ty, pointers, one, shared)?))
     }
 
-    /// Keeps the fields of the file's types, and the other names a class with a base has, which hide
-    /// the base's ([class.member.lookup]).
+    /// Keeps the fields of the file's types, and the other names a class has, which hide a base's and
+    /// those of the class around ([class.member.lookup], [basic.lookup.unqual]).
     pub fn write_members(
         &self,
         fields: &[FieldRow<'t>],
@@ -679,6 +802,62 @@ pub(super) fn misread_from(body: Node<'_>) -> Option<usize> {
         .filter(ends)
         .map(start)
         .min()
+}
+
+/// The names a member `m` of the class `own` may declare by what the parser could not read: each name
+/// in an error, and in a macro called among the members. A macro such as one that forbids copies says
+/// nothing of a base's field, so a name it makes of none written there is not seen.
+pub(super) fn unread_names(m: Node<'_>, own: &str, src: &Source16) -> Vec<String> {
+    const WORDS: &[&str] = &["identifier", "field_identifier", "type_identifier"];
+    let words = |n: Node<'_>| {
+        let all = descendants_of_type(n, WORDS).into_iter();
+        all.map(|w| src.text(w)).collect::<Vec<_>>()
+    };
+    if is_macro_call(m, own, src) {
+        return words(m);
+    }
+    if m.kind() == "using_declaration" && names_enumerators(m) {
+        return vec![ANY_NAME.to_string()];
+    }
+    let errors = named(m).into_iter().filter(Node::is_error);
+    errors.flat_map(words).collect()
+}
+
+/// Whether a macro is called among the members `body` of the class `own` holds, those of a conditional
+/// group included.
+pub(super) fn calls_macro(body: Node<'_>, own: &str, src: &Source16) -> bool {
+    named(body).into_iter().any(|m| {
+        if CONDITIONAL_GROUPS.contains(&m.kind()) {
+            calls_macro(m, own, src)
+        } else {
+            is_macro_call(m, own, src)
+        }
+    })
+}
+
+/// Whether what is read as a member of the class `own` is a macro: `M(a, b);`, `M(a)` with no `;` or
+/// `M;`. A function states its type, but for a constructor, a destructor and a conversion ([dcl.fct]).
+fn is_macro_call(m: Node<'_>, own: &str, src: &Source16) -> bool {
+    if m.is_error() {
+        return true;
+    }
+    if !matches!(
+        m.kind(),
+        "declaration" | "field_declaration" | "function_definition"
+    ) {
+        return false;
+    }
+    let declarators = field_children(m, "declarator");
+    let Some(ty) = m.child_by_field_name("type") else {
+        return declared(declarators.first().copied())
+            .is_some_and(|(name, _)| name.kind() == "identifier" && last_part(name, src) != own);
+    };
+    let is_name = ty.kind() == "type_identifier";
+    match declarators[..] {
+        [] => is_name,
+        [one] => is_name && one.kind() == "parenthesized_declarator",
+        _ => false,
+    }
 }
 
 /// The name a designator gives, `.x` or the older `x:`; None for an element's, `[2]`.

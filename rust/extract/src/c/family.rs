@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
-use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from};
+use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from, unread_names};
 use super::parse::{Blank, ConditionalReading, kind_of};
 use super::type_uses::{Made, Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
@@ -35,6 +35,7 @@ pub(super) const WRAPPERS: &[&str] = &[
     "function_declarator",
     "pointer_declarator",
     "reference_declarator",
+    "variadic_declarator",
     "array_declarator",
     "init_declarator",
     "attributed_declarator",
@@ -83,6 +84,14 @@ pub(crate) const DECLARATION_HOLDERS: &[&str] = &[
     "for_range_loop",
     "condition_clause",
 ];
+
+/// Whether an enumeration's enumerators are named through it alone ([dcl.enum] p2).
+pub(super) fn is_scoped_enum(node: Node<'_>) -> bool {
+    node.kind() == "enum_specifier"
+        && children(node)
+            .iter()
+            .any(|c| matches!(c.kind(), "class" | "struct"))
+}
 
 /// The nodes that hold declarations in sequence and add no scope of their own: a conditional group
 /// and a linkage specification's body.
@@ -280,8 +289,11 @@ struct ClassInfo<'t> {
     functions: HashMap<String, Vec<Node<'t>>>,
     others: HashSet<String>,
     usings: HashSet<String>,
+    /// The functions it names as friends, which are no members of it ([class.friend]).
+    friends: HashSet<String>,
+    /// The names it may have by what the parser could not read ([`unread_names`]).
+    unread: HashSet<String>,
     nested: HashMap<String, Vec<usize>>,
-    has_base: bool,
 }
 
 /// The function a call is written in.
@@ -482,16 +494,13 @@ pub fn extract_family(
     reader.write_uses(family.type_uses, family.out);
     reader.write_fields(family.field_uses, &family.variables, family.out);
     let mut facts = HeaderFacts::default();
-    let hiding = family
-        .class_infos
-        .iter()
-        .filter(|class| class.has_base)
-        .flat_map(|class| {
-            let names = class.functions.keys().chain(&class.others);
-            names
-                .chain(&class.usings)
-                .map(|name| (class.symbol, name.clone()))
-        });
+    let hiding = family.class_infos.iter().flat_map(|class| {
+        let names = class.functions.keys().chain(&class.others);
+        names
+            .chain(&class.usings)
+            .chain(&class.unread)
+            .map(|name| (class.symbol, name.clone()))
+    });
     let mut hiding: Vec<(usize, String)> = hiding.collect();
     hiding.sort();
     hiding.dedup();
@@ -637,6 +646,28 @@ impl<'t> Family<'t, '_> {
         }
     }
 
+    /// Records what the enumeration of `body` declares in the scope around it, for the lookup rules: a
+    /// scoped one declares nothing there ([dcl.enum] p11).
+    fn enumerators(&mut self, body: Node<'t>, ctx: &Ctx) {
+        if body.parent().is_some_and(is_scoped_enum) {
+            return;
+        }
+        for e in named(body) {
+            let name = (e.kind() == "enumerator")
+                .then(|| e.child_by_field_name("name"))
+                .flatten()
+                .map(|n| self.text(n));
+            let Some(name) = name.filter(|n| !n.is_empty()) else {
+                continue;
+            };
+            if let Some(cls) = ctx.cls {
+                self.class_infos[cls].others.insert(name);
+            } else if !ctx.local {
+                self.add_entry(&ctx.ns, &name, Self::other_entry(e));
+            }
+        }
+    }
+
     /// `visitType`: a class, structure, union or enumeration with a body.
     fn visit_type(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>) {
         let body = node.child_by_field_name("body");
@@ -662,6 +693,9 @@ impl<'t> Family<'t, '_> {
             }
         }
         let (Some(body), Some(own)) = (body, own.filter(|o| !o.is_empty())) else {
+            if let Some(body) = body.filter(|_| node.kind() == "enum_specifier") {
+                self.enumerators(body, ctx);
+            }
             self.visit_children(node, ctx, None);
             return;
         };
@@ -708,27 +742,7 @@ impl<'t> Family<'t, '_> {
             ..ctx.clone()
         };
         if node.kind() == "enum_specifier" {
-            let scoped = children(node)
-                .iter()
-                .any(|c| matches!(c.kind(), "class" | "struct"));
-            for e in named(body) {
-                let n = if e.kind() == "enumerator" {
-                    e.child_by_field_name("name").map(|n| self.text(n))
-                } else {
-                    None
-                };
-                let Some(n) = n.filter(|n| !n.is_empty()) else {
-                    continue;
-                };
-                if scoped {
-                    continue;
-                }
-                if let Some(cls) = ctx.cls {
-                    self.class_infos[cls].others.insert(n);
-                } else if !ctx.local {
-                    self.add_entry(&ctx.ns, &n, Self::other_entry(e));
-                }
-            }
+            self.enumerators(body, ctx);
             if let Some(base) = node.child_by_field_name("base") {
                 self.visit(base, &inner, None);
             }
@@ -754,8 +768,9 @@ impl<'t> Family<'t, '_> {
             functions: HashMap::new(),
             others: HashSet::new(),
             usings: HashSet::new(),
+            friends: HashSet::new(),
+            unread: HashSet::new(),
             nested: HashMap::new(),
-            has_base: named(node).iter().any(|c| c.kind() == "base_class_clause"),
         };
         self.class_infos.push(info);
         let index = self.class_infos.len() - 1;
@@ -824,6 +839,8 @@ impl<'t> Family<'t, '_> {
             return;
         }
         let public = access == "public";
+        let unread = unread_names(m, &self.class_infos[cls].own, self.src);
+        self.class_infos[cls].unread.extend(unread);
         match m.kind() {
             "function_definition" => self.visit_function(m, ctx, Some(access), false),
             "field_declaration" | "declaration" => {
@@ -875,7 +892,7 @@ impl<'t> Family<'t, '_> {
                     };
                     if let Some((name, _)) = f {
                         let own = last_part(name, self.src);
-                        self.class_infos[cls].others.insert(own);
+                        self.class_infos[cls].friends.insert(own);
                     }
                     if c.kind() == "function_definition" {
                         self.visit_function(c, ctx, Some(access), true);
@@ -1605,6 +1622,7 @@ impl<'t> Family<'t, '_> {
             if decls.len() == 1
                 && !cls.usings.contains(&text)
                 && !cls.others.contains(&text)
+                && !cls.friends.contains(&text)
                 && compiled_with(decls[0], call, self.kept)
             {
                 if let Some(&in_body) = self.symbol_by_node.get(&decls[0].id()) {

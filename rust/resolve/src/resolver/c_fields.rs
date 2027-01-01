@@ -62,9 +62,14 @@ impl CTypes {
                 (id, scope, 1)
             }
             CObject::Typed(typed) => self.typed(&view, from, access, typed)?,
-            CObject::Bare { variable } => {
+            CObject::Bare { variable, until } => {
                 let first = steps.next();
-                let found = self.bare(&view, &access.scope, first.map_or(name, |s| &s.0));
+                let found = self.bare(
+                    &view,
+                    &access.scope,
+                    first.map_or(name, |s| &s.0),
+                    until.as_deref(),
+                );
                 match (found, first) {
                     (Holds::Field(field, _), None) => return field.field,
                     (Holds::Field(field, scope), Some(_)) => self.type_in(&view, field, &scope)?,
@@ -138,8 +143,10 @@ impl CTypes {
         }
     }
 
-    /// What the name `name` alone means in `scope`, when it is a member's.
-    fn bare<'a>(&'a self, view: &View, scope: &str, name: &str) -> Holds<'a> {
+    /// What the name `name` alone means in `scope`, when it is a member's: the nearest class that has a
+    /// member of the name decides, whatever the member is. The template of the class `until` has a
+    /// parameter of the name, which comes before what is around that class.
+    fn bare<'a>(&'a self, view: &View, scope: &str, name: &str, until: Option<&str>) -> Holds<'a> {
         let mut at = scope;
         while !at.is_empty() {
             let own = at.rsplit("::").next().unwrap_or(at);
@@ -151,11 +158,20 @@ impl CTypes {
                 return Holds::Unproven;
             };
             match self.member(view, id, &inner, name, LOOKUP_DEPTH) {
+                Holds::Absent if until == Some(at) || self.is_open(id) => {
+                    return Holds::Unproven;
+                }
                 Holds::Absent => at = around(at),
                 found => return found,
             }
         }
         Holds::Absent
+    }
+
+    /// Whether the class `id` may have a member of any name.
+    fn is_open(&self, id: usize) -> bool {
+        let place = self.members.classes.get(&id);
+        place.is_some_and(|place| matches!(self.is_of(*place), CNameIs::Type { open: true, .. }))
     }
 
     /// What the type `id`, whose members are in `scope`, has under `name`, itself or from its bases.
@@ -171,10 +187,15 @@ impl CTypes {
             return Holds::Unproven;
         };
         let all = self.members.of.get(&id).into_iter().flatten();
-        let own: Vec<&CMember> = all
-            .map(|&(file, at)| &self.files[file].members[at])
-            .filter(|m| m.name == name && !view.excludes(&m.when))
-            .collect();
+        let mut own: Vec<&CMember> = Vec::new();
+        let mut may_have_any = false;
+        for &(file, at) in all {
+            let member = &self.files[file].members[at];
+            if member.name == name && !view.excludes(&member.when) {
+                own.push(member);
+            }
+            may_have_any |= member.name.is_empty();
+        }
         // Two of one name are in two groups of a conditional.
         let held: Vec<&CMember> = match own[..] {
             [_] => own.clone(),
@@ -188,6 +209,13 @@ impl CTypes {
             ([], _) => {}
             (_, [one]) if one.field.is_some() => return Holds::Field(one, scope.to_string()),
             _ => return Holds::Unproven,
+        }
+        // A class's own name is a name in it ([class.pre] p2), as its types' are.
+        if may_have_any
+            || scope.rsplit("::").next() == Some(name)
+            || !self.seen(view, scope, name).is_empty()
+        {
+            return Holds::Unproven;
         }
         let Some(&place) = self.members.classes.get(&id) else {
             return Holds::Absent;
