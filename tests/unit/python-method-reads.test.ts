@@ -149,6 +149,10 @@ const FILES: Record<string, string> = {
   ),
   "app/members.py": lines(
     "from functools import cached_property",
+    "from not_installed import far_property",
+    "class own_property:",
+    "    def __init__(self, func): self.func = func",
+    "    def __get__(self, instance, owner=None): return self.func(instance)",
     "class Ticket:",
     "    limit = 10",
     "    @property",
@@ -159,6 +163,10 @@ const FILES: Record<string, string> = {
     "    def idle(self): return 1",
     "    @cached_property",
     "    def summary(self): return 1",
+    "    @own_property",
+    "    def digest(self): return 1",
+    "    @far_property",
+    "    def origin(self): return 1",
     "    def hook(self): pass",
     "    def title(self): pass",
     "    def has_it(self): return self.token",
@@ -207,7 +215,7 @@ const FILES: Record<string, string> = {
     "def or_unknown(p: Path | Outer): return p.name",
     "def or_without_it(p: Path | Plain): return p.name",
     "def or_of_the_repo(p: Path | Ticket): return p.name",
-    "def typed(t: Ticket): return t.token, t.summary",
+    "def typed(t: Ticket): return t.token, t.summary, t.digest, t.origin",
   ),
 };
 
@@ -372,8 +380,8 @@ for (const layer of ["name-based", ...PYTHON_TOOLS] as const) {
       expect(unproven("Route.found_outside")).toEqual(kept);
     });
 
-    test("a property read on a value typed as its class is kept, a cached one too: no tool's answer links it", () => {
-      expect(unproven("typed")).toEqual(["summary", "token"]);
+    test("a property read on a value typed as its class is kept, whatever makes it one: no tool's answer links it", () => {
+      expect(unproven("typed")).toEqual(["digest", "origin", "summary", "token"]);
     });
 
     test("a read on a union with a type not known, or one of the repo, is kept", () => {

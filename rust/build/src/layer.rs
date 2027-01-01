@@ -1203,12 +1203,14 @@ fn apply_layer(
                     .iter()
                     .flat_map(|a| a.methods.iter().map(|dst| *dst as u64))
                     .collect();
-                let (methods, provenance) = if typed.is_empty() {
+                let (mut methods, provenance): (Vec<u64>, _) = if typed.is_empty() {
                     let named = resolver.method_read(file, edge);
                     (named.into_iter().collect(), NAME_BASED)
                 } else {
                     (typed, TYPE_BASED)
                 };
+                // A read of an accessor runs it, and gives no method.
+                methods.retain(|dst| resolver.is_plain_method(*dst));
                 // Like a member read elsewhere, one that may mean a method of the repo is told with its
                 // name alone.
                 if methods.is_empty()
@@ -1227,7 +1229,7 @@ fn apply_layer(
                     )?;
                 }
                 for dst in methods {
-                    if !resolver.is_plain_method(dst) || !value_reads.insert((*symbol_index, dst)) {
+                    if !value_reads.insert((*symbol_index, dst)) {
                         continue;
                     }
                     written += 1;
