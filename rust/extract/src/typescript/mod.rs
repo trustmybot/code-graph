@@ -16,6 +16,7 @@ pub mod paths;
 mod repair;
 mod scope;
 mod selectors;
+mod settings_reads;
 mod strings;
 mod type_uses;
 
@@ -50,7 +51,8 @@ use scope::{
     Local, Member, ModuleBindings, Receiver, ReceiverTypes, file_var, loop_var_of_file, member_of,
     pattern_names, this_class,
 };
-use strings::{Constants, holes, params_json, string_pieces, string_value};
+use settings_reads::SettingsReads;
+use strings::{Constants, holes, params_json, string_pieces};
 use type_uses::{TypeUse, in_heritage, is_type_use};
 
 /// The languages this module reads, as their TypeScript modules name them.
@@ -1284,104 +1286,6 @@ fn file_names(src: &Source16, root: Node<'_>) -> FileNames {
     FileNames { imports, declared }
 }
 
-/// The names a default or namespace import of a JSON file binds, each with its specifier (`jsonImports`).
-fn json_imports(src: &Source16, root: Node<'_>) -> HashMap<String, String> {
-    let mut bound = HashMap::new();
-    for stmt in named(root)
-        .into_iter()
-        .filter(|c| c.kind() == "import_statement")
-    {
-        let Some(spec) = field(stmt, "source")
-            .and_then(|s| literal_text(src, s))
-            .filter(|s| s.ends_with(".json"))
-        else {
-            continue;
-        };
-        let clause = named(stmt)
-            .into_iter()
-            .find(|c| c.kind() == "import_clause");
-        for c in clause.map(named).unwrap_or_default() {
-            let name = match c.kind() {
-                "identifier" => Some(c),
-                "namespace_import" => named(c).into_iter().find(|n| n.kind() == "identifier"),
-                _ => None,
-            };
-            if let Some(name) = name {
-                bound.insert(text(src, name), spec.clone());
-            }
-        }
-    }
-    bound
-}
-
-/// The key path a use of a name reads by static access on it (`staticKeyPath`); `None` for a use
-/// in a type or a write.
-fn static_key_path(src: &Source16, name: Node<'_>) -> Option<Vec<String>> {
-    let mut path = Vec::new();
-    let mut at = name;
-    while let Some(up) = at
-        .parent()
-        .filter(|up| field(*up, "object").is_some_and(|o| o.id() == at.id()))
-    {
-        let part = match up.kind() {
-            "member_expression" => {
-                let property = field(up, "property");
-                let called = up.parent().is_some_and(|c| {
-                    c.kind() == "call_expression"
-                        && field(c, "function").is_some_and(|f| f.id() == up.id())
-                });
-                property
-                    .filter(|p| p.kind() == "property_identifier" && !called)
-                    .map(|p| text(src, p))
-            }
-            "subscript_expression" => field(up, "index")
-                .filter(|i| i.kind() == "string")
-                .and_then(|i| string_value(i, src)),
-            _ => None,
-        };
-        let Some(part) = part else {
-            break;
-        };
-        path.push(part);
-        at = up;
-    }
-    let around = ancestors(at).find(|u| u.kind() != "member_expression");
-    if around.is_some_and(|p| p.kind() == "type_query") {
-        return None;
-    }
-    if written_chain(name) {
-        None
-    } else {
-        Some(path)
-    }
-}
-
-/// Whether a chain on a name is written by an assignment, an update or a delete (`writtenChain`).
-fn written_chain(name: Node<'_>) -> bool {
-    let mut top = name;
-    while let Some(up) = top.parent().filter(|up| {
-        CHAIN_LINKS.contains(&up.kind()) && field(*up, "object").is_some_and(|o| o.id() == top.id())
-    }) {
-        top = up;
-    }
-    if top.id() == name.id() {
-        return false;
-    }
-    let Some(up) = top.parent() else {
-        return false;
-    };
-    let is_top = |f: Option<Node<'_>>| f.is_some_and(|f| f.id() == top.id());
-    match up.kind() {
-        "assignment_expression" | "augmented_assignment_expression" => is_top(field(up, "left")),
-        "update_expression" => is_top(field(up, "argument")),
-        "unary_expression" => {
-            field(up, "operator").is_some_and(|o| o.kind() == "delete")
-                && is_top(field(up, "argument"))
-        }
-        _ => false,
-    }
-}
-
 /// The text of a pair's `description:` value built from string literals (`descriptionText`).
 fn description_text(src: &Source16, pair: Node<'_>) -> Option<String> {
     let key = field(pair, "key")?;
@@ -1490,7 +1394,8 @@ struct Walk<'t, 's> {
     /// For each path read as unknown, the keys of the edges written so.
     referenced_unknown: HashMap<String, HashSet<String>>,
     unfinished: Vec<UnfinishedPath>,
-    settings_data: HashMap<String, String>,
+    /// The names and loads that are a JSON file's object.
+    settings: SettingsReads,
     made: HashMap<usize, usize>,
     around: HashMap<usize, Around>,
     /// The `static_modifiers` of each class body met so far.
@@ -1561,33 +1466,32 @@ impl<'t> Walk<'t, '_> {
         self.imported.get(name).map(|(_, source)| source.clone())
     }
 
-    /// A static key read on a JSON import's name (`keyRead`).
-    fn key_read(&mut self, scope: usize, at: Node<'_>) {
-        let name = self.text(at);
-        let Some(file) = self.settings_data.get(&name).cloned() else {
-            return;
+    /// The keys of a JSON file read at `node`, a name that holds its object or a load of it, each once
+    /// for the scope.
+    fn key_reads(&mut self, scope: usize, node: Node<'t>) {
+        let is_value = |n: Node<'_>| {
+            in_value_position(n, self.typed) && !kind_in(n.parent(), &["export_specifier"])
         };
-        if local_binding(at, &name, self.src).is_some() {
-            return;
+        let reads = self
+            .settings
+            .read_at(self.src, node, &self.loads, &self.types, is_value);
+        for read in reads {
+            let setting = setting_name(&read.path);
+            let file = read.file;
+            if !self.first_use(format!("{scope}\u{0}reads_config\u{0}{file}\u{0}{setting}")) {
+                continue;
+            }
+            self.out.push_edge(ExtractedEdge {
+                src: scope,
+                kind: "reads_config".to_string(),
+                dst_name: setting,
+                line: line(read.at),
+                hint: Some(file),
+                pos: Some(start(read.at)),
+                key: Some(read.path),
+                ..Default::default()
+            });
         }
-        let Some(path) = static_key_path(self.src, at).filter(|p| !p.is_empty()) else {
-            return;
-        };
-        let setting = setting_name(&path);
-        let key = format!("{scope}\u{0}reads_config\u{0}{file}\u{0}{setting}");
-        if !self.first_use(key) {
-            return;
-        }
-        self.out.push_edge(ExtractedEdge {
-            src: scope,
-            kind: "reads_config".to_string(),
-            dst_name: setting,
-            line: line(at),
-            hint: Some(file),
-            pos: Some(start(at)),
-            key: Some(path),
-            ..Default::default()
-        });
     }
 
     /// Whether no edge of this key is written yet; it now is.
@@ -2042,6 +1946,9 @@ impl<'t> Walk<'t, '_> {
                 at: node,
             });
         }
+        if t == "call_expression" || t == "await_expression" {
+            self.key_reads(at.scope, node);
+        }
         if t == "jsx_attribute" {
             for used in selectors::selector_uses(src, node) {
                 self.push_once(ExtractedEdge {
@@ -2273,9 +2180,7 @@ impl<'t> Walk<'t, '_> {
             }
             self.either_way(|walk| walk.module_use(node, at.scope));
             self.keep_read(node, at.scope);
-            if t == "identifier" {
-                self.key_read(at.scope, node);
-            }
+            self.key_reads(at.scope, node);
         } else if CHAIN_LINKS.contains(&t) && in_value_position(node, self.typed) {
             self.either_way(|walk| walk.member_read(node, at.scope));
         } else if let Some(base) = extended(node) {
@@ -3030,6 +2935,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
     let mut types = ReceiverTypes::new(&text, root);
     let loads = Loads::new(&text, root, &types, &names, &imported, typed);
     types.loaded = loads.held_names();
+    let settings = SettingsReads::new(&text, root, &loads, &types);
     let mut walk = Walk {
         src: &text,
         typed,
@@ -3046,7 +2952,7 @@ pub fn extract_typescript(language: &str, rel_path: &str, src: &str) -> Result<E
         new_keys: Vec::new(),
         referenced_unknown: HashMap::new(),
         unfinished: Vec::new(),
-        settings_data: json_imports(&text, root),
+        settings,
         made: HashMap::new(),
         around: HashMap::new(),
         static_modifiers: HashSet::new(),

@@ -536,13 +536,18 @@ impl<'t, 's> Loads<'t, 's> {
         let Binder::Node(binder) = types.binder(node, &name) else {
             return None;
         };
-        if !is_const(self.src, binder) && self.written.contains(&name) {
+        if !self.keeps_value(binder, &name) {
             return None;
         }
         self.held.get(&(binder.id(), name)).filter(|taken| {
             let (Taken::Name { module, .. } | Taken::Module { module }) = taken;
             !self.unfinished.is_unknown(module)
         })
+    }
+
+    /// Whether the variable `name`, bound by `binder`, holds for good what it is declared with.
+    pub(super) fn keeps_value(&self, binder: Node<'_>, name: &str) -> bool {
+        is_const(self.src, binder) || !self.written.contains(name)
     }
 
     /// The module an expression is: a name that holds one, or a load itself, an `import()` awaited.
