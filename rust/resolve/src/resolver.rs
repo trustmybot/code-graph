@@ -1635,13 +1635,72 @@ impl Resolver {
         self.type_target(from, &of_type)
     }
 
+    /// The type of each name a TypeScript or JavaScript file gives a type by: what its import, or the
+    /// module it loads, brings under the name, else the one type its top declares. A type that only a
+    /// scope below the top declares is none of them: the file's own lookup has settled those.
+    fn script_types(&self, path: &str, name: &str) -> Vec<&Candidate> {
+        let bound_in = |names: &HashMap<String, HashMap<String, Option<ImportBinding>>>| {
+            names.get(path).and_then(|n| n.get(name)).cloned()
+        };
+        let bound = bound_in(&self.import_bindings).or_else(|| bound_in(&self.loaded_names));
+        let Some(bound) = bound else {
+            return self.type_at_top(path, name);
+        };
+        let Some(ImportBinding {
+            file: Some(file),
+            name,
+            module: None,
+        }) = bound
+        else {
+            return Vec::new();
+        };
+        match self.origin_of(&file, &name) {
+            Ok(Some(Origin::Declared { path, name })) => self.type_at_top(&path, &name),
+            Ok(Some(Origin::Symbol(id))) => self
+                .candidate(id)
+                .filter(|c| c.kind == labels::TYPE)
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The type the top of the script `path` declares as `name`, none when that is not one. Where a
+    /// scope below the top has a type of the name too, it is the one the file says it exports.
+    fn type_at_top(&self, path: &str, name: &str) -> Vec<&Candidate> {
+        let classes: Vec<&Candidate> = self.at_top(path, name).filter(|c| c.is_class()).collect();
+        let types = if classes.len() == 1 && self.types_at(path, name).is_empty() {
+            classes
+        } else {
+            self.types_at(path, name)
+        };
+        if types.len() < 2 {
+            return types;
+        }
+        let exports = self.exports.get(path).into_iter().flatten();
+        let exported = exports.filter_map(|e| match e {
+            ExtractedExport::Name {
+                original,
+                source: None,
+                target: Some(id),
+                ..
+            } if original == name => Some(*id as u64),
+            _ => None,
+        });
+        let exported: HashSet<u64> = exported.collect();
+        types
+            .into_iter()
+            .filter(|t| exported.contains(&t.id))
+            .collect()
+    }
+
     /// The field a TypeScript or JavaScript access reaches: the one the type of its object, or for
     /// `on_type` the type itself, declares under that name, or the nearest type it extends does. A
     /// method of the name, a parent that is not known, or two fields leave it unproven.
     fn script_field(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
         let on_type = (edge.bound.as_deref() == Some(ON_TYPE)).then_some(1);
         let mut names = edge.hint.as_deref()?.split('.');
-        let mut types = self.types_named(from, names.next()?, Some(edge.line));
+        let mut types = self.script_types(from, names.next()?);
         for name in names {
             types = types
                 .iter()
@@ -1674,7 +1733,7 @@ impl Resolver {
             for t in types {
                 if seen.insert(t.id) {
                     let bases = t.bases.iter().flatten();
-                    ahead.extend(bases.map(|base| self.types_named(&t.path, base, t.line)));
+                    ahead.extend(bases.map(|base| self.script_types(&t.path, base)));
                 }
             }
         }

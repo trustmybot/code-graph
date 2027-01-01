@@ -193,6 +193,207 @@ export function open() {
 }
 `;
 
+/** A class each form below hides, and the accesses beside the form that still mean it. `to:<name>` ends the line of a field, `is:<name>` that of an access of it, and `is:none` that of one that proves no field. */
+const OUTER = `export class Cart {
+  count = 0; // to:outer
+  static limit = 1; // to:outer-limit
+  solo() { return this.count; } // is:outer
+}
+export function beside() {
+  const c = new Cart();
+  Cart.limit; // is:outer-limit
+  c.count = 1; // is:outer
+  const { count } = c; // is:outer
+  return [count, c.count]; // is:outer
+}
+`;
+
+/** What hides the outer type, each in a file of its own after OUTER. */
+const HIDING_JS: Record<string, string> = {
+  "a local class": `export function l() {
+  class Cart {
+    count = 2; // to:inner
+    static limit = 2; // to:inner-limit
+    solo() {
+      this.count = 1; // is:inner
+    }
+  }
+  const c = new Cart();
+  c.count = 1; // is:inner
+  const { count } = c; // is:inner
+  Cart.limit; // is:inner-limit
+  return [count, c.count]; // is:inner
+}
+`,
+  "a local class without the field": `export function l() {
+  class Cart { other = 1; }
+  const c = new Cart();
+  c.count; // is:none
+  Cart.limit; // is:none
+  return c.other;
+}
+`,
+  "a local class of a case": `export function l(n) {
+  switch (n) {
+    case 1: class Cart { count = 4; } // to:case
+    default: {
+      const c = new Cart();
+      Cart.limit; // is:none
+      return c.count; // is:case
+    }
+  }
+}
+`,
+  "a local class it extends": `class Plain { kept = 0; } // to:plain
+export function l() {
+  class Plain { other = 1; }
+  class Sub extends Plain { own = 1; }
+  const sub = new Sub();
+  return sub.kept; // is:none
+}
+export function right() {
+  class Sub extends Plain { own = 1; }
+  const sub = new Sub();
+  return sub.kept; // is:plain
+}
+`,
+  "a parameter": `export function l(Cart) {
+  const c = new Cart();
+  Cart.limit; // is:none
+  return c.count; // is:none
+}
+`,
+  "a variable of a block": `export function l() {
+  Cart.limit; // is:none
+  if (beside) { var Cart = { limit: 1 }; }
+}
+`,
+  "a class expression's own name": `export const Named = class Cart {
+  static other = 1;
+  run() { return Cart.limit; } // is:none
+};
+`,
+};
+
+const HIDING_TS: Record<string, string> = {
+  "a local class of a parameter's type": `export function l() {
+  class Cart { count = 2; } // to:inner
+  return (c: Cart) => c.count; // is:inner
+}
+export function right(c: Cart) {
+  return c.count; // is:outer
+}
+`,
+  "a local class without the field of a parameter's type": `export function l() {
+  class Cart { other = 2; }
+  return ({ count }: Cart) => count; // is:none
+}
+export function right({ count }: Cart) { // is:outer
+  return count;
+}
+`,
+  "a local interface": `export function l(outer: Cart) {
+  interface Cart { count: number } // to:interface
+  const c: Cart = outer;
+  outer.count; // is:outer
+  Cart.limit; // is:outer-limit
+  return c.count; // is:interface
+}
+`,
+  "a local alias": `export function l() {
+  type Cart = { count: number }; // to:alias
+  return (c: Cart) => c.count; // is:alias
+}
+`,
+  "a local enum": `export function l() {
+  enum Cart { count, limit }
+  const of = (c: Cart) => c.count; // is:none
+  return [of, Cart.limit]; // is:none
+}
+`,
+  "a local namespace": `namespace Within {
+  namespace Cart { export const limit = 1; } // to:inner-limit
+  export const read = () => Cart.limit; // is:inner-limit
+  export const typed = (c: Cart) => c.count; // is:outer
+}
+namespace Lacks {
+  namespace Cart { export const other = 1; }
+  export const read = () => Cart.limit; // is:none
+}
+`,
+  "a type parameter": `export function l<Cart extends { count: number }>(c: Cart) {
+  Cart.limit; // is:outer-limit
+  return c.count; // is:none
+}
+`,
+  "a parameter, which is no type": `export function l(Cart: any) {
+  return (c: Cart) => c.count; // is:outer
+}
+`,
+  "a class of another block of the namespace": `export namespace Shop {
+  export class Cart { static limit = 5; count = 5; } // to:shop
+}
+export namespace Shop {
+  export const read = (c: Cart) => c.count; // is:shop
+  export const made = () => new Cart().count;
+  export const fixed = () => Cart.limit; // is:shop
+}
+`,
+  "a name of another block of the namespace": `export namespace Shop {
+  export let tint = 1; // to:tint
+  export const read = () => tint; // is:tint
+  export namespace Deep { export function tint() {} }
+  export namespace Deep { export const read = () => [tint]; } // is:none
+}
+export namespace Shop {
+  export const again = () => tint; // is:tint
+}
+`,
+  "a nearer binding of the variable": `export function l(held: Cart) {
+  held.count; // is:outer
+  return () => {
+    enum held { count }
+    return held.count; // is:none
+  };
+}
+`,
+  "an import": `import { Cart as Far, type Shape } from "../models";
+export function l(shape: Shape, far: Far) {
+  shape.width; // is:Shape.width
+  far.count; // is:Cart.count
+  return () => {
+    interface Shape { other: number }
+    const near: Shape = { other: 1 };
+    return near.width; // is:none
+  };
+}
+`,
+  "an import, for a class another function declares": `import { Base } from "../models";
+export function other() {
+  class Base { kept = 1; }
+  return Base;
+}
+export function l(b: Base) {
+  return b.kept; // is:Base.kept
+}
+`,
+  "nothing, for a class merged with an interface": `export class Merged { own = 1; } // to:own
+export interface Merged { extra: number } // to:extra
+export function l(m: Merged) {
+  m.extra; // is:extra
+  return m.own; // is:own
+}
+`,
+};
+
+const HIDING: [form: string, file: string, text: string][] = [
+  ...Object.entries(HIDING_JS).flatMap(([form, text], n): [string, string, string][] => [
+    [`${form}, in TypeScript`, `src/hiding/both-${n}.ts`, OUTER + text],
+    [`${form}, in JavaScript`, `src/hiding/js-${n}.js`, OUTER + text],
+  ]),
+  ...Object.entries(HIDING_TS).map(([form, text], n): [string, string, string] => [form, `src/hiding/ts-${n}.ts`, OUTER + text]),
+];
+
 const FILES: Record<string, string> = {
   ".gitignore": ".code-graph/\n",
   "tsconfig.json": JSON.stringify({ compilerOptions: { strict: false, allowJs: true, target: "es2022", module: "esnext", moduleResolution: "bundler" } }),
@@ -200,6 +401,7 @@ const FILES: Record<string, string> = {
   "src/uses.ts": USES,
   "src/more.ts": MORE,
   "src/stock.js": JS,
+  ...Object.fromEntries(HIDING.map(([, file, text]) => [file, text])),
 };
 
 /** Where the comment `// site:<marker>` is written, as `file:line`. */
@@ -213,8 +415,11 @@ function placeOf(marker: string): string {
 
 type Strategy = "name-based" | "type-based";
 
+/** An edge: where the access is, what it says, and where the field is declared. */
+type FieldEdge = { place: string; edge: string; to: string; strategy: string };
+
 let project: string;
-const graphs = new Map<Strategy, { db: Database; edges: { place: string; edge: string; strategy: string }[] }>();
+const graphs = new Map<Strategy, { db: Database; edges: FieldEdge[] }>();
 
 beforeAll(async () => {
   project = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-ts-field-edges-")));
@@ -225,11 +430,11 @@ beforeAll(async () => {
     await buildLayer(db, project, sha, strategy, { force: true, strategy });
     const edges = db
       .query(
-        `SELECT s.path || ':' || e.line AS place, s.qualified_name || ' ' || CASE e.kind WHEN 'reads_field' THEN 'reads' ELSE 'writes' END || ' ' || d.qualified_name AS edge, e.strategy
+        `SELECT s.path || ':' || e.line AS place, s.qualified_name || ' ' || CASE e.kind WHEN 'reads_field' THEN 'reads' ELSE 'writes' END || ' ' || d.qualified_name AS edge, d.path || ':' || d.start_line AS "to", e.strategy
            FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
           WHERE e.layer = ? AND e.kind IN ('reads_field', 'writes_field') ORDER BY edge`,
       )
-      .all(strategy) as { place: string; edge: string; strategy: string }[];
+      .all(strategy) as FieldEdge[];
     graphs.set(strategy, { db, edges });
   }
 });
@@ -329,6 +534,25 @@ for (const strategy of ["name-based", "type-based"] as const) {
     for (const [marker, want] of Object.entries(COMPILER_ONLY)) {
       test(`${marker}: ${strategy === "type-based" ? want.join(", ") : "no edge, as no name proves it"}`, () => {
         expect(at(strategy, marker)).toEqual(strategy === "type-based" ? want : []);
+      });
+    }
+
+    for (const [form, file, text] of HIDING) {
+      test(`what hides the outer type: ${form}`, () => {
+        const lines = text.split("\n");
+        const fields = new Map(lines.flatMap((l, i) => (/ to:(\S+)$/.test(l) ? [[/ to:(\S+)$/.exec(l)![1]!, `${file}:${i + 1}`]] : [])));
+        const reached = lines.flatMap((line, i) => {
+          const field = / is:(\S+)$/.exec(line)?.[1];
+          if (field === undefined) return [];
+          const made = graphs.get(strategy)!.edges.filter((e) => e.place === `${file}:${i + 1}`);
+          const got = made.map((e) => (field.includes(".") ? e.edge.split(" ").at(-1) : ([...fields].find(([, at]) => at === e.to)?.[0] ?? e.to)));
+          return [[line.trim(), got]];
+        });
+        const want = lines.flatMap((line) => {
+          const field = / is:(\S+)$/.exec(line)?.[1];
+          return field === undefined ? [] : [[line.trim(), field === "none" ? [] : [field]]];
+        });
+        expect(reached).toEqual(want);
       });
     }
 
