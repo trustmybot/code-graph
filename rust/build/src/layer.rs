@@ -1387,6 +1387,10 @@ fn apply_layer(
                 // A file of data given to a program, such as its settings, is not run.
                 && (kind != RUNS || programs.contains(symbol_rows[proof.dst as usize].0))
                 && (kind != VALUE_REFERENCE || value_reads.insert((*symbol_index, proof.dst)))
+                // `Row::new` has the edge of the constructor's reference to `Row` where a tool gives it.
+                && !(kind == TYPE_USE
+                    && edge.hint.as_deref() == Some(CONSTRUCTOR_REFERENCE)
+                    && value_reads.contains(&(*symbol_index, proof.dst)))
                 && (kind != TYPE_USE || type_uses.insert((*symbol_index, proof.dst)))
             {
                 // These two use nothing, so they are no references of the layer's count.

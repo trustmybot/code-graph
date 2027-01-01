@@ -9,6 +9,7 @@ use code_graph_extract::contract::{JavaName, JavaScope};
 use code_graph_extract::java::builtins::{BUILTINS, Inherited};
 use std::cell::Cell;
 use std::hash::Hash;
+use std::iter;
 use std::rc::Rc;
 
 /// The types outside the repo whose members the language's own rules give, each with the kind of
@@ -177,6 +178,10 @@ impl Resolver {
             }
             JavaName::Value | JavaName::Method => {
                 let holder = self.java_type_used(from, names, used).ok()??;
+                // The name before a dot is a use of the type itself.
+                if edge.kind == TYPE_USE {
+                    return Some(holder);
+                }
                 if edge.call == Some(1) || edge.kind == VALUE_REFERENCE {
                     sole(&self.own_methods(self.candidate(holder)?, &edge.dst_name))?
                 } else {
@@ -313,6 +318,21 @@ impl Resolver {
         let Some((mut at, members)) = first else {
             return Ok(None);
         };
+        // A type around the name that declares the type, or one around that, may inherit a variable of
+        // the name, which comes first (6.4.2). One that only a type outside the repo may have is let
+        // be: a type beside a field of its name is rare, and a type that implements one is not.
+        if used.is == JavaName::Value && inherited.is_none() {
+            let holder = |id: u64| self.candidate(self.candidate(id)?.parent?);
+            let mut around = iter::successors(holder(at), |c| holder(c.id));
+            let has_variable = |c: &Candidate| {
+                let field = self.java_member(c.id, &used.name, JavaName::Constant);
+                matches!(field, Ok(Some(_)))
+            };
+            let in_file = |c: &&Candidate| c.path == from && c.kind == labels::TYPE;
+            if around.by_ref().take_while(in_file).any(has_variable) {
+                return Err(NotKnown);
+            }
+        }
         for member in members {
             // In an expression `Outer.Inner` is a field of the name before it is a member type (6.5.2).
             if used.is == JavaName::Value

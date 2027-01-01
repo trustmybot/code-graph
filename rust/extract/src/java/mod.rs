@@ -24,7 +24,7 @@ use crate::tree16::{
     end_line, named, normalized_hash_with, signature_of, start, start_line,
 };
 use builtins::{BUILTINS, JAVA_LANG_TYPES};
-use type_uses::{Named, kept, last_name, members_declared, type_use_at};
+use type_uses::{Named, Written, declared_in, kept, last_name, members_declared, type_use_at};
 
 /// The grammar's node types for a comment.
 const JAVA_COMMENTS: &[&str] = &["line_comment", "block_comment"];
@@ -302,7 +302,8 @@ fn writes_its_first_run(constructor: Node<'_>) -> bool {
 }
 
 /// The simple names an expression or a type before a `.` or a `::` is written by, `Outer` and `Inner`
-/// in `Outer.Inner`; None for any other expression.
+/// in `Outer.Inner`, or the part of an annotation's name before its last `.`; None for any other
+/// expression.
 fn names_written(node: Node<'_>, src: &Source16) -> Option<Vec<String>> {
     match node.kind() {
         "identifier" => Some(vec![src.text(node)]),
@@ -310,6 +311,11 @@ fn names_written(node: Node<'_>, src: &Source16) -> Option<Vec<String>> {
             let field = node.child_by_field_name("field")?;
             let mut names = names_written(node.child_by_field_name("object")?, src)?;
             names.push((field.kind() == "identifier").then(|| src.text(field))?);
+            Some(names)
+        }
+        "scoped_identifier" => {
+            let mut names = names_written(node.child_by_field_name("scope")?, src)?;
+            names.push(src.text(node.child_by_field_name("name")?));
             Some(names)
         }
         _ => qualified_type_name(node, src),
@@ -681,7 +687,7 @@ struct Java<'a, 't> {
     /// The names read as values, the member accesses and the method references, each as a call is.
     uses: Vec<(Node<'t>, usize, Option<usize>)>,
     /// The uses of a type, each as a call is.
-    type_uses: Vec<(Node<'t>, usize, Option<usize>)>,
+    type_uses: Vec<(Written<'t>, usize, Option<usize>)>,
 }
 
 /// The lookups of the second pass, over what the first found.
@@ -1031,8 +1037,8 @@ impl<'a, 't> Java<'a, 't> {
         {
             self.uses.push((node, scope, type_decl));
         }
-        if let Some(name) = type_use_at(node) {
-            self.type_uses.push((name, scope, type_decl));
+        if let Some(written) = type_use_at(node) {
+            self.type_uses.push((written, scope, type_decl));
         }
         // What a type declaration writes before its body, such as its annotations, is in the scope
         // around the type, not in the type's own (6.3).
@@ -1220,16 +1226,8 @@ impl<'t> Lookup<'_, '_, 't> {
             types: HashMap::new(),
             builtin: HashSet::new(),
         };
-        for m in body_members(decl.node) {
-            let Some(&member) = self.java.types.get(&m.id()) else {
-                continue;
-            };
-            let name = m
-                .child_by_field_name("name")
-                .map(|n| self.text(n))
-                .unwrap_or_default();
-            result.types.entry(name).or_default().push(member);
-        }
+        let own = self.declared.get(&t);
+        result.types.extend(own.cloned().unwrap_or_default());
         // A class that names no superclass extends the one its kind gives it; an interface has Object's public members.
         if superclass_of(decl.node).is_none()
             && let Some(given) = BUILTINS.inherited.get(kind)
@@ -1248,10 +1246,16 @@ impl<'t> Lookup<'_, '_, 't> {
                 return None;
             };
             let inherited = self.members_of(found, &in_seen)?;
-            for (n, ds) in &inherited.types {
-                let known = result.types.entry(n.clone()).or_default();
-                known.extend(ds);
-                known.truncate(2);
+            let hidden = |n: &String| own.is_some_and(|own| own.contains_key(n));
+            for (n, ds) in inherited.types.iter().filter(|(n, _)| !hidden(n)) {
+                // A private one is not inherited.
+                let passed = |d: &&usize| !has_modifier(self.decl(**d).node, "private");
+                let passed: Vec<usize> = ds.iter().filter(passed).copied().collect();
+                if !passed.is_empty() {
+                    let known = result.types.entry(n.clone()).or_default();
+                    known.extend(passed);
+                    known.truncate(2);
+                }
             }
             result.builtin.extend(inherited.builtin.iter().cloned());
         }
@@ -1292,14 +1296,8 @@ impl<'t> Lookup<'_, '_, 't> {
             } else if let Some(&t) = self.java.types.get(&at.id())
                 && at.child_by_field_name("body") == Some(inner)
             {
-                match self.members_of(t, &[]) {
-                    Some(members) if members.builtin.contains(name) => return Found::Unknown,
-                    Some(members) => match members.types.get(name).map(Vec::as_slice) {
-                        Some([one]) => return Found::Decl(*one),
-                        Some(_) => return Found::Unknown,
-                        None => {}
-                    },
-                    None => return Found::Unknown,
+                if let Some(found) = self.member_type(t, name, &[]) {
+                    return found;
                 }
             } else if at.kind() == "class_body"
                 && at
@@ -1328,24 +1326,32 @@ impl<'t> Lookup<'_, '_, 't> {
         self.type_not_hidden(name, from, &[])
     }
 
+    /// The member type `name` of the type `t`, or that it is not known; None when the type has none. One
+    /// the type itself declares hides any it inherits (8.5, 9.5), so it is the one whatever is above the
+    /// type.
+    fn member_type(&self, t: usize, name: &str, seen: &[usize]) -> Option<Found> {
+        match declared_in(&self.declared, t, name) {
+            [] => {}
+            [one] => return Some(Found::Decl(*one)),
+            _ => return Some(Found::Unknown),
+        }
+        let Some(members) = self.members_of(t, seen) else {
+            return Some(Found::Unknown);
+        };
+        if members.builtin.contains(name) {
+            return Some(Found::Unknown);
+        }
+        members.types.get(name).map(|found| match found[..] {
+            [one] => Found::Decl(one),
+            _ => Found::Unknown,
+        })
+    }
+
     /// `type_named` for a name no local class or type parameter in scope has.
     fn type_not_hidden(&self, name: &str, from: Option<usize>, seen: &[usize]) -> Found {
-        let mut at = from;
-        while let Some(t) = at {
-            let Some(members) = self.members_of(t, seen) else {
-                return Found::Unknown;
-            };
-            if members.builtin.contains(name) {
-                return Found::Unknown;
-            }
-            if let Some(found) = members.types.get(name) {
-                return if found.len() == 1 {
-                    Found::Decl(found[0])
-                } else {
-                    Found::Unknown
-                };
-            }
-            at = self.decl(t).outer;
+        let mut around = iter::successors(from, |&t| self.decl(t).outer);
+        if let Some(found) = around.find_map(|t| self.member_type(t, name, seen)) {
+            return found;
         }
         if let Some(&top) = self.top_types.get(name) {
             return Found::Decl(top);
@@ -1404,10 +1410,10 @@ impl<'t> Lookup<'_, '_, 't> {
             return None;
         };
         for member in members {
-            at = match self.members_of(at, &[])?.types.get(member)?[..] {
-                [one] => one,
-                _ => return None,
+            let Found::Decl(found) = self.member_type(at, member, &[])? else {
+                return None;
             };
+            at = found;
         }
         Some(at)
     }
@@ -1642,8 +1648,16 @@ impl<'t> Lookup<'_, '_, 't> {
         {
             return None;
         }
-        let name = object.child_by_field_name("object")?;
-        let name = (name.kind() == "identifier").then(|| self.text(name))?;
+        let name = names_written(object.child_by_field_name("object")?, self.java.src)?;
+        self.type_around(&name, from)
+    }
+
+    /// The type around `from`, itself included, that `name` before a `.this` names (15.8.4), when it is
+    /// written by its simple name.
+    fn type_around(&self, name: &[String], from: Option<usize>) -> Option<usize> {
+        let [name] = name else {
+            return None;
+        };
         iter::successors(from, |&t| self.decl(t).outer).find(|&t| {
             let decl = self.decl(t);
             decl.kind.is_some() && decl.name.rsplit('.').next() == Some(name.as_str())
@@ -1968,10 +1982,18 @@ impl<'t> Lookup<'_, '_, 't> {
         if self.may_be_variable(&text) || !self.imports.static_on_demand.is_empty() {
             return None;
         }
-        match self.type_named(&text, from, &[]) {
-            Found::Decl(t) => Some(t),
-            _ => None,
+        let Found::Decl(t) = self.type_named(&text, from, &[]) else {
+            return None;
+        };
+        // Out to the type that has it, a type with an unknown one above may inherit a variable of the
+        // name: the resolver, which reads the other files, tells.
+        for at in iter::successors(from, |&at| self.decl(at).outer) {
+            self.members_of(at, &[])?;
+            if self.member_type(at, &text, &[]).is_some() {
+                break;
+            }
         }
+        Some(t)
     }
 
     /// Whether a variable of the file or a single static import may have the name, whose meaning comes

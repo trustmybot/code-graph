@@ -237,11 +237,12 @@ fn refs_into(db: &Connection, ids: &[i64], kinds: &[&str]) -> rusqlite::Result<V
         .collect()
 }
 
-/// The code that names a class of `ids` in a type, the class itself and its own members left out.
+/// The code that names a class of `ids` in a type, the class itself and what is written in it left out.
 fn type_users(db: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<RefInto>> {
     let sql = format!(
         "SELECT DISTINCT s.id, s.qualified_name, s.kind, s.path, e.dst_id AS target FROM edges e {NAMED_SOURCE} JOIN symbols d ON d.id = e.dst_id
         WHERE e.dst_id IN (SELECT value FROM json_each(?)) AND e.kind = '{TYPE_USE_EDGE}' AND d.kind = '{TYPE_KIND}' AND s.id <> d.id AND s.parent_id IS NOT d.id
+          AND NOT EXISTS (WITH RECURSIVE around(id) AS (SELECT s.parent_id UNION SELECT p.parent_id FROM symbols p JOIN around a ON p.id = a.id) SELECT 1 FROM around WHERE id = d.id)
         ORDER BY s.path, s.id"
     );
     db.prepare_cached(&sql)?
