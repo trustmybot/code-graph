@@ -328,8 +328,9 @@ export type Meaning =
 //   `mod` line of any name; `module` as in placed, and `by_path` when a
 //   `#[path]` moves it; `includes` is the file an `include!` takes in, a path from the file's folder;
 // - included: a Rust file takes in the file at `path`, from its own folder, by an `include!` in any place;
-// - header: what a C or C++ file declares, includes and defines as macros, for the lookup of a
-//   type's name in it and in each file that includes it (HeaderFacts in rust/extract/src/contract.rs).
+// - header: what a C or C++ file declares, includes and defines as macros, and the members of its
+//   types, for the lookup of a type's name or of a field in it and in each file that includes it
+//   (HeaderFacts in rust/extract/src/contract.rs).
 export type ExtractedExport =
   | { kind: 'name'; name: string; original: string; source: string | null; target?: number }
   | { kind: 'held'; name: string; original: string; source: string }
@@ -342,7 +343,7 @@ export type ExtractedExport =
   | { kind: 'loads'; path: string; by_path: boolean; beside: boolean; in_test: boolean }
   | { kind: 'macro'; module: string; by_path: boolean; includes?: string }
   | { kind: 'included'; path: string }
-  | { kind: 'header'; cpp: boolean; includes: unknown[]; names: unknown[]; nominated: unknown[]; macros: string[] };
+  | { kind: 'header'; cpp: boolean; includes: unknown[]; names: unknown[]; nominated: unknown[]; macros: string[]; members?: unknown[] };
 
 // What a name of a Rust module is:
 // - value: the row of a function, a tuple struct, a `const` or a `static`, on proof;
@@ -567,11 +568,14 @@ export interface ToolInput {
 }
 
 // A field node of the graph a tool may resolve an access to: its file, the qualified name of the
-// class that holds it, and its own name. Its index in ToolInput.fields is how an answer names it.
+// class that holds it, its own name, and the lines its declaration spans, from 1. Its index in
+// ToolInput.fields is how an answer names it.
 export interface ToolField {
   path: string;
   holder: string;
   name: string;
+  start: number;
+  end: number;
 }
 
 // The tool's answer for one access of ToolInput.accesses (CODE_GRAPH.md, "Edges on proof"): the
@@ -751,7 +755,8 @@ export type MadeNode =
 // LanguageTool.builtWith reads again.
 // `made` gives the nodes it found that the parser cannot (MadeNode), which the type-based layer holds.
 // `accessed` gives its answer for each access of ToolInput.accesses, in order (AccessAnswer); a tool
-// that never calls it answers no access, and the built-in rules' field edges stand.
+// that never calls it answers no access, and the built-in rules' field edges stand. `unanswered`
+// gives, by index, the accesses it has no answer for, whose edges the built-in rules decide.
 // A tool that runs as its own program, talked to while it works, answers later: `answer` may return
 // a promise. A tool that learns only from the commit's settings that it cannot run, such as pyright
 // finding no Python environment the project's config allows, answers `unavailable` with why: it

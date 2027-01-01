@@ -90,7 +90,7 @@ int typed(jar_p alias) {
 
 const CPP_HEADER = `#pragma once
 namespace shop {
-struct Mark { int line; int column; };
+struct Mark { int line; int column; int* owner; };
 class Base {
  public:
   int inherited = 0;
@@ -105,6 +105,8 @@ class Cart : public Base {
   static const int kMax = 3;
   int count_ = 0;
   Mark mark;
+  int (*hook)(int);
+  int twice_ = count_; // site:initial-value
   int slots[kMax]; // site:in-declaration
   int covered() const;
  private:
@@ -157,6 +159,13 @@ void outside(Cart& r, Cart* p, const Mark m, int count_) {
   p->mark.column = m.line; // site:both
   count_ = 2; // site:parameter
   Mark n{.line = 3}; // site:designated
+  p->Base::inherited = 4; // site:qualified-member
+  delete p->mark.owner; // site:delete-member
+  (p->hook)(5); // site:callee-in-parentheses
+  auto [line, column] = m; line = 6; // site:structured-binding
+}
+int kegs(Keg<Base>* k) {
+  return k->level; // site:template-object
 }
 }  // namespace shop
 `;
@@ -261,9 +270,14 @@ const CPP_EDGES: Record<string, string[]> = {
   both: ["shop.outside reads shop.Cart.mark", "shop.outside reads shop.Mark.line", "shop.outside writes shop.Mark.column"],
   parameter: [],
   designated: ["shop.outside writes shop.Mark.line"],
+  "qualified-member": ["shop.outside writes shop.Base.inherited"],
+  "delete-member": ["shop.outside reads shop.Cart.mark", "shop.outside reads shop.Mark.owner"],
+  "callee-in-parentheses": ["shop.outside reads shop.Cart.hook"],
+  "structured-binding": [],
 };
 
 const CPP_HEADER_EDGES: Record<string, string[]> = {
+  "initial-value": ["shop.Cart reads shop.Cart.count_"],
   "in-declaration": ["shop.Cart reads shop.Cart.kMax"],
   "template-bare": ["shop.Keg.fill writes shop.Keg.level"],
   "template-this": ["shop.Keg.fill writes shop.Keg.level"],
@@ -310,6 +324,10 @@ for (const strategy of ["name-based", "type-based"] as const) {
 
     test("a field behind a typedef of a pointer is clangd's to say", () => {
       expect(at("jar.c", "pointer-typedef")).toEqual(strategy === "type-based" ? ["typed reads jar.count"] : []);
+    });
+
+    test("a member of an object whose type has template arguments is clangd's to say", () => {
+      expect(at("cart.cc", "template-object")).toEqual(strategy === "type-based" ? ["shop.kegs reads shop.Keg.level"] : []);
     });
 
     test("an edge says which strategy proved it", () => {
