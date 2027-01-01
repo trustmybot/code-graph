@@ -74,7 +74,7 @@ impl SettingsReads {
             ..Self::default()
         };
         for call in descendants_of_type(root, &["call_expression"]) {
-            if let Some((node, settings)) = json_load(src, call, loads, types) {
+            if let Some((node, settings)) = json_load(src, call, loads) {
                 reads.loads.insert(node.id(), settings);
             }
         }
@@ -267,13 +267,8 @@ fn json_load<'t>(
     src: &Source16,
     call: Node<'t>,
     loads: &Loads<'t, '_>,
-    types: &ReceiverTypes<'t, '_>,
 ) -> Option<(Node<'t>, Settings)> {
-    let function = field(call, "function")?;
-    let module = function.kind() == "import";
-    if !module && (function.kind() != "identifier" || text(src, function) != "require") {
-        return None;
-    }
+    let module = loads.of_call(call)?.import;
     let path = arguments_of(call).into_iter().next()?;
     let file = literal_text(src, path).filter(|p| is_json(p) && (module || p.starts_with('.')))?;
     let node = if module {
@@ -281,7 +276,7 @@ fn json_load<'t>(
             .parent()
             .filter(|up| up.kind() == "await_expression")?
     } else {
-        loads.is_free(function, "require", types).then_some(call)?
+        call
     };
     let path = Vec::new();
     Some((node, Settings { file, path, module }))

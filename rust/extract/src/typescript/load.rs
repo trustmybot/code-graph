@@ -1,6 +1,7 @@
 //! The modules a TypeScript or JavaScript file loads by a call, `import(p)` or `require(p)`: the
 //! path of each when the file itself gives it or names the constants of other files it is made of
-//! (paths.rs), and the names the file takes from the module. The same reading of paths serves the
+//! (paths.rs), and the names the file takes from the module. A `require` that Node's `createRequire`
+//! makes for the file itself counts as the module system's. The same reading of paths serves the
 //! files it runs and reads (files.rs).
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -44,7 +45,7 @@ pub struct LoadedName {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Load {
     /// Whether it is an `import()`, which gives a promise of its module.
-    import: bool,
+    pub(super) import: bool,
     pub module: Option<String>,
     pub written: String,
     pub names: Vec<LoadedName>,
@@ -201,35 +202,108 @@ impl<'t, 's> Loads<'t, 's> {
             unchanged: RefCell::default(),
             uses: OnceCell::new(),
         };
-        let calls: Vec<(Node<'t>, Node<'t>, bool)> =
-            descendants_of_type(root, &["call_expression"])
-                .into_iter()
-                .filter_map(|call| {
-                    let function = field(call, "function")?;
-                    let import = function.kind() == "import";
-                    let loads = if import {
-                        !in_a_type(src, call, typed)
-                    } else {
-                        function.kind() == "identifier"
-                            && text(src, function) == "require"
-                            && loads.is_free(function, "require", types)
-                    };
-                    let path = arguments_of(call).into_iter().next().filter(|_| loads)?;
-                    Some((call, path, import))
-                })
-                .collect();
-        // A literal's module first: a path may be made with a `join` that `require("path")` gives.
-        let (plain, made): (Vec<_>, Vec<_>) = calls
-            .into_iter()
-            .partition(|(_, path, _)| bare(*path).kind() == "string");
-        // A path may be made of a name a pattern takes from a module, so what holds one is read before.
-        for calls in [plain, made] {
-            for (call, path, import) in calls {
-                loads.add(call, path, import, types);
+        let all = descendants_of_type(root, &["call_expression"]);
+        let mut calls = Vec::new();
+        for call in &all {
+            let Some(function) = field(*call, "function") else {
+                continue;
+            };
+            let import = function.kind() == "import";
+            let loading = if import {
+                !in_a_type(src, *call, typed)
+            } else {
+                function.kind() == "identifier"
+                    && text(src, function) == "require"
+                    && loads.is_free(function, "require", types)
+            };
+            if let Some(path) = arguments_of(*call).first().filter(|_| loading) {
+                calls.push((*call, *path, import));
             }
-            loads.hold_again(root, types);
         }
+        // A literal's module first: a path may be made with a `join` that `require("path")` gives,
+        // and a `require` with the `createRequire` that `require("module")` gives.
+        let is_plain = |(_, path, _): &(Node<'t>, Node<'t>, bool)| bare(*path).kind() == "string";
+        let (plain, mut made): (Vec<_>, Vec<_>) = calls.into_iter().partition(is_plain);
+        loads.add_all(plain, types);
+        let (plain, more): (Vec<_>, Vec<_>) = loads
+            .calls_of_created(&all, types)
+            .into_iter()
+            .partition(is_plain);
+        if !plain.is_empty() {
+            loads.add_all(plain, types);
+        }
+        made.extend(more);
+        // A path may be made of a name a pattern takes from a module, so what holds one is read before.
+        loads.add_all(made, types);
         loads
+    }
+
+    /// Records each of these loads, its call, its path and whether it is an `import()`; then what the
+    /// names given a module hold, those of a namespace import too, which needs no load.
+    fn add_all(&mut self, calls: Vec<(Node<'t>, Node<'t>, bool)>, types: &ReceiverTypes<'t, 's>) {
+        for (call, path, import) in calls {
+            self.add(call, path, import, types);
+        }
+        self.hold_again(self.root, types);
+    }
+
+    /// The calls among `calls` of a `require` that Node's `createRequire` makes for this file, which
+    /// is the module system's: of a variable that holds one for good, or of the one just made.
+    fn calls_of_created(
+        &self,
+        calls: &[Node<'t>],
+        types: &ReceiverTypes<'t, 's>,
+    ) -> Vec<(Node<'t>, Node<'t>, bool)> {
+        let created: HashSet<Node<'t>> = calls
+            .iter()
+            .copied()
+            .filter(|call| self.creates_own_require(*call, types))
+            .collect();
+        if created.is_empty() {
+            return Vec::new();
+        }
+        let is_created = |function: Node<'t>| {
+            if function.kind() != "identifier" {
+                return created.contains(&bare(function));
+            }
+            let name = text(self.src, function);
+            let Binder::Node(declarator) = types.binder(function, &name) else {
+                return false;
+            };
+            // A parameter's default is no proof of what it holds.
+            declarator.kind() == "variable_declarator"
+                && field(declarator, "name").is_some_and(|n| n.kind() == "identifier")
+                && self.keeps_value(declarator, &name)
+                && field(declarator, "value").is_some_and(|v| created.contains(&bare(v)))
+        };
+        calls
+            .iter()
+            .filter(|call| field(**call, "function").is_some_and(is_created))
+            .filter_map(|call| Some((*call, *arguments_of(*call).first()?, false)))
+            .collect()
+    }
+
+    /// Whether `call` is one of Node's `createRequire` for this file, by `import.meta.url`,
+    /// `import.meta.filename` or `__filename`.
+    fn creates_own_require(&self, call: Node<'t>, types: &ReceiverTypes<'t, 's>) -> bool {
+        let creates = field(call, "function")
+            .and_then(|callee| self.library_name(bare(callee), "module", types))
+            .is_some_and(|name| name == "createRequire");
+        let Some(file) = arguments_of(call).first().map(|f| bare(*f)) else {
+            return false;
+        };
+        let named = match file.kind() {
+            "identifier" => text(self.src, file) == "__filename",
+            "member_expression" => {
+                field(file, "object").is_some_and(|o| bare(o).kind() == "meta_property")
+            }
+            _ => false,
+        };
+        creates
+            && named
+            && self
+                .value(file, types)
+                .is_some_and(|v| v == Value::own_url() || v == Value::own_file())
     }
 
     /// Records what each declarator holds that is given a name which holds a module already, as

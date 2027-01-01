@@ -95,7 +95,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/typescript/field_uses": [...TYPESCRIPT_EXTRACTOR, "typescript/field-edges", "global-variable"],
   "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
   "rust/extract/src/typescript/function_values": [...TYPESCRIPT_EXTRACTOR, "typescript/function-values"],
-  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants", "typescript/missed-uses"],
+  "rust/extract/src/typescript/load": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "settings-reads", "path-constants", "typescript/missed-uses"],
   "rust/extract/src/typescript/module_reads": [...TYPESCRIPT_EXTRACTOR, "typescript/missed-uses"],
   "rust/extract/src/typescript/passed_sql": [...TYPESCRIPT_EXTRACTOR, "sql-call-site"],
   "rust/extract/src/typescript/paths": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
