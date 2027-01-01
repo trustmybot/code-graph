@@ -2,7 +2,7 @@
 //! A key the answer has only when present is absent otherwise.
 use crate::areas::{self, Area, SymbolAreas, SymbolAt};
 use crate::constructors::{
-    self, CONSTRUCTION, MAY_CONSTRUCTION, MAY_COPY, Run, SEVERAL_CONSTRUCTORS,
+    self, CONSTRUCTION, MAY_CONSTRUCTION, MAY_COPY, Run, SEVERAL_CONSTRUCTORS, class_named_twice,
 };
 use crate::find::{
     self, FILE_KIND, NamedRows, SETTING_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row,
@@ -324,7 +324,43 @@ pub struct CallsTo {
     pub states: Vec<CallsToState>,
 }
 
-/// What `lookupSymbol` answers; `leftOut`, `callsTo` and `nearest` only when found.
+/// The full name that reaches a type's constructors, and how many have it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConstructorsNamed {
+    pub qualified_name: String,
+    pub count: i64,
+}
+
+/// The constructors of the types of `shown`, by full name, in the order found.
+fn constructor_names(
+    constructors: &[SymbolRow],
+    shown: &[SymbolRow],
+) -> Option<Vec<ConstructorsNamed>> {
+    let mut named: Vec<ConstructorsNamed> = Vec::new();
+    for row in constructors {
+        let class = class_named_twice(row);
+        let of_shown = shown
+            .iter()
+            .any(|of| class == Some(of.qualified_name.as_str()));
+        if !of_shown {
+            continue;
+        }
+        match named
+            .iter_mut()
+            .find(|n| n.qualified_name == row.qualified_name)
+        {
+            Some(n) => n.count += 1,
+            None => named.push(ConstructorsNamed {
+                qualified_name: row.qualified_name.clone(),
+                count: 1,
+            }),
+        }
+    }
+    (!named.is_empty()).then_some(named)
+}
+
+/// What `lookupSymbol` answers; `leftOut`, `constructors`, `callsTo` and `nearest` only when found.
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LookupAnswer {
@@ -333,6 +369,9 @@ pub struct LookupAnswer {
     /// How many selectors and settings keys of the name the code that has it left out, when any.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub left_out: Option<i64>,
+    /// The constructors that have the name of a type among the cards, which the name means, when any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constructors: Option<Vec<ConstructorsNamed>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calls_to: Option<CallsTo>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1591,7 +1630,8 @@ pub(crate) fn module_of(
 }
 
 /// `lookupSymbol(db, layer, name, path)`: cards for every symbol named `name` (or the file at that
-/// path), at most ten, with a count of the selectors and settings keys left out; else the calls to that name as `callsTo`; else the nearest names.
+/// path), at most ten, with a count of the selectors and settings keys left out and the full names of the
+/// constructors a type stands for; else the calls to that name as `callsTo`; else the nearest names.
 pub fn lookup_symbol(
     db: &Connection,
     layer: &str,
@@ -1599,10 +1639,15 @@ pub fn lookup_symbol(
     path: Option<&str>,
 ) -> rusqlite::Result<LookupAnswer> {
     let asked = find::asked(db, layer, name, path)?;
-    let NamedRows { rows, left_out } = match module_of(db, layer, asked.name)? {
+    let NamedRows {
+        rows,
+        left_out,
+        constructors,
+    } = match module_of(db, layer, asked.name)? {
         Some(module) => NamedRows {
             rows: vec![module],
             left_out: 0,
+            constructors: Vec::new(),
         },
         None => find::named_rows(db, layer, asked.name, asked.file)?,
     };
@@ -1616,6 +1661,7 @@ pub fn lookup_symbol(
         cards,
         more: past(rows.len(), SYMBOL_MATCHES_MAX),
         left_out: (left_out > 0).then_some(count(left_out)),
+        constructors: constructor_names(&constructors, &rows[..rows.len().min(SYMBOL_MATCHES_MAX)]),
         calls_to: None,
         nearest: None,
     };

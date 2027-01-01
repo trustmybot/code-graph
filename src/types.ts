@@ -469,6 +469,7 @@ export declare function symbolLines(answer: {
   cards: SymbolCard[];
   more: number;
   leftOut?: number;
+  constructors?: { qualifiedName: string; count: number }[];
   callsTo?: CallsTo;
 } & NotReadNote): string[];
 export declare function scopeLines(answer: ScopeResult & NotReadNote): string[];
@@ -1562,7 +1563,9 @@ export type CallsTo = {
 };
 /**
  * Cards for every symbol named `name`, or `path#name` (or the file at that path), at most ten; `leftOut`
- * counts the selectors and settings keys of that name left out when code has it. When there is
+ * counts the selectors and settings keys of that name left out when code has it. A name a type shares
+ * with its own constructors means the type: `constructors` gives the full name that reaches them, and
+ * how many have it. When there is
  * none but the project calls that name, the calls to it as `callsTo`; when there is neither,
  * the nearest names the layer holds, so a guessed name points at the real one.
  */
@@ -1570,6 +1573,7 @@ export declare function lookupSymbol(db: Database, layer: string, name: string, 
   cards: SymbolCard[];
   more: number;
   leftOut?: number;
+  constructors?: { qualifiedName: string; count: number }[];
   callsTo?: CallsTo;
   nearest?: NearName[];
 };

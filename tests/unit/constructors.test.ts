@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { buildLayer, callPaths, deadCode, type ImpactAnswer, impact, lookupSymbol, openGraphDb, testsFor } from "../../src/index.ts";
+import { buildLayer, callPaths, deadCode, type ImpactAnswer, impact, lookupSymbol, openGraphDb, scope, testsFor, unresolvedCalls } from "../../src/index.ts";
 import { git } from "../lib/git.ts";
 import { jdkDescribe } from "../lib/jdk.ts";
 import { commitFiles, RECORD_IGNORE } from "../lib/project.ts";
@@ -448,5 +448,80 @@ over("C++ reads", () => ({
 over("Python", () => ({ "own.py": lines("def helper(): pass", "class Own:", "    def __init__(self): helper()", "def make_own(): return Own()") }), "name-based", (db) => {
   test("a construction is a caller of __init__ only where the graph links it", () => {
     expect(callers(db(), "helper")).toEqual({ "Own.__init__": [1, "helper"] });
+  });
+});
+
+// A name a type shares with its own constructors means the type, as docs/CODE_GRAPH.md says at "A lookup
+// by name takes the exact name first".
+const NAMED_JAVA = {
+  "a/Item.java": lines("package a;", "class Item {", "  Item() {}", "  Item(int n) { help(); }", "  static void help() {}", "}"),
+  "a/Box.java": lines("package a;", "class Box {", "  static class Lid {", "    Lid() {}", "  }", "  static class Key { Key() {} }", "}"),
+  "a/Door.java": lines("package a;", "class Door {", "  interface Key {}", "}"),
+  "a/Twin.java": lines("package a;", "class Twin {", "  Twin() {}", "}"),
+  "b/Twin.java": lines("package b;", "class Twin {", "  Twin(int n) {}", "}"),
+  "a/Pair.java": lines("package a;", "class Pair {", "  Pair() {}", "}"),
+  "a/Use.java": lines("package a;", "class Use {", "  void Pair() {}", "  Item make() { return new Item(1); }", "  Object lid() { return new Box.Lid(); }", "  void gone(Gone gone) { gone.Item(); }", "}"),
+  "src/test/ItemTest.java": lines("package a;", "class ItemTest {", "  void makes() { new Item(1); }", "}"),
+};
+const NAMED_CPP = {
+  "item.h": lines("namespace n {", "void help();", "class Item {", " public:", "  Item();", "  Item(int n);", "};", "inline void make() { Item made(1); }", "struct Box {", "  struct Lid {", "    Lid() {}", "  };", "  struct Key { Key() {} };", "};", "struct Door {", "  struct Key { int n; };", "};", "}"),
+  "item.cc": lines('#include "item.h"', "namespace n {", "void help() {}", "Item::Item() {}", "Item::Item(int n) { help(); }", "}"),
+  "twin.cc": lines("struct Twin {", "  Twin() {}", "};"),
+  "twin2.cc": lines("namespace m {", "struct Twin {", "  Twin(int n) {}", "};", "struct Pair {", "  Pair() {}", "};", "}", "void Pair() {}"),
+  "use.cc": lines('#include "item.h"', "namespace n {", "void lid() { Box::Lid lid; }", "}", "template <class T> void gone(T t) { t.Item(); }"),
+  "tests/item_test.cc": lines('#include "../item.h"', "void makes() { n::Item made(1); }"),
+};
+
+for (const [language, files, of] of [
+  ["Java", NAMED_JAVA, { item: "Item", lid: "Box.Lid", make: "Use.make", twins: ["Twin", "Twin"], keys: ["Box.Key", "Door.Key"], pair: ["Pair", "Use.Pair"], test: "src/test/ItemTest.java", file: "a/Item.java" }],
+  ["C++", NAMED_CPP, { item: "n.Item", lid: "n.Box.Lid", make: "n.make", twins: ["Twin", "m.Twin"], keys: ["n.Box.Key", "n.Door.Key"], pair: ["Pair", "m.Pair"], test: "tests/item_test.cc", file: "item.h" }],
+] as const) {
+  over(`${language} names of classes`, () => files, "name-based", (db) => {
+    const candidates = (name: string) => {
+      const answer = impact(db(), LAYER, name, {});
+      return answer.symbol === null ? answer.miss.candidates?.map((c) => c.qualifiedName).sort() : answer.symbol.qualifiedName;
+    };
+
+    test("a class's short name answers for the class, and its constructors' full name for them", () => {
+      expect([impactOf(db(), "Item").symbol, impactOf(db(), "Lid").symbol].map((s) => [s.kind, s.qualifiedName])).toEqual([["type", of.item], ["type", of.lid]]);
+      expect(Object.keys(callers(db(), "Item"))).toContain(of.make);
+      expect(steps(db(), of.make, "Item")).toEqual([[of.make, of.item]]);
+      const covered = testsFor(db(), LAYER, ["Item"]);
+      expect([covered.symbols.map((s) => s.qualifiedName), covered.misses, covered.tests.map((t) => t.test)]).toEqual([[of.item], [], [of.test]]);
+      expect(candidates(`${of.item}.Item`)).toEqual([`${of.item}.Item`, `${of.item}.Item`]);
+      expect(impactOf(db(), `${of.lid}.Lid`).symbol.kind).toBe("method");
+      expect(impactOf(db(), `${of.file}#Item`).symbol.qualifiedName).toBe(of.item);
+      expect(candidates("ITEM")).toBe(of.item);
+    });
+
+    test("a scope's anchor takes the class", () => {
+      const files = scope(db(), LAYER, { objective: "", anchors: ["Item"] }).files;
+      expect(files.find((f) => f.path === of.file)?.via).toContain("anchor");
+      expect(files.flatMap((f) => f.via)).toContain(`caller:${of.item}`);
+      if (language === "C++") expect(files.find((f) => f.path === "item.cc")?.via).toContain("anchor");
+    });
+
+    test("two types, or a type and a function, of one name are ambiguous, with no constructor among them", () => {
+      expect(candidates("Twin")).toEqual([...of.twins]);
+      expect(candidates("Key")).toEqual([...of.keys]);
+      expect(candidates("Pair")).toEqual([...of.pair]);
+    });
+
+    test("the card of the class names its constructors", () => {
+      const answer = lookupSymbol(db(), LAYER, "Item");
+      expect(answer.cards.map((c) => c.symbol.qualifiedName)).toEqual([of.item]);
+      expect(answer.constructors).toEqual([{ qualifiedName: `${of.item}.Item`, count: 2 }]);
+      expect(lookupSymbol(db(), LAYER, `${of.item}.Item`)).not.toHaveProperty("constructors");
+    });
+
+    test("the unresolved calls of a class's name are counted in any letter case", () => {
+      expect(["Item", "ITEM"].map((name) => unresolvedCalls(db(), LAYER, { name }).totalCalls)).toEqual([1, 1]);
+    });
+  });
+}
+
+over("C++ constructor apart from its class", () => NAMED_CPP, "name-based", (db) => {
+  test("in a file without the class, the name still reaches the constructors", () => {
+    expect(lookupSymbol(db(), LAYER, "item.cc#Item").cards.map((c) => c.symbol.qualifiedName)).toEqual(["n.Item.Item", "n.Item.Item"]);
   });
 });

@@ -710,6 +710,15 @@ pub fn symbol_lines(answer: &Value) -> Vec<String> {
             text(answer, "more")
         ));
     }
+    for named in list(answer, "constructors") {
+        lines.push(format!(
+            "Left out {} {} of that name; look up {} to see {}.",
+            text(named, "count"),
+            plural(number(named, "count"), "constructor", "constructors"),
+            text(named, "qualifiedName"),
+            plural(number(named, "count"), "it", "them")
+        ));
+    }
     let left_out = number(answer, "leftOut");
     if left_out > 0.0 {
         lines.push(format!(
