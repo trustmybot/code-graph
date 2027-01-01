@@ -6,6 +6,9 @@ use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+pub(crate) use super::declarators::DECLARATION_HOLDERS;
+pub use super::declarators::declared;
+use super::declarators::{bound_by, is_misread_width, type_names, using_names};
 use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from, unread_names};
 use super::parse::{Blank, ConditionalReading, kind_of};
 use super::type_uses::{Made, Reader, TypeUse};
@@ -18,36 +21,6 @@ use crate::tree16::{
     COMMENT_TYPES, Source16, ancestors, children, descendants_of_type, doc_of, end, end_line,
     field_children, named, normalized_hash, signature_of, start, start_line,
 };
-
-/// The nodes a declarator names its entity by (C11 6.7.6; [dcl.decl]).
-pub(super) const NAME_TYPES: &[&str] = &[
-    "identifier",
-    "field_identifier",
-    "qualified_identifier",
-    "destructor_name",
-    "operator_name",
-    "operator_cast",
-    "template_function",
-];
-
-/// The declarators that wrap a name (C11 6.7.6; [dcl.meaning]).
-pub(super) const WRAPPERS: &[&str] = &[
-    "function_declarator",
-    "pointer_declarator",
-    "reference_declarator",
-    "variadic_declarator",
-    "array_declarator",
-    "init_declarator",
-    "attributed_declarator",
-    "parenthesized_declarator",
-];
-
-/// The wrappers that leave a declarator's type as it is: parentheses (C11 6.7.6 p6), an attribute and an initializer.
-const TRANSPARENT_WRAPPERS: &[&str] = &[
-    "parenthesized_declarator",
-    "attributed_declarator",
-    "init_declarator",
-];
 
 /// A class (C++ [class.pre]), a structure or a union (C11 6.7.2.1), and an enumeration (C11 6.7.2.2; [dcl.enum]).
 pub(super) const TYPE_SPECIFIERS: &[&str] = &[
@@ -74,17 +47,6 @@ const CAST_KEYWORDS: &[&str] = &[
     "reinterpret_cast",
 ];
 
-/// The declarations that bind a name in a block or a parameter list (C11 6.2.1 p4; [basic.scope.block]).
-pub(crate) const DECLARATION_HOLDERS: &[&str] = &[
-    "parameter_declaration",
-    "optional_parameter_declaration",
-    "variadic_parameter_declaration",
-    "declaration",
-    "type_definition",
-    "for_range_loop",
-    "condition_clause",
-];
-
 /// Whether an enumeration's enumerators are named through it alone ([dcl.enum] p2).
 pub(super) fn is_scoped_enum(node: Node<'_>) -> bool {
     node.kind() == "enum_specifier"
@@ -105,32 +67,6 @@ fn default_access(kind: &str) -> &'static str {
         "class_specifier" => "private",
         _ => "public",
     }
-}
-
-/// `declared`: the name a declarator declares, and whether it declares a function.
-pub fn declared(decl: Option<Node<'_>>) -> Option<(Node<'_>, bool)> {
-    let mut chain: Vec<&str> = Vec::new();
-    let mut n = decl;
-    while let Some(at) = n {
-        if NAME_TYPES.contains(&at.kind()) {
-            let near = chain
-                .iter()
-                .rev()
-                .find(|t| !TRANSPARENT_WRAPPERS.contains(t));
-            let fn_ = at.kind() == "operator_cast" || near == Some(&"function_declarator");
-            return Some((at, fn_));
-        }
-        if !WRAPPERS.contains(&at.kind()) {
-            return None;
-        }
-        chain.push(at.kind());
-        n = at.child_by_field_name("declarator").or_else(|| {
-            named(at)
-                .into_iter()
-                .find(|c| WRAPPERS.contains(&c.kind()) || NAME_TYPES.contains(&c.kind()))
-        });
-    }
-    None
 }
 
 /// `s.replace(/\s+/g, ' ')`.
@@ -412,6 +348,8 @@ struct Family<'t, 's> {
     made_names: HashSet<usize>,
     names: Names<'t>,
     macros: HashSet<String>,
+    /// The names of the types the file declares, in any scope.
+    types: HashSet<String>,
     /// The nodes around the one visited, outermost first. Inside a function none is left out but the
     /// body of a class.
     path: Vec<Node<'t>>,
@@ -459,6 +397,10 @@ pub fn extract_family(
         made_names: HashSet::new(),
         names: Names::default(),
         macros: HashSet::new(),
+        types: type_names(root, cpp)
+            .into_iter()
+            .map(|n| last_part(n, src))
+            .collect(),
         path: Vec::new(),
         field_uses: Vec::new(),
         field_rows: Vec::new(),
@@ -488,6 +430,7 @@ pub fn extract_family(
         opened_by: &reading.opened_by,
         rows: &family.type_rows,
         macros: &macros,
+        types: &family.types,
         root,
     };
     reader.write_made(made, family.out);
@@ -902,13 +845,9 @@ impl<'t> Family<'t, '_> {
                 }
             }
             "using_declaration" => {
-                let q = named(m)
-                    .into_iter()
-                    .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
-                if let Some(q) = q {
-                    let own = last_part(q, self.src);
-                    self.class_infos[cls].usings.insert(own);
-                }
+                let names = using_names(m, |n| parts_of(n, self.src)).into_iter();
+                let names = names.filter_map(|(mut path, _)| path.pop());
+                self.class_infos[cls].usings.extend(names);
             }
             "alias_declaration" | "type_definition" => {
                 let n = m
@@ -1386,6 +1325,8 @@ impl<'t> Family<'t, '_> {
                 }
                 self.construction(node, ctx);
             }
+            // It is a declarator, which calls and reads nothing.
+            "bitfield_clause" if is_misread_width(node) => return,
             "field_initializer" | "compound_literal_expression" => {
                 self.construction(node, ctx);
             }
@@ -1512,15 +1453,9 @@ impl<'t> Family<'t, '_> {
         let mut stack = vec![fn_node];
         while let Some(n) = stack.pop() {
             let kind = n.kind();
-            if DECLARATION_HOLDERS.contains(&kind) {
-                for d in field_children(n, "declarator") {
-                    if let Some((name, _)) = declared(Some(d)) {
-                        names.insert(last_part(name, self.src));
-                    } else if d.kind() == "type_identifier" {
-                        names.insert(self.text(d));
-                    }
-                }
-            } else if TYPE_SPECIFIERS.contains(&kind) {
+            let bound = bound_by(n, |t| self.types.contains(&last_part(t, self.src)));
+            names.extend(bound.into_iter().map(|b| last_part(b.name, self.src)));
+            if TYPE_SPECIFIERS.contains(&kind) {
                 if let Some(name) = n.child_by_field_name("name") {
                     names.insert(last_part(name, self.src));
                 }
@@ -1529,12 +1464,8 @@ impl<'t> Family<'t, '_> {
                     names.insert(self.text(name));
                 }
             } else if kind == "using_declaration" {
-                let q = named(n)
-                    .into_iter()
-                    .find(|c| matches!(c.kind(), "qualified_identifier" | "identifier"));
-                if let Some(q) = q {
-                    names.insert(last_part(q, self.src));
-                }
+                let brought = using_names(n, |c| parts_of(c, self.src)).into_iter();
+                names.extend(brought.filter_map(|(mut path, _)| path.pop()));
             } else if matches!(
                 kind,
                 "structured_binding_declarator" | "lambda_capture_initializer"

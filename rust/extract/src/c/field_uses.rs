@@ -9,9 +9,8 @@ use std::rc::Rc;
 
 use tree_sitter::Node;
 
-use super::family::{
-    CONDITIONAL_GROUPS, NAME_TYPES, TYPE_SPECIFIERS, WRAPPERS, declared, last_part, parts_of,
-};
+use super::declarators::{NAME_TYPES, WRAPPERS, declarator_of, declared};
+use super::family::{CONDITIONAL_GROUPS, TYPE_SPECIFIERS, last_part, parts_of};
 use super::parse::kind_of;
 use super::type_uses::{
     ANY_NAME, Locals, Reader, classes_with_arguments, conditions, function_name, in_macro_head,
@@ -161,6 +160,10 @@ pub(super) fn is_value(node: Node<'_>, parent: Node<'_>) -> bool {
 
 /// How many pointers a declarator makes of its type, an array counted as one, or None for a function.
 fn pointers_of(declarator: Node<'_>) -> Option<i32> {
+    // What a pointer to a member points to is no object yet.
+    if declarator_of(declarator).is_some_and(|d| d.to_member) {
+        return None;
+    }
     let mut at = declarator;
     let mut pointers = 0;
     while !NAME_TYPES.contains(&at.kind()) {
@@ -357,7 +360,7 @@ impl<'t> Reader<'t, '_> {
         let known = shared
             .locals
             .entry(frame.id())
-            .or_insert_with(|| Rc::new(locals_of(frame, self.src)));
+            .or_insert_with(|| Rc::new(locals_of(frame, self.types, self.src)));
         Some(known.clone())
     }
 
@@ -545,7 +548,7 @@ impl<'t> Reader<'t, '_> {
                 let name = self.type_named(ty.child_by_field_name("type")?)?;
                 Some(from(self.typed(name, pointers, one, shared)?))
             }
-            "field_expression" => {
+            "field_expression" if !is_through_member_pointer(node) => {
                 let field = node.child_by_field_name("field")?;
                 match field.kind() {
                     "field_identifier" => {
@@ -920,6 +923,10 @@ pub(super) fn accesses_at<'t>(
                 field = at.child_by_field_name("name");
             }
             match field.filter(|f| matches!(f.kind(), "field_identifier" | "identifier")) {
+                // What `p->*m` changes is the member `m` points to, not `m`.
+                Some(name) if is_through_member_pointer(node) => {
+                    vec![(name, Written::Expression(node), false)]
+                }
                 Some(name) => expression(name),
                 None => Vec::new(),
             }
@@ -973,6 +980,15 @@ pub(super) fn accesses_at<'t>(
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// Whether the access `p->x` is `p->*x`, whose `x` is no member of `*p` but a value ([expr.mptr.oper]):
+/// the grammar takes the `*` for an error.
+fn is_through_member_pointer(access: Node<'_>) -> bool {
+    children(access)
+        .into_iter()
+        .filter(Node::is_error)
+        .any(|error| children(error).first().is_some_and(|c| c.kind() == "*"))
 }
 
 /// Whether the node `path` leads to is in the condition of an `#if`, which the preprocessor reads.

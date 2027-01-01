@@ -279,6 +279,275 @@ struct Copied : Deep { NO_COPY(Copied); int f() { return held; } }; // site:macr
 struct Plain : Deep { int f() { return held; } }; // site:plain-over-base
 `;
 
+// Each declarator the C++ grammar has, as the parameter or the local `m` of a member function whose class
+// has a field `m`. The name of each hides the field, and `kept`, read beside it, stays the class's.
+const PARAMETER_FORMS: Record<string, string> = {
+  "a name": "int m",
+  "a pointer": "int *m",
+  "a pointer to a pointer": "int *const *m",
+  "a qualified pointer": "int *const m",
+  "a reference": "int &m",
+  "an rvalue reference": "int &&m",
+  "an array": "int m[3]",
+  "an array of arrays": "int m[2][3]",
+  "an array of pointers": "int *m[2]",
+  "a function": "int m(int)",
+  "a function returning a pointer": "int *m(int)",
+  "a function returning a function pointer": "int (*m(int))(int)",
+  "a function pointer": "int (*m)(int)",
+  "a function pointer with no parameter": "void (*m)()",
+  "a function pointer returning one": "int (*(*m)(int))(int)",
+  "a pointer to a function pointer": "int (**m)(int)",
+  "a reference to a function pointer": "int (*&m)(int)",
+  "an array of function pointers": "int (*m[3])(int)",
+  "a pointer to an array": "int (*m)[3]",
+  "a reference to an array": "int (&m)[3]",
+  "parentheses": "int (m)",
+  "two parentheses": "int ((m))",
+  "parentheses after a class": "Key (m)",
+  "a pointer before parentheses": "int *(m)",
+  "a pointer in parentheses": "int (*m)",
+  "an array of what is in parentheses": "int (m)[3]",
+  "parentheses and a default": "int (m) = 1",
+  "an attribute": "int m [[maybe_unused]]",
+  "an attribute in a function pointer": "int (*m [[maybe_unused]])(int)",
+  "a default": "int m = 1",
+  "a placeholder": "auto m",
+  "a placeholder's reference": "auto&& m",
+  "a pack of placeholders": "auto&&... m",
+  "a pointer to a data member": "int Num::*m",
+  "a qualified pointer to a data member": "int Num::*const m",
+  "a pointer to a data member of a nested class": "int ns::In::*m",
+  "a pointer to a data member of a template's class": "int Box<int>::*m",
+  "a pointer to a data member of a global class": "int ::Num::*m",
+  "a pointer to a data member that is a pointer": "int *Num::*m",
+  "a pointer to a data member of a class type": "Key Num::*m",
+  "a pointer to a data member in parentheses": "int (Num::*m)",
+  "a pointer to an array member": "int (Num::*m)[3]",
+  "an array of pointers to data members": "int Num::*m[3]",
+  "a reference to a pointer to a data member": "int Num::*&m",
+  "a pointer to a pointer to a data member": "int Num::**m",
+  "a pointer to a data member with an attribute": "int Num::*m [[maybe_unused]]",
+  "a pointer to a data member with a default": "int Num::*m = nullptr",
+  "a pointer to a member function": "void (Num::*m)()",
+  "a pointer to a const member function": "int (Num::*m)(int) const noexcept",
+  "a qualified pointer to a member function": "void (Num::*const m)()",
+  "a pointer to a member function of a nested class": "void (ns::In::*m)()",
+  "a pointer to a member function of a template's class": "void (Box<int>::*m)()",
+  "a pointer to a member function that returns a class": "Key (Num::*m)(Key)",
+  "a pointer to a member function that returns a pointer": "Key *(Num::*m)(Key)",
+  "a pointer to a member function with a default": "void (Num::*m)() = nullptr",
+  "an array of pointers to member functions": "void (Num::*m[3])()",
+  "a reference to a pointer to a member function": "void (Num::*&m)()",
+  "a pointer to a pointer to a member function": "void (Num::**m)()",
+  "a function returning a pointer to a member function": "void (Num::*m(int))()",
+  "a function pointer returning a pointer to a member function": "void (Num::*(*m)(int))()",
+  "a pointer to a member that is a function pointer": "void (*Num::*m)()",
+};
+
+const LOCAL_FORMS: Record<string, string> = {
+  "a name": "int m = 1",
+  "a name after others": "int *a = nullptr, b[2] = {}, m = 1",
+  "a pointer": "Key *m = nullptr",
+  "a reference": "Key &m = made<Key&>()",
+  "an array": "int m[] = {1}",
+  "an argument list": "int m(3)",
+  "braces": "int m{3}",
+  "a static": "static int m = 1",
+  "a declared function": "int m(int)",
+  "parentheses": "int (m)",
+  "parentheses and a value": "int (m) = 1",
+  "parentheses and an argument list": "int (m)(3)",
+  "parentheses before another name": "int (m), b",
+  "another name after parentheses": "int (b), *c, m",
+  "two parentheses": "int ((m))",
+  "a placeholder in parentheses": "auto (m) = 1",
+  "parentheses after a class of the file": "Key (m)",
+  "parentheses and a value after a class of the file": "Key (m) = Key()",
+  "parentheses after a qualified class": "ns::In (m)",
+  "parentheses after a template's class": "Box<int> (m)",
+  "a pointer before parentheses": "int *(m) = nullptr",
+  "a class's pointer before parentheses": "Key *(m) = nullptr",
+  "a pointer in parentheses": "int (*m)",
+  "a reference in parentheses": "Key (&m) = made<Key&>()",
+  "a function pointer with no parameter": "void (*m)()",
+  "a function pointer with no parameter and a value": "void (*m)() = nullptr",
+  "a function pointer with a class's parameter": "void (*m)(Key) = nullptr",
+  "a function pointer with a parameter": "void (*m)(int) = nullptr",
+  "a function pointer after another": "void (*b)() = nullptr, (*m)() = nullptr",
+  "a function pointer that returns a class": "Key (*m)() = nullptr",
+  "a function pointer that returns a pointer": "Key *(*m)() = nullptr",
+  "a function pointer that returns a class of a namespace": "ns::In (*m)() = nullptr",
+  "a function pointer returning one": "void (*(*m)())() = nullptr",
+  "a qualified function pointer": "void (*const m)() = nullptr",
+  "a reference to a function": "void (&m)() = made<void (&)()>()",
+  "an array of function pointers": "void (*m[2])() = {}",
+  "a pointer to an array": "int (*m)[3] = nullptr",
+  "a reference to an array": "int (&m)[3] = made<int (&)[3]>()",
+  "a class's reference to an array": "Key (&m)[3] = made<Key (&)[3]>()",
+  "a structured binding": "auto [m, b] = Two{}",
+  "a structured binding by reference": "const auto& [b, m] = Two{}",
+  "a pointer to a data member": "int Num::*m = nullptr",
+  "a pointer to a data member with no value": "int Num::*m",
+  "a pointer to a data member in braces": "int Num::*m{nullptr}",
+  "a pointer to a data member after another": "int Num::*b = nullptr, Num::*m = nullptr",
+  "a pointer to a data member in parentheses": "int (Num::*m) = nullptr",
+  "a pointer to an array member": "int (Num::*m)[3] = nullptr",
+  "a pointer to a data member of a class type": "Key Num::*m = nullptr",
+  "an array of pointers to data members": "int Num::*m[2] = {}",
+  "a pointer to a member function": "void (Num::*m)() = nullptr",
+  "a pointer to a member function with no value": "void (Num::*m)()",
+  "a pointer to a member function in braces": "void (Num::*m)(){nullptr}",
+  "a pointer to a member function with an argument list": "void (Num::*m)()(nullptr)",
+  "a pointer to a member function with a parameter": "void (Num::*m)(int) = nullptr",
+  "a pointer to a member function with a class's parameter": "void (Num::*m)(Key) = nullptr",
+  "a pointer to a const member function": "int (Num::*m)(int) const = nullptr",
+  "a pointer to a member function of a template's class": "void (Box<int>::*m)() = nullptr",
+  "a pointer to a member function that returns a class": "Key (Num::*m)() = nullptr",
+  "a pointer to a member function that returns a pointer": "Key *(Num::*m)() = nullptr",
+  "a pointer to a member function after another": "void (Num::*b)() = nullptr, (Num::*m)() = nullptr",
+  "a static pointer to a member function": "static void (Num::*m)() = nullptr",
+  "an array of pointers to member functions": "void (Num::*m[2])() = {}",
+  "a pointer to a pointer to a member function": "void (Num::**m)() = nullptr",
+  "a reference to a pointer to a member function": "void (Num::*&m)() = made<void (Num::*&)()>()",
+  "a function pointer returning a pointer to a member function": "void (Num::*(*m)())() = nullptr",
+  "a typedef": "typedef int m",
+  "a typedef of a function pointer": "typedef int (*m)(Key)",
+  "a typedef of a pointer to a data member": "typedef int Num::*m",
+  "a typedef of a pointer to a member function": "typedef void (Num::*m)()",
+  "an alias": "using m = int",
+  "a using-declaration": "using ns::m",
+  "the first name of a using-declaration": "using ns::m, ns::b",
+  "the last name of a using-declaration": "using ns::b, ns::m",
+  "a name between others of a using-declaration": "using ns::b, ::ns::m, ns::In",
+  "a using-declaration of global names": "using ::global, ns::m",
+  "an anonymous union": "union { int m; char c; }",
+  "a static anonymous union": "static union { int m; char c; }; c = 0",
+  "a pointer in an anonymous union": "union { char c; int *b, *m; }",
+  "a pointer to a data member in an anonymous union": "union { char c; int Num::*m; }",
+  "a pointer to a member function in an anonymous union": "union { char c; void (Num::*m)(); }",
+  "a struct in an anonymous union": "union { char c; struct { int b, m; }; }",
+};
+
+/** Heads of a statement that declare `m`, whose body reads it. */
+const HEAD_FORMS: Record<string, string> = {
+  "a condition": "if (int m = 1)",
+  "a pointer to a data member in a condition": "if (int Num::*m = nullptr)",
+  "a pointer to a member function in a condition": "if (void (Num::*m)() = nullptr)",
+  "a function pointer in a condition": "while (void (*m)() = nullptr)",
+  "a function pointer that returns a class in a condition": "if (Key *(*m)() = nullptr)",
+  "a function pointer before a condition": "if (void (*m)() = nullptr; kept)",
+  "a structured binding before a condition": "if (auto [m, b] = Two{}; b)",
+  "a for statement": "for (int b = 0, m = 0; b < 1; b++)",
+  "a function pointer in a for statement": "for (void (*m)() = nullptr; kept;)",
+  "a pointer to a member function in a for statement": "for (void (Num::*m)() = nullptr; kept;)",
+  "a range-based for": "for (int (&m)[3] : made<int (&)[2][3]>())",
+  "a pointer to a data member in a range-based for": "for (int Num::*m : made<int Num::*(&)[2]>())",
+  "a pointer to a member function in a range-based for": "for (void (Num::*m)() : made<void (Num::*(&)[2])()>())",
+  "a catch clause": "try { take(0); } catch (const Key& m)",
+  "a pointer to a data member in a catch clause": "try { take(0); } catch (int Num::*m)",
+  "a pointer to a member function in a catch clause": "try { take(0); } catch (void (Num::*m)())",
+};
+
+const TEMPLATE_FORMS: Record<string, [head: string, parameters: string, read: string]> = {
+  "a pack": ["typename... A", "A... m", "m..."],
+  "a pack of references": ["typename... A", "A&... m", "m..."],
+  "a pack of rvalue references": ["typename... A", "A&&... m", "m..."],
+  "a pointer to a data member": ["typename T", "int T::*m", "m"],
+  "a pointer to a data member of any type": ["typename R, typename T", "R T::*m", "m"],
+  "a pointer to a member function": ["typename T", "void (T::*m)(int)", "m"],
+  "a pointer to a member function of any type": ["typename R, typename T, typename... A", "R (T::*m)(A...)", "m"],
+  "a pointer to a data member as a template's parameter": ["int Num::*m", "", "m"],
+  "a pointer to a member function as a template's parameter": ["void (Num::*m)()", "", "m"],
+  "a function pointer as a template's parameter": ["void (*m)()", "", "m"],
+};
+
+const DECLARATORS_HEADER = `#define TAKES take
+template <typename... A> void take(A&&...);
+template <typename T> T made();
+struct Key { Key(); Key(int); };
+struct Two { int first, second; };
+struct Num { int len; void go(); };
+template <typename T> struct Box { int held; void go(); };
+int global;
+namespace ns { struct In { int at; void go(); }; int m, b; }
+`;
+
+const number = (forms: Record<string, unknown>) => Object.keys(forms).map((form, i) => [form, i] as const);
+
+const DECLARATORS_SOURCE = `${DECLARATORS_HEADER}class Forms {
+  int m, kept;
+${number(PARAMETER_FORMS).map(([form, i]) => `  void parameter${i}(${PARAMETER_FORMS[form]}) { take(${form.startsWith("a pack") ? "m..." : "m"}, kept); } // site:parameter-${i}`).join("\n")}
+${number(LOCAL_FORMS).map(([form, i]) => `  void local${i}() { ${LOCAL_FORMS[form]}; take(${/typedef|alias/.test(form) ? "sizeof(m)" : "m"}, kept); } // site:local-${i}`).join("\n")}
+${number(HEAD_FORMS).map(([form, i]) => `  void head${i}() { ${HEAD_FORMS[form]} { take(m, kept); } } // site:head-${i}`).join("\n")}
+${number(TEMPLATE_FORMS).map(([form, i]) => `  template <${TEMPLATE_FORMS[form]![0]}> void template${i}(${TEMPLATE_FORMS[form]![1]}) { take(${TEMPLATE_FORMS[form]![2]}, kept); } // site:template-${i}`).join("\n")}
+};
+`;
+
+// What is around those forms: where a name is bound, from where on, and what binds none.
+const MEMBER_POINTERS_SOURCE = `${DECLARATORS_HEADER}struct Widget { int size; void run(); };
+class Slot {
+  Widget* object;
+  void (Widget::*method)();
+  int Widget::*part;
+  int plain;
+  Slot(Widget* object, void (Widget::*method)(), int Widget::*part) : object(object), method(method), part(part) {} // site:constructor
+  void set(void (Widget::*method)()) { this->method = method; } // site:setter
+  void call() { (object->*method)(); take(object->*part); } // site:through-members
+  void put(int v) { object->*part = v; } // site:write-through
+  void lambda() { take([](void (Widget::*method)(), int Widget::*part) { take(method, part); }); } // site:lambda-parameters
+  void captured() { take([this](int Widget::*part) { take(part, plain); }); } // site:lambda-capture
+  void prototype() { void (Widget::*other)(int plain); take(other, plain); } // site:prototype-parameter
+  void before() { take(plain); void (*plain)() = nullptr; } // site:before-declared
+  void after() { { void (*plain)() = nullptr; int Widget::*part = nullptr; } take(plain); } // site:after-block-of-pointers
+  void after_union() { { union { int plain; }; plain = 1; } plain = 2; } // site:after-union
+  void before_union() { plain = 2; union { int plain; }; } // site:before-union
+  void named_union() { union { int plain; } u; u.plain = 1; plain = 2; } // site:named-union
+  void union_type() { union U { int plain; }; plain = 2; } // site:union-type
+  void calls() { take(plain); (take)(plain); TAKES(plain); int(plain) + 1; } // site:calls
+  void product(int by) { by = by * (plain); by & (plain); } // site:product
+  void (Widget::*give(int plain))() { take(plain, part); return nullptr; } // site:returns-method-pointer
+  void (*hand(int plain))() { take(plain, part); return nullptr; } // site:returns-function-pointer
+  int Widget::*part_of(int plain) { take(plain); return nullptr; } // site:returns-member-pointer
+};
+template <typename T> class Bound {
+  T* object;
+  void (T::*handler)(int);
+  int T::*part;
+  Bound(T* object, void (T::*handler)(int), int T::*part) : object(object), handler(handler), part(part) {} // site:template-constructor
+  void set(void (T::*handler)(int)) { take(handler, part); } // site:template-setter
+};
+class Num2 { int len; int get(Num2* p, int Num2::*len) { return p->*len; } }; // site:data-member-pointer
+int Num::*pick(int at) { take(at); return nullptr; }
+struct A { static int m; }; struct B { static int b; };
+struct Outside {
+  static int m, kept;
+  struct Data { int Num::*m; void f() { take(m, kept); } }; // site:data-member
+  struct Method { void (Num::*m)(); void f() { take(m, kept); } }; // site:method-member
+  struct Made { Key (Num::*m)(); void f() { take(m, kept); } }; // site:class-method-member
+  struct Typed { typedef void (Num::*m)(); void f() { take(sizeof(m), kept); } }; // site:typedef-member
+  struct Pair : A, B { using A::m, B::b; void f() { take(m, kept); } }; // site:using-pair
+};
+`;
+
+// In C the locals hide the file's variables, whose type says which field is accessed.
+const DECLARED_C = `struct tin { int count, id; };
+typedef struct cup { int count; } cup_t;
+#define CALLED
+struct tin held, *kept;
+void forms_of_c(void) {
+  { struct cup (held); held.count = 1; } /* site:tag-in-parentheses */
+  { cup_t (held); held.count = 1; } /* site:name-in-parentheses */
+  { cup_t (*held) = 0; held->count = 1; } /* site:pointer-in-parentheses */
+  { cup_t (*held)[2] = 0; held[0][0].count = 1; } /* site:pointer-to-array */
+  { cup_t held[2], *kept; held[0].count = kept->count; } /* site:array-and-pointer */
+  { int (*held)(void) = 0; kept->count = held(); } /* site:function-pointer */
+  { typedef cup_t (CALLED *back)(cup_t); cup_t one; one.count = 1; } /* site:macro-in-typedef */
+  held.count = kept->id; /* site:file-variables */
+}
+int old(held, kept) struct cup held, *kept; { return held.count + kept->count; } /* site:old-style */
+`;
+
 const UNPROVEN_C = `struct lone { int only; };
 int guess(void *p) {
   return ((struct nowhere *)p)->only + make()->only; /* site:unproven */
@@ -295,9 +564,12 @@ const FILES: Record<string, string> = {
   "cart.hpp": CPP_HEADER,
   "cart.cc": CPP_SOURCE,
   "unproven.c": UNPROVEN_C,
+  "declared.c": DECLARED_C,
   "hiding.cc": HIDING_SOURCE,
   "nesting.cc": NESTING_SOURCE,
   "unknown.cc": UNKNOWN_SOURCE,
+  "declarators.cc": DECLARATORS_SOURCE,
+  "pointers.cc": MEMBER_POINTERS_SOURCE,
 };
 
 let project: string;
@@ -311,7 +583,7 @@ beforeAll(() => {
   // The unproven files are left out of the database: they do not compile.
   mkdirSync(path.join(project, "build"));
   const entry = (file: string, command: string) => ({ directory: project, file, command: `${command} -c ${file}` });
-  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([entry("jar.c", "cc -std=c11"), ...["cart.cc", "hiding.cc", "nesting.cc"].map((file) => entry(file, "c++ -std=c++20"))]));
+  writeFileSync(path.join(project, "build/compile_commands.json"), JSON.stringify([...["jar.c", "declared.c"].map((file) => entry(file, "cc -std=c11")), ...["cart.cc", "hiding.cc", "nesting.cc", "declarators.cc", "pointers.cc"].map((file) => entry(file, "c++ -std=c++20"))]));
 });
 
 afterAll(() => {
@@ -466,6 +738,39 @@ const UNKNOWN_EDGES: Record<string, string[]> = {
   "plain-over-base": ["Plain.f reads Deep.held"],
 };
 
+const DECLARED_C_EDGES: Record<string, string[]> = {
+  "tag-in-parentheses": ["forms_of_c writes cup.count"],
+  "array-and-pointer": ["forms_of_c reads cup.count", "forms_of_c writes cup.count"],
+  "function-pointer": ["forms_of_c writes tin.count"],
+  "macro-in-typedef": ["forms_of_c writes cup.count"],
+  "file-variables": ["forms_of_c reads tin.id", "forms_of_c writes tin.count"],
+  "old-style": ["old reads cup.count"],
+};
+
+const MEMBER_POINTERS_EDGES: Record<string, string[]> = {
+  constructor: ["Slot.Slot writes Slot.method", "Slot.Slot writes Slot.object", "Slot.Slot writes Slot.part"],
+  setter: ["Slot.set writes Slot.method"],
+  "lambda-parameters": [],
+  "prototype-parameter": ["Slot.prototype reads Slot.plain"],
+  "before-declared": ["Slot.before reads Slot.plain"],
+  "after-block-of-pointers": ["Slot.after reads Slot.plain"],
+  "after-union": ["Slot.after_union writes Slot.plain"],
+  "before-union": ["Slot.before_union writes Slot.plain"],
+  "named-union": ["Slot.named_union writes Slot.plain"],
+  "union-type": ["Slot.union_type writes Slot.plain"],
+  product: ["Slot.product reads Slot.plain"],
+  "returns-method-pointer": ["Slot.give reads Slot.part"],
+  "returns-function-pointer": ["Slot.hand reads Slot.part"],
+  "returns-member-pointer": [],
+  "template-constructor": ["Bound.Bound writes Bound.handler", "Bound.Bound writes Bound.object", "Bound.Bound writes Bound.part"],
+  "template-setter": ["Bound.set reads Bound.part"],
+  "data-member-pointer": [],
+  "data-member": ["Outside.Data.f reads Outside.Data.m", "Outside.Data.f reads Outside.kept"],
+  "method-member": ["Outside.Method.f reads Outside.Method.m", "Outside.Method.f reads Outside.kept"],
+  "typedef-member": ["Outside.Typed.f reads Outside.kept"],
+  "using-pair": ["Outside.Pair.f reads Outside.kept"],
+};
+
 for (const strategy of ["name-based", "type-based"] as const) {
   describe.skipIf(strategy === "type-based" && !HAS_CLANGD && !CLANGD_REQUIRED)(`${strategy} resolution`, () => {
     let db: Database;
@@ -493,11 +798,49 @@ for (const strategy of ["name-based", "type-based"] as const) {
       ["hiding.cc", HIDING_EDGES],
       ["nesting.cc", NESTING_EDGES],
       ["unknown.cc", UNKNOWN_EDGES],
+      ["declared.c", DECLARED_C_EDGES],
+      ["pointers.cc", MEMBER_POINTERS_EDGES],
     ] as const) {
       test(`each access in ${file} links its field, and no other does`, () => {
         for (const [marker, expected] of Object.entries(edges)) expect({ marker, edges: at(file, marker) }).toEqual({ marker, edges: expected });
       });
     }
+
+    for (const [place, forms] of [
+      ["parameter", PARAMETER_FORMS],
+      ["local", LOCAL_FORMS],
+      ["head", HEAD_FORMS],
+      ["template", TEMPLATE_FORMS],
+    ] as const) {
+      for (const [form, i] of number(forms)) {
+        test(`the name of ${form} hides the field of its name (${place})`, () => {
+          expect(at("declarators.cc", `${place}-${i}`)).toEqual([`Forms.${place}${i} reads Forms.kept`]);
+        });
+      }
+    }
+
+    test("a variable of C declared in parentheses after a type's name hides the file's, and its type is clangd's to say", () => {
+      for (const marker of ["name-in-parentheses", "pointer-in-parentheses", "pointer-to-array"])
+        expect({ marker, edges: at("declared.c", marker) }).toEqual({ marker, edges: strategy === "type-based" ? ["forms_of_c writes cup.count"] : [] });
+    });
+
+    test("an object and a pointer to a member are read in an access through them, which writes neither", () => {
+      const object = ["Slot.call reads Slot.method", "Slot.call reads Slot.object"];
+      expect(at("pointers.cc", "through-members")).toEqual(strategy === "type-based" ? [...object, "Slot.call reads Slot.part"] : object);
+      expect(at("pointers.cc", "write-through")).toEqual(strategy === "type-based" ? ["Slot.put reads Slot.object", "Slot.put reads Slot.part"] : ["Slot.put reads Slot.object"]);
+    });
+
+    test("a pointer to a member function that returns a class is no field of the class by the rules alone", () => {
+      expect(at("pointers.cc", "class-method-member")).toEqual(strategy === "type-based" ? ["Outside.Made.f reads Outside.kept"] : []);
+    });
+
+    test("what a call is given is read in the lambda around it, where no parameter has its name", () => {
+      const edges = at("pointers.cc", "lambda-capture");
+      expect(edges).toHaveLength(1);
+      expect(edges[0]).toEndWith(" reads Slot.plain");
+      // Three calls, and a cast in a longer expression, read the member.
+      expect(at("pointers.cc", "calls")).toEqual(["Slot.calls reads Slot.plain"]);
+    });
 
     test("an access in a lambda is the lambda's, as a call there is", () => {
       expect(at("cart.cc", "lambda")).toEqual(["function at line 15 reads shop.Cart.sum_"]);
