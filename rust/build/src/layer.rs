@@ -1466,8 +1466,8 @@ fn apply_layer(
                 // That the method is some trait's is known, so it is told apart from one of none; and a
                 // process whose arguments are not known may run a script, which `tests_for` tells.
                 write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
-            } else if may_read_method(file, edge) {
-                // A method of a type or a variable another file declares, told with its name alone.
+            } else if is_go(file) && may_read_method(file, edge) {
+                // Go's `x.M` where another file declares `x`, which reads as a package's name until then.
                 if unproven_reads.insert((*symbol_index, &pending[index].2.dst_name)) {
                     written += 1;
                     write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
