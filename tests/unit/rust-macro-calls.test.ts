@@ -2,7 +2,8 @@
 // The parser reads a macro's input as tokens (The Rust Reference, "Macros"), so a call there is found
 // by its shape: a name, then a group in parentheses. With no answer from the language's tool, by name
 // or when the tool cannot read the macro, the name is an unresolved call of the function the macro is
-// written in, with a may edge, rule "macro-input", to what the file's scopes give for the name.
+// written in, with a may edge, rule "macro-input", to what the file's scopes give for the name, or to
+// what the same call written as code names in another file.
 // Each expectation is read off the page.
 import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import type { Database } from "bun:sqlite";
@@ -200,6 +201,92 @@ describe("name-based resolution for Rust: a call in a macro's input", () => {
     } finally {
       db.close();
     }
+  });
+});
+
+// `unproven_as_code` makes the calls of `unproven` outside a macro.
+const SHEET: Record<string, string> = {
+  ".gitignore": RECORD_IGNORE,
+  "Cargo.toml": lines("[package]", 'name = "sheet"', 'version = "0.1.0"', 'edition = "2021"'),
+  "src/lib.rs": lines(
+    "pub mod ink;",
+    "pub mod page;",
+    "#[path = \"odd.rs\"]",
+    "pub mod placed;",
+    "pub fn at_root(n: u32) -> u32 { n }",
+  ),
+  "src/ink.rs": lines(
+    "pub fn dip(n: u32) -> u32 { n }",
+    "pub fn blot(n: u32) -> u32 { n }",
+    "pub fn drip(n: u32) -> u32 { n }",
+    "pub fn smear(n: u32) -> u32 { n }",
+    "pub fn dry(n: u32) -> u32 { n }",
+    "pub struct Drop(pub u32);",
+    "impl Drop { pub fn new() -> Self { Drop(1) } }",
+    "#[cfg(unix)]",
+    "pub fn twice() -> u32 { 1 }",
+    "#[cfg(not(unix))]",
+    "pub fn twice() -> u32 { 2 }",
+    "pub mod well { pub fn deep() -> u32 { 1 } }",
+  ),
+  "src/odd.rs": lines("pub fn spot() -> u32 { 1 }"),
+  "src/page.rs": lines(
+    "use crate::ink::{self, blot as stain, dip, smear, Drop};",
+    "macro_rules! bind { ($($t:tt)*) => { 0 }; }",
+    "pub fn imported() { assert_eq!(dip(2), 3); }",
+    "pub fn renamed() { assert_eq!(stain(2), 3); }",
+    'pub fn by_path() { println!("{} {} {}", crate::ink::drip(2), ink::well::deep(), super::at_root(1)); }',
+    'pub fn by_self() { println!("{}", self::here()); }',
+    "pub fn here() -> u32 { 1 }",
+    "pub fn made() { assert!(Drop(1).0 == 1); }",
+    // Unresolved, from here on: as code too, or as the input has the name for itself.
+    "pub fn unproven_as_code() -> u32 { ink::twice() + crate::placed::spot() + gone(1) + gone::dip(1) + Drop::new().0 }",
+    'pub fn unproven() { println!("{}", ink::twice() + crate::placed::spot() + gone(1) + gone::dip(1) + Drop::new().0); }',
+    "pub fn hidden(smear: fn(u32) -> u32) { assert_eq!(smear(1), 1); }",
+    "pub fn bound() -> u32 { bind!(|smear| smear(1)) + bind!(let smear = 1; smear(1)) + bind!(use a::smear; smear(1)) + bind!(mod ink {} ink::dry(1)) }",
+  ),
+};
+
+describe("name-based resolution for Rust: a call in a macro's input of a function another file declares", () => {
+  let db: Database;
+  const from = (fn: string): string[] =>
+    (
+      db
+        .query(
+          `SELECT d.path || ':' || d.qualified_name || ' ' || m.kind || ' ' || m.rule || ' ' || m.candidates AS edge
+             FROM may_edges m JOIN symbols s ON s.id = m.src_id JOIN symbols d ON d.id = m.dst_id
+            WHERE m.layer = 'b' AND s.path = 'src/page.rs' AND s.qualified_name = ? ORDER BY m.pos`,
+        )
+        .all(fn) as { edge: string }[]
+    ).map((r) => r.edge);
+  const edge = (target: string) => `src/${target} calls ${MACRO_INPUT_RULE} 1`;
+
+  beforeEach(async () => {
+    const sha = commitFiles(project, SHEET);
+    db = openGraphDb(project, null);
+    await buildLayer(db, project, sha, "b", { force: true, strategy: "name-based" });
+  });
+  afterEach(() => db.close());
+
+  test("one a `use` brings in, renamed or not, and one by a module's path have a may edge to it, and no must edge", () => {
+    expect(from("imported")).toEqual([edge("ink.rs:dip")]);
+    expect(from("renamed")).toEqual([edge("ink.rs:blot")]);
+    expect(from("by_path")).toEqual([edge("ink.rs:drip"), edge("ink.rs:well.deep"), edge("lib.rs:at_root")]);
+    expect(from("by_self")).toEqual([edge("page.rs:here")]);
+    expect(from("made")).toEqual([edge("ink.rs:Drop")]);
+    const made = calls(db, "b").filter((r) => ["imported", "renamed", "by_path", "by_self", "made"].some((f) => r.src === `src/page.rs:${f}`));
+    expect(made.length).toBe(7);
+    expect(made.filter((r) => r.dst !== null || r.call_state !== "unresolved")).toEqual([]);
+    // `twice` is declared two times; `smear` and `dry` are called only under names the code binds.
+    const unused = listedDead(db).unused;
+    for (const used of ["dip", "blot", "drip", "well.deep", "at_root"]) expect(unused).not.toContain(used);
+    for (const name of ["smear", "dry"]) expect(unused).toContain(name);
+  });
+
+  test("one that is unresolved as code, and one whose name the code around or the input binds, has no edge", () => {
+    const asCode = calls(db, "b").filter((r) => r.src === "src/page.rs:unproven_as_code");
+    expect(asCode.map((r) => `${r.dst_name} ${r.call_state}`)).toEqual(["twice unresolved", "spot unresolved", "gone unresolved", "dip unresolved", "new unresolved"]);
+    for (const fn of ["unproven", "hidden", "bound"]) expect([fn, ...from(fn)]).toEqual([fn]);
   });
 });
 

@@ -229,9 +229,21 @@ impl<'t> RustFile<'_, 't> {
         past_open: bool,
         space: Space,
     ) -> Option<((String, String), bool)> {
-        let mut unless_included = false;
         let written = names_of(at, self.src)?;
-        let mut path = match written.as_slice() {
+        self.used_along(at, &written, past_open, space)
+    }
+
+    /// `used_from` for a path of the names `written`, which a macro's input holds as tokens and not
+    /// as one node: `at` is then its last name.
+    pub(super) fn used_along(
+        &mut self,
+        at: Node<'t>,
+        written: &[String],
+        past_open: bool,
+        space: Space,
+    ) -> Option<((String, String), bool)> {
+        let mut unless_included = false;
+        let mut path = match written {
             [_] => {
                 let name = self.text(at);
                 let is_local = matches!(space, Space::Values) && self.bound_locally(at, &name);
@@ -252,7 +264,7 @@ impl<'t> RustFile<'_, 't> {
                 if self.generic_around(at, first) {
                     return None;
                 }
-                self.full_path(at, &written, true)?
+                self.full_path(at, written, true)?
             }
             [] => return None,
         };

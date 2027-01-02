@@ -1523,8 +1523,8 @@ fn apply_layer(
         // A call the language's own rules prove goes to a symbol of its file has an edge to it.
         let proven = own_proof(*symbol_index, edge);
         // A name in a macro's input with no answer from a tool is a call by its shape alone: no
-        // rule proves the macro makes a call of it, so it is unresolved, and what the file's scopes
-        // give for the name is its may edge.
+        // rule proves the macro makes a call of it, so it is unresolved, and what the same call
+        // written as code names is its may edge.
         let unasked = edge.in_macro == Some(1) && answer.is_none();
         let target = if unasked {
             None
@@ -1639,7 +1639,8 @@ fn apply_layer(
                 | ToolAnswer::Unresolved { may, .. },
             ) => may.as_slice(),
             None if unasked => {
-                held = proven.map(|candidate| MayEdgeGroup {
+                let named = || edge.key.as_ref().and_then(|_| resolver.resolve(file, edge));
+                held = proven.or_else(named).map(|candidate| MayEdgeGroup {
                     rule: MACRO_INPUT_RULE.to_string(),
                     nodes: vec![candidate.dst as usize],
                 });

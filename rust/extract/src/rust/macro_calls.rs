@@ -1,14 +1,15 @@
 //! The calls written in a macro's input (macros.html#macro-invocation), and the names read there
 //! as values. The parser reads the input as tokens, not expressions, so a call is found by its
 //! shape: a name, then a group in parentheses. What the tokens before the name say decides whether
-//! a scope of the file may prove its target, as it does for a call written as code. A read is
+//! a scope of the file, or a `use` or a module of one, may prove its target, as it does for a call
+//! written as code. A read is
 //! found by its shape too: a name the tokens around it make nothing else of. So is a use of a field:
 //! a name after a `.` that no call's group follows.
 use std::collections::HashSet;
 
 use tree_sitter::Node;
 
-use super::keywords::is_name_token;
+use super::keywords::{self, RUST_KEYWORDS};
 use crate::tree16::{Source16, children};
 
 /// A delimited token tree, and the delimiter that opens a call's arguments.
@@ -29,6 +30,21 @@ const DECLARING_KEYWORDS: &[&str] = &["fn", "struct"];
 const MACRO_MARK: &str = "!";
 /// The type `Self` names inside an implementation (paths.html#self-1).
 const SELF_TYPE: &str = "Self";
+/// The keywords that are names in an edition of the language (keywords.html), which a macro's input
+/// does not tell.
+const NAMES_OF_AN_EDITION: &[&str] = &["async", "await", "dyn", "gen", "try"];
+/// The first name of a path that starts at the crate's root, and of those that start at the module
+/// it is written in (paths.html#path-qualifiers).
+const CRATE_ROOT: &str = "crate";
+const FROM_MODULE: &[&str] = &["self", "super"];
+/// The keyword a module's name follows, and the one that opens its body (items/modules.html).
+const MODULE_KEYWORD: &str = "mod";
+const BODY_OPEN: &str = "{";
+/// The keyword of an import, the token that ends one and the one that takes every name of a module
+/// (items/use-declarations.html).
+const IMPORT_KEYWORD: &str = "use";
+const IMPORT_END: &str = ";";
+const IMPORT_GLOB: &str = "*";
 /// The tokens a name is no value before: `!` makes it a macro's, `::` a path's segment, `:` a
 /// field's or a binding's with its type, `=` one that is assigned or a named argument, `=>` the
 /// left side of an arm.
@@ -58,10 +74,12 @@ const CLOSURE_BAR: &str = "|";
 pub enum Written {
     /// A name alone, `parse(x)`: a path of one segment, which the scopes around the macro may prove.
     Bare,
-    /// A name after one segment and `::`, `Kind::Leaf(x)`: the segment may name an enum of the file.
-    In(String),
-    /// A name no scope of the file proves: a method's after `.`, the end of a longer path, one in
-    /// an attribute, and one the input may declare or bind itself (`Names::may_be_bound`).
+    /// A name after a path, `Kind::Leaf(x)` or `crate::util::parse(x)`, with the path's names: one
+    /// alone may name an enum of the file, and a path a module.
+    In(Vec<String>),
+    /// A name no scope of the file proves: a method's after `.`, one after type arguments or a
+    /// leading `::`, one in an attribute, and one the input may declare or bind itself
+    /// (`Names::may_be_bound`).
     Unproven,
 }
 
@@ -70,6 +88,10 @@ pub enum Written {
 pub struct WrittenCall<'t> {
     pub name: Node<'t>,
     pub written: Written,
+    /// Whether the name, or the first of its path, is what it is around the macro, as far as the
+    /// input says: it is not in the body of a module the input writes, and the input neither
+    /// declares it nor has a glob import, which may give it.
+    pub is_of_around: bool,
 }
 
 /// What a macro's input writes, nested token trees included, in the order written.
@@ -91,11 +113,20 @@ pub struct MacroInput<'t> {
 pub fn names_written<'t>(input: Node<'t>, src: &Source16) -> MacroInput<'t> {
     let mut written = MacroInput::default();
     let mut names = Names::default();
-    read_tokens(input, src, false, false, &mut written, &mut names);
+    read_tokens(input, src, false, false, false, &mut written, &mut names);
     for call in &mut written.calls {
         if call.written == Written::Bare && names.may_be_bound(&src.text(call.name)) {
             call.written = Written::Unproven;
         }
+        call.is_of_around &= match &call.written {
+            Written::Bare => !names.imports_all,
+            Written::In(path) => match path[0].as_str() {
+                CRATE_ROOT => true,
+                first if FROM_MODULE.contains(&first) => true,
+                first => !names.imports_all && !names.bound.contains(first),
+            },
+            Written::Unproven => false,
+        };
     }
     written
         .reads
@@ -110,9 +141,11 @@ struct Names {
     alone: HashSet<String>,
     /// Written as a call's bare name.
     called: HashSet<String>,
-    /// Declared or bound: after a keyword that does so, in the pattern of a `let` or a `for`, or
-    /// as a closure's parameter.
+    /// Declared or bound: after a keyword that does so, by a `use`, in the pattern of a `let` or a
+    /// `for`, or as a closure's parameter.
     bound: HashSet<String>,
+    /// Whether a `use` takes every name of a module.
+    imports_all: bool,
 }
 
 impl Names {
@@ -122,6 +155,35 @@ impl Names {
     /// so the name written alone may be the binding of the one called.
     fn may_be_bound(&self, name: &str) -> bool {
         self.bound.contains(name) || (self.alone.contains(name) && self.called.contains(name))
+    }
+}
+
+/// Whether a token is a name: a word that is a keyword in no edition, or not in each. The grammar
+/// makes an identifier of a keyword it has no token for, such as `in`.
+fn is_name_token(token: Node<'_>, src: &Source16) -> bool {
+    if !keywords::is_name_token(token, src) {
+        return false;
+    }
+    let text = src.text(token);
+    let text = text.as_str();
+    !RUST_KEYWORDS.contains(text) || text == SELF_TYPE || NAMES_OF_AN_EDITION.contains(&text)
+}
+
+/// Reads what an import brings in, from the tokens after its `use` or in a group of it, into
+/// `names`: each name that no `::` follows.
+fn read_import(tokens: &[Node<'_>], src: &Source16, names: &mut Names) {
+    for (i, &token) in tokens.iter().enumerate() {
+        match token.kind() {
+            IMPORT_END => return,
+            IMPORT_GLOB => names.imports_all = true,
+            TOKEN_TREE => read_import(&children(token), src, names),
+            _ if is_name_token(token, src)
+                && tokens.get(i + 1).map(|t| t.kind()) != Some(PATH_SEPARATOR) =>
+            {
+                names.bound.insert(src.text(token));
+            }
+            _ => {}
+        }
     }
 }
 
@@ -182,12 +244,14 @@ fn opens_with(tree: Node<'_>, delimiter: &str) -> bool {
 }
 
 /// Reads one token tree: its calls and value reads into `written`, and into `names` each name it
-/// writes. In a pattern (`in_pattern`) a name written alone is bound.
+/// writes. In a pattern (`in_pattern`) a name written alone is bound; `in_module` in the body of a
+/// module the input writes.
 fn read_tokens<'t>(
     tree: Node<'t>,
     src: &Source16,
     in_attribute: bool,
     in_pattern: bool,
+    in_module: bool,
     written: &mut MacroInput<'t>,
     names: &mut Names,
 ) {
@@ -206,8 +270,21 @@ fn read_tokens<'t>(
                 _ => false,
             };
             let attribute = marked && opens_with(token, ATTRIBUTE_OPEN);
-            read_tokens(token, src, in_attribute || attribute, binds, written, names);
+            let module = opens_with(token, BODY_OPEN)
+                && i.checked_sub(2).and_then(kind_at) == Some(MODULE_KEYWORD);
+            read_tokens(
+                token,
+                src,
+                in_attribute || attribute,
+                binds,
+                in_module || module,
+                written,
+                names,
+            );
             continue;
+        }
+        if token.kind() == IMPORT_KEYWORD {
+            read_import(&tokens[i + 1..], src, names);
         }
         if !is_name_token(token, src) {
             continue;
@@ -226,9 +303,11 @@ fn read_tokens<'t>(
             } else if how == Written::Bare {
                 names.called.insert(src.text(token));
             }
+            let from_root = matches!(&how, Written::In(path) if path[0] == CRATE_ROOT);
             written.calls.push(WrittenCall {
                 name: token,
                 written: how,
+                is_of_around: !in_module || from_root,
             });
         } else if before == Some(MEMBER_ACCESS) {
             // `a.f::<T>(…)` calls a method.
@@ -265,18 +344,26 @@ fn written_after(before: &[Node<'_>], src: &Source16) -> Written {
     if kind != PATH_SEPARATOR {
         return Written::Bare;
     }
-    // `a::f(…)`: one segment, with no `::` before it.
-    let Some((segment, rest)) = earlier.split_last() else {
-        return Written::Unproven;
-    };
-    let text = src.text(*segment);
-    let names = text == SELF_TYPE || is_name_token(*segment, src);
-    let longer = rest.last().is_some_and(|t| t.kind() == PATH_SEPARATOR);
-    if names && !longer {
-        Written::In(text)
-    } else {
-        Written::Unproven
+    // `a::b::f(…)`: names with `::` between them, and none before the first.
+    let mut path = Vec::new();
+    let mut before = earlier;
+    loop {
+        let Some((segment, rest)) = before.split_last() else {
+            return Written::Unproven;
+        };
+        let text = src.text(*segment);
+        let starts = text == CRATE_ROOT || FROM_MODULE.contains(&text.as_str());
+        if !starts && !is_name_token(*segment, src) {
+            return Written::Unproven;
+        }
+        path.push(text);
+        match rest.split_last() {
+            Some((separator, rest)) if separator.kind() == PATH_SEPARATOR => before = rest,
+            _ => break,
+        }
     }
+    path.reverse();
+    Written::In(path)
 }
 
 #[cfg(test)]
@@ -361,6 +448,80 @@ mod tests {
             )),
             ["total -"]
         );
+    }
+
+    /// The calls in the macros' inputs of `body`, each with the module and the name there that
+    /// another module may declare it by, `-` for none.
+    fn through(body: &str) -> Vec<String> {
+        let text = format!(
+            "use crate::util::{{helper, other as again}};\nmod near;\nuse crate::far;\nfn pay() {{ {body} }}\n"
+        );
+        let extraction = extract_rust("src/cart.rs", &text).expect("a Rust file");
+        extraction
+            .edges
+            .iter()
+            .filter(|e| e.in_macro == Some(1) && e.kind == "calls")
+            .map(|e| match e.key.as_deref() {
+                Some([module, name]) => format!("{} {module} {name}", e.dst_name),
+                _ => format!("{} -", e.dst_name),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_call_in_a_macro_input_names_the_module_the_same_call_written_as_code_does() {
+        for (call, named) in [
+            ("helper(1)", "helper crate::util helper"),
+            ("again(1)", "again crate::util other"),
+            ("near::cut(1)", "cut self::near cut"),
+            ("far::deep::cut(1)", "cut crate::far::deep cut"),
+            ("crate::a::b::cut(1)", "cut crate::a::b cut"),
+            ("self::near::cut(1)", "cut self::near cut"),
+            ("super::cut(1)", "cut self::super cut"),
+            ("::near::cut(1)", "cut -"),
+            ("near::<u8>::cut(1)", "cut -"),
+            ("unknown::cut(1)", "cut -"),
+            ("unknown(1)", "unknown -"),
+            ("x.helper(1)", "helper -"),
+        ] {
+            assert_eq!(through(&format!("println!(\"{{}}\", {call});")), [named]);
+        }
+        // After a macro that may declare an item, what the call names as code is not proven either.
+        assert_eq!(through("other::it!(); dbg!(helper(1));"), ["helper -"]);
+    }
+
+    #[test]
+    fn a_macro_input_that_declares_imports_or_moves_a_name_names_no_module_for_it() {
+        for (body, named) in [
+            ("make!(|helper| helper(1));", "helper -"),
+            ("make!(use a::helper; helper(1));", "helper -"),
+            ("make!(use a::{b, c as helper}; helper(1));", "helper -"),
+            ("make!(use a::*; helper(1));", "helper -"),
+            ("make!(use a::*; near::cut(1));", "cut -"),
+            ("make!(use a::near; near::cut(1));", "cut -"),
+            ("make!(mod near { } near::cut(1));", "cut -"),
+            ("make!(mod m { use super::*; helper(1) });", "helper -"),
+            ("make!(mod m { super::cut(1) });", "cut -"),
+            ("make!(mod m { { near::cut(1) } });", "cut -"),
+            // What an import's path goes through is not what it brings in.
+            ("make!(use near::b; near::cut(1));", "cut self::near cut"),
+            ("make!(mod m { crate::a::cut(1) });", "cut crate::a cut"),
+        ] {
+            assert_eq!(through(body), [named], "{body}");
+        }
+    }
+
+    #[test]
+    fn a_keyword_before_a_group_in_a_macro_input_is_no_call() {
+        for body in [
+            "each!(for x in (a) {});",
+            "each!(if a {} else (b));",
+            "each!(move (a));",
+        ] {
+            assert_eq!(in_function(body), [""; 0], "{body}");
+        }
+        // A name in the editions before 2024.
+        assert_eq!(in_function("dbg!(gen(1));"), ["gen -"]);
     }
 
     /// The names a macro's input in `body` reads as values, that the file's scopes prove.

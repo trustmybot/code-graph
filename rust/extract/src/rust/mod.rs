@@ -33,7 +33,7 @@ use crate::tree16::{
 use conditions::{file_included, is_conditional, is_there_with};
 use field_uses::{FieldUse, FieldsOfTypes, Of};
 use macro_calls::{Written, WrittenCall, names_written};
-use paths::used;
+use paths::{names_of, plain, used};
 use reads::is_read;
 use statement_macros::{Macros, RESTS_ON_STANDARD};
 use test_marks::marks_test;
@@ -593,16 +593,28 @@ struct Around {
     in_test: bool,
 }
 
-/// What a call edge is: its name, position, hint and target, or with none the module and the name
-/// that another module may declare it by.
+/// What a call edge is: its name, position, hint and what it calls.
 #[derive(Default)]
 struct Mark {
     name: String,
     pos: usize,
     hint: Option<String>,
+    called: Called,
+}
+
+/// What a call calls: a symbol of the file, or with none the module and the name that another module
+/// may declare it by.
+#[derive(Default)]
+struct Called {
     target: Option<usize>,
     through: Option<(String, String)>,
     unless_included: bool,
+}
+
+impl Called {
+    fn is_proven(&self) -> bool {
+        self.target.is_some() || self.through.is_some()
+    }
 }
 
 /// A symbol of the file a name is, with whether it is one `unless_included`
@@ -733,8 +745,10 @@ impl<'a, 't> RustFile<'a, 't> {
         for (call, scope) in std::mem::take(&mut self.pending) {
             self.assumed_here.clear();
             let mark = self.mark_of(call);
-            let proven = mark.target.is_some() || mark.through.is_some();
-            let rests = proven.then(|| self.rests_on(mark.unless_included));
+            let called = mark.called;
+            let rests = called
+                .is_proven()
+                .then(|| self.rests_on(called.unless_included));
             self.out.call(
                 scope,
                 &mark.name,
@@ -743,24 +757,32 @@ impl<'a, 't> RustFile<'a, 't> {
                     hint: mark.hint,
                     bound: Some("value"),
                     pos: mark.pos,
-                    target: mark.target,
-                    key: mark.through.map(|(module, name)| vec![module, name]),
+                    target: called.target,
+                    key: called.through.map(|(module, name)| vec![module, name]),
                     unless_included: rests.flatten(),
                     ..Default::default()
                 },
             );
         }
         // A name in a macro's input is a call only by its shape: the tool says whether it is one.
-        // Its target is what the file's scopes give for the name, a candidate and no proof, since
-        // no rule says the macro makes a call of it, or declares no item of the name itself.
+        // Its target is what the file's scopes give for the name, else what a call written as code
+        // there has: a candidate and no proof, since no rule says the macro makes a call of it, or
+        // declares no item of the name itself.
         for (call, scope) in std::mem::take(&mut self.in_macros) {
             let name = call.name;
             let text = self.text(name);
-            let target = match &call.written {
-                Written::Bare => self.value_target(name, &text, true),
-                Written::In(owner) => self.variant_target(name, owner, &text, true),
-                Written::Unproven => None,
+            self.assumed_here.clear();
+            let own = self.own_target(name, &text, &call.written, true);
+            let called = match own {
+                Some((row, _)) => Called {
+                    target: Some(row),
+                    ..Default::default()
+                },
+                None if call.is_of_around => self.called(name, &text, &call.written),
+                None => Called::default(),
             };
+            let rests = own.is_none() && called.is_proven();
+            let rests = rests.then(|| self.rests_on(called.unless_included));
             self.out.call(
                 scope,
                 &text,
@@ -768,7 +790,9 @@ impl<'a, 't> RustFile<'a, 't> {
                 CallAt {
                     bound: Some("value"),
                     pos: start(name),
-                    target: target.map(|(row, _)| row),
+                    target: called.target,
+                    key: called.through.map(|(module, name)| vec![module, name]),
+                    unless_included: rests.flatten(),
                     in_macro: Some(1),
                     ..Default::default()
                 },
@@ -1417,30 +1441,69 @@ impl<'a, 't> RustFile<'a, 't> {
         };
         let pos = start(name_node);
         let name = self.text(name_node);
-        let (whole, hint, found) = match path {
-            None => (name_node, None, self.value_target(call, &name, false)),
-            Some(path) => {
-                let owner = self.text(path);
-                let target = matches!(path.kind(), "identifier" | "self")
-                    .then(|| self.variant_target(call, &owner, &name, false));
-                let whole = name_node.parent().unwrap_or(name_node);
-                (whole, Some(member_hint(&owner)), target.flatten())
+        let hint = path.map(|path| member_hint(&self.text(path)));
+        let written = match path {
+            None => Written::Bare,
+            Some(path) if matches!(path.kind(), "identifier" | "self") => {
+                Written::In(vec![self.text(path)])
             }
-        };
-        let (target, through, unless_included) = match found {
-            Some((row, alone)) => (Some(row), None, alone),
-            None => match self.used_from(whole, false, Space::Values) {
-                Some((through, alone)) => (None, Some(through), alone),
-                None => (None, None, false),
-            },
+            Some(path) => names_of(path, self.src).map_or(Written::Unproven, Written::In),
         };
         Mark {
+            called: self.called(name_node, &name, &written),
             name,
             pos,
             hint,
-            target,
-            through,
-            unless_included,
+        }
+    }
+
+    /// What the name called at `at` is when it is written as code: what the file's scopes prove, or
+    /// what a `use` of theirs or a module's path names.
+    fn called(&mut self, at: Node<'t>, name: &str, written: &Written) -> Called {
+        if let Some((row, alone)) = self.own_target(at, name, written, false) {
+            return Called {
+                target: Some(row),
+                through: None,
+                unless_included: alone,
+            };
+        }
+        let path: &[String] = match written {
+            Written::Bare => &[],
+            Written::In(path) => path,
+            Written::Unproven => return Called::default(),
+        };
+        let names: Vec<String> = path
+            .iter()
+            .map(String::as_str)
+            .chain([name])
+            .map(plain)
+            .collect();
+        match self.used_along(at, &names, false, Space::Values) {
+            Some((through, alone)) => Called {
+                target: None,
+                through: Some(through),
+                unless_included: alone,
+            },
+            None => Called::default(),
+        }
+    }
+
+    /// The symbol of the file that the name called at `at` is, by its scopes: a name alone, or a
+    /// variant of an enum. `in_macro` as `lookup_called` reads it.
+    fn own_target(
+        &mut self,
+        at: Node<'t>,
+        name: &str,
+        written: &Written,
+        in_macro: bool,
+    ) -> Option<Target> {
+        match written {
+            Written::Bare => self.value_target(at, name, in_macro),
+            Written::In(path) => match path.as_slice() {
+                [owner] => self.variant_target(at, owner, name, in_macro),
+                _ => None,
+            },
+            Written::Unproven => None,
         }
     }
 
