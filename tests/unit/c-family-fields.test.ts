@@ -265,10 +265,10 @@ int after;
       nodes: ["function zError"],
     },
     {
-      form: "the type after a macro in a prototype is no variable",
+      form: "the type after a macro in a prototype is no variable; in a variable it is the name while nothing proves another",
       lang: "c",
       lines: ["EXPORT", "opts_t*", "opts_create(void);", "EXPORT", "opts_t", "shared;", "int after;"],
-      nodes: ["global_variable after"],
+      nodes: ["global_variable opts_t", "global_variable after"],
     },
     {
       form: "a macro before the type: the name after the type is the function's",
@@ -295,6 +295,39 @@ int after;
       nodes: ["type lib", "method lib.Tree.Append"],
     },
   ];
+  // `T m M;` and `M T m;` look alike: only what the file's text proves changes the name the grammar gives.
+  const WORDS: { proof: string; directives?: string; fields: string[]; names: string[] }[] = [
+    { proof: "a built-in type, the macro last", fields: ["int a GUARDED;"], names: ["a"] },
+    { proof: "a built-in type, the macro first", fields: ["API int a;"], names: ["a"] },
+    { proof: "a #define, the macro last", directives: "#define GUARDED\n", fields: ["num a GUARDED;"], names: ["a"] },
+    { proof: "a #define, the macro first", directives: "#define API\n", fields: ["API num a;"], names: ["a"] },
+    { proof: "a word two fields share, the macro last", fields: ["num a GUARDED;", "num b GUARDED;"], names: ["a", "b"] },
+    { proof: "a word two fields share, the macro first", fields: ["API num a;", "API num b;"], names: ["a", "b"] },
+    { proof: "a use as a type, the macro first", directives: "int use(num n) { return 1; }\n", fields: ["API num a;"], names: ["a"] },
+    { proof: "the type of a variable, the macro first", directives: "num total;\n", fields: ["API num a;"], names: ["a"] },
+    { proof: "none, the macro last", fields: ["num a GUARDED;"], names: ["GUARDED"] },
+    { proof: "none, the macro first", fields: ["API num a;"], names: ["num"] },
+  ];
+  for (const { proof, directives = "", fields, names } of WORDS) {
+    test(`a macro beside a field, the proof ${proof}: the field has the name proven, or else the grammar's`, () => {
+      for (const lang of ["c", "cpp"] as const) {
+        for (const separator of [" ", "\n"]) {
+          const text = ["struct joy {", ...fields.map((field) => field.split(" ").join(separator)), "int last;", "};"].join(separator);
+          const { symbols } = extractFile(parsers, lang === "c" ? "lib/w.c" : "lib/w.cc", lang, `${directives}${text}\n`);
+          expect(fieldsOf(symbols).map((s) => s.qualified_name)).toEqual([...names, "last"].map((name) => `joy.${name}`));
+        }
+      }
+    });
+  }
+
+  test("two macros before a type the file uses elsewhere are blanked, and the type stays", () => {
+    for (const separator of [" ", "\n"]) {
+      const text = ["struct use { const num *one; };", "local QUAL num first = {1};", "local QUAL num second = {2};"].join(separator);
+      const variables = extractFile(parsers, "lib/w.c", "c", `${text}\n`).symbols.filter((s) => s.kind === "global_variable");
+      expect(variables.map((s) => s.signature)).toEqual(["num first = {1};", "num second = {2};"]);
+    }
+  });
+
   for (const { form, lang, lines, nodes } of FORMS) {
     test(form, () => {
       const file = lang === "c" ? "lib/m.c" : "lib/m.cc";

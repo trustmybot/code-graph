@@ -711,7 +711,7 @@ describe("a conditional inside a construct", () => {
 
 describe("a macro takes no name and no owner from a declaration", () => {
   // Each form is written on the lines given and on one line: a line break says nothing in C++.
-  const FORMS: { form: string; lines: string[]; nodes: [string, string, string][] }[] = [
+  const FORMS: { form: string; directives?: string; lines: string[]; nodes: [string, string, string][] }[] = [
     {
       form: "a prototype with a macro before a qualified return type makes no member",
       lines: ["namespace lib {", "EXPORT", "ns::Thing", "make();", "int after;", "}"],
@@ -777,9 +777,9 @@ describe("a macro takes no name and no owner from a declaration", () => {
       nodes: [["type", "Tty", "FILE"], ["function", "set", "FILE"]],
     },
     {
-      form: "a macro before a class's first field never makes its type a field",
+      form: "a macro before a class's first field leaves the grammar's name where nothing proves another, and the fields after it theirs",
       lines: ["struct Poll {", "HANDLE_FIELDS", "poll_cb cb;", "int count;", "PRIVATE_FIELDS", "};", "struct Pipe {", "HANDLE_FIELDS", "STREAM_FIELDS", "int ipc;", "PRIVATE_FIELDS", "};"],
-      nodes: [["type", "Poll", "FILE"], ["field", "Poll.count", "Poll"], ["type", "Pipe", "FILE"], ["field", "Pipe.ipc", "Pipe"]],
+      nodes: [["type", "Poll", "FILE"], ["field", "Poll.poll_cb", "Poll"], ["field", "Poll.count", "Poll"], ["type", "Pipe", "FILE"], ["field", "Pipe.ipc", "Pipe"]],
     },
     {
       form: "a macro's call after a field leaves the field its name",
@@ -855,6 +855,58 @@ describe("a macro takes no name and no owner from a declaration", () => {
         ["method", "lib.View.View", "lib.View"], ["method", "lib.View.Open", "lib.View"],
       ],
     },
+    ...["class Session FINAL", "class API Session"].flatMap((head) => {
+      const named = (name: string, method = "run"): [string, string, string][] => [["type", name, "FILE"], ["method", `${name}.${method}`, name]];
+      // With no proof the class is the last word, as the grammar reads it.
+      const last = head.split(" ").at(-1) ?? "";
+      const open = `${head} : public Base {`;
+      return [
+        { form: `${head}: a destructor proves the class`, lines: [open, "public:", "~Session() {}", "};"], nodes: named("Session", "~Session") },
+        {
+          form: `${head}: a constructor proves the class, with no base`,
+          lines: [`${head} {`, "public:", "Session(int a);", "void run() {}", "};"],
+          nodes: named("Session"),
+        },
+        { form: `${head}: a #define proves the macro`, directives: "#define FINAL final\n#define API\n", lines: [open, "void run() {}", "};"], nodes: named("Session") },
+        {
+          form: `${head}: a word two classes of a namespace share is the name of neither`,
+          lines: ["namespace lib {", open, "void run() {}", "};", `${head.replace("Session", "Store")} : public Base {`, "void run() {}", "};", "}"],
+          nodes: [
+            ["type", "lib", "FILE"], ["type", "lib.Session", "lib"], ["method", "lib.Session.run", "lib.Session"],
+            ["type", "lib.Store", "lib"], ["method", "lib.Store.run", "lib.Store"],
+          ] as [string, string, string][],
+        },
+        {
+          form: `${head}: a use as a type proves the class`,
+          lines: [open, "void run() {}", "};", "int use(const Session& s)", "{ return 1; }"],
+          nodes: [...named("Session"), ["function", "use", "FILE"]] as [string, string, string][],
+        },
+        { form: `${head}: with no proof the class is the word the grammar gives`, lines: [`${head} {`, "void run() {}", "};"], nodes: named(last) },
+      ];
+    }),
+    {
+      form: "a macro before a conversion operator leaves it its name, and an allocation function its type",
+      lines: ["struct Box {", "INLINE", "operator Id() const", "{ return id; }", "Ptr", "operator new(Size n)", "{ return get(n); }", "};"],
+      nodes: [["type", "Box", "FILE"], ["method", "Box.operator Id", "Box"], ["method", "Box.operator new", "Box"]],
+    },
+    {
+      form: "a class whose declaration the parser cannot finish keeps its node",
+      lines: ["class EXPORT Session : public Base", "{", "Session( Data *data = NULL );", "private:", "};", "{", "protected:", "};"],
+      nodes: [["type", "Session", "FILE"]],
+    },
+    {
+      form: "a macro before a built-in return type leaves a member defined outside its class its owner",
+      lines: ["struct Box {", "void open(int a);", "};", "EXPORT", "void", "Box::open(int a)", "{ use(a); }"],
+      nodes: [["type", "Box", "FILE"], ["method", "Box.open", "Box"]],
+    },
+    {
+      form: "a macro whose blank would lose a namespace stays, so that each namespace keeps its members",
+      lines: [
+        "namespace lib {", "COMPARE(NE, !=)", "Cup() {}", "COMPARE(NE, !=)", "enum Mode { A, B };", "}",
+        "namespace other {", "int after() { return 1; }", "}",
+      ],
+      nodes: [["type", "lib", "FILE"], ["type", "lib.Mode", "lib"], ["type", "other", "FILE"], ["function", "other.after", "other"]],
+    },
   ];
   // A directive needs its own line, so here only the class's head is on one line and on several.
   for (const [layout, separator] of [["one line", " "], ["several lines", "\n"]] as const) {
@@ -894,11 +946,11 @@ describe("a macro takes no name and no owner from a declaration", () => {
     });
   }
 
-  for (const { form, lines, nodes } of FORMS) {
+  for (const { form, directives = "", lines, nodes } of FORMS) {
     test(form, async () => {
       for (const separator of ["\n", " "]) {
         const file = "lib/forms.cc";
-        const db = await built({ [file]: `${lines.join(separator)}\n` });
+        const db = await built({ [file]: `${directives}${lines.join(separator)}\n` });
         try {
           const rows = symbols(db, "a").filter((r) => r.path === file && r.kind !== "file");
           const got = rows.map((r): [string, string, string] => [r.kind, r.qualified_name, r.parent ?? ""]);

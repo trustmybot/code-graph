@@ -1,9 +1,7 @@
 //! The words and marks of C and C++ text, read where the parser's tree is broken.
-use tree_sitter::Node;
 
 use super::parse::end_of_logical_line;
 use crate::js::is_space_unit;
-use crate::tree16::{Source16, end, start};
 
 /// The keywords of C (C11 6.4.1 p1).
 const C_KEYWORDS: &[&str] = &[
@@ -61,6 +59,17 @@ const CPP_KEYWORDS: &[&str] = &[
     "wchar_t",
 ];
 
+/// The keywords that are a type, or a part of one (C11 6.7.2; [dcl.type.simple]).
+const BUILTIN_TYPES: &[&str] = &[
+    "bool", "char", "char16_t", "char32_t", "char8_t", "double", "float", "int", "long", "short",
+    "signed", "unsigned", "void", "wchar_t",
+];
+
+/// Whether a word is a keyword that gives a type.
+pub(super) fn is_builtin_type(word: &[u16]) -> bool {
+    BUILTIN_TYPES.iter().any(|ty| is(word, ty))
+}
+
 /// Whether a word is a keyword of the language, which names nothing.
 pub(super) fn is_keyword(word: &[u16], cpp: bool) -> bool {
     C_KEYWORDS.iter().any(|k| is(word, k)) || cpp && CPP_KEYWORDS.iter().any(|k| is(word, k))
@@ -69,11 +78,6 @@ pub(super) fn is_keyword(word: &[u16], cpp: bool) -> bool {
 /// Whether a token is `text`.
 pub(super) fn is(token: &[u16], text: &str) -> bool {
     token.iter().copied().eq(text.encode_utf16())
-}
-
-/// The text of a node with no children.
-pub(super) fn leaf_units<'s>(node: Node<'_>, src: &'s Source16) -> &'s [u16] {
-    src.slice(start(node), end(node))
 }
 
 /// A token: where it starts, where it ends, and its text.

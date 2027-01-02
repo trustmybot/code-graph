@@ -4,9 +4,11 @@
 //! stands in.
 use tree_sitter::Node;
 
-use super::parse::Blank;
-use super::tokens::{Token, Tokens, is, is_keyword, is_word};
-use crate::tree16::{COMMENT_TYPES, Source16, children, end, start};
+use super::parse::{Blank, kind_of};
+use super::proofs::{Doubt, TypeBefore, scope_of};
+use super::tokens::{Token, Tokens, is, is_builtin_type, is_keyword, is_word};
+use crate::cpp::CLASS_KEYS;
+use crate::tree16::{COMMENT_TYPES, Source16, children, descendants_of_type, end, start};
 
 /// The keywords that start a declaration no word but a specifier may stand before (C11 6.7; [dcl.pre], [namespace.def],
 /// [temp.pre], [class.pre], [dcl.enum]).
@@ -16,8 +18,18 @@ const CPP_STARTERS: &[&str] = &["namespace", "class", "template", "using"];
 /// The nodes a declaration is read as.
 const DECLARATIONS: &[&str] = &["function_definition", "declaration", "field_declaration"];
 
-/// The spans of the macros alone in the head of `node`.
-pub(super) fn macros_in_head(node: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> {
+/// The spans of the macros alone in the head of `node`, and the names of a class's head where more than one
+/// stands, to be told apart by what the file proves of them.
+pub(super) fn macros_in_head<'s>(
+    node: Node<'_>,
+    src: &'s Source16,
+    cpp: bool,
+    doubts: &mut Vec<Doubt<'s>>,
+) -> Vec<Blank> {
+    if CLASS_KEYS.contains(&node.kind()) && !DECLARATIONS.contains(&kind_of(node.parent())) {
+        doubts.extend(class_head(node, node, src));
+        return Vec::new();
+    }
     if !DECLARATIONS.contains(&node.kind()) {
         return Vec::new();
     }
@@ -25,9 +37,10 @@ pub(super) fn macros_in_head(node: Node<'_>, src: &Source16, cpp: bool) -> Vec<B
         return Vec::new();
     };
     let mut blanks = match ty.kind() {
-        "type_identifier" if node.has_error() => before_keyword(ty, src, cpp),
-        "class_specifier" | "struct_specifier" | "union_specifier" if cpp => {
-            in_class_head(node, ty, src)
+        "type_identifier" if node.has_error() => before_keyword(node, ty, src, cpp),
+        "class_specifier" | "struct_specifier" | "union_specifier" => {
+            doubts.extend(class_head(node, ty, src));
+            return Vec::new();
         }
         _ => Vec::new(),
     };
@@ -40,9 +53,15 @@ pub(super) fn macros_in_head(node: Node<'_>, src: &Source16, cpp: bool) -> Vec<B
     blanks
 }
 
-/// The words from `ty` on before a keyword that starts a declaration, `NS_BEGIN namespace a {`, or before
-/// a destructor, which has no type ([class.dtor]), `INLINE ~T() {}`.
-fn before_keyword(ty: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> {
+/// The words from `ty` on before a keyword that starts a declaration, `NS_BEGIN namespace a {`, before
+/// a destructor or a conversion, which have no type ([class.dtor], [class.conv.fct]), `INLINE ~T() {}`, or before a built-in type the parser takes for
+/// the scope of the name, `EXPORT void T::f() {}`.
+fn before_keyword(node: Node<'_>, ty: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> {
+    let declarator = node.child_by_field_name("declarator");
+    let name = declarator.and_then(|d| d.child_by_field_name("declarator"));
+    let scope = name.and_then(|name| name.child_by_field_name("scope"));
+    let is_operator_lost =
+        cpp && descendants_of_type(node, &["operator_cast", "operator_name"]).is_empty();
     let mut words = Vec::new();
     let mut tokens = Tokens::new(&src.units, start(ty)).peekable();
     while let Some((from, to, token)) = tokens.next() {
@@ -54,7 +73,9 @@ fn before_keyword(ty: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> {
         let starts = is_start(token)
             || cpp && is(token, "inline") && is(next, "namespace")
             || cpp && is(token, "extern") && next.first() == Some(&u16::from(b'"'))
-            || cpp && is(token, "~") && is_word(next);
+            || cpp && is(token, "~") && is_word(next)
+            || is_operator_lost && is(token, "operator") && is_word(next) && !is_allocation(next)
+            || is_builtin_type(token) && scope.is_some_and(|scope| start(scope) == from);
         if starts {
             return words;
         }
@@ -64,6 +85,12 @@ fn before_keyword(ty: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> {
         words.push((from, to));
     }
     Vec::new()
+}
+
+/// Whether `operator` and `word` name a function with a type of its own, `void *operator new(size_t n)`, and no
+/// conversion, `operator T()`.
+fn is_allocation(word: &[u16]) -> bool {
+    ["new", "delete", "co_await"].iter().any(|k| is(word, k))
 }
 
 /// The words from `ty` on before a constructor, `INLINE N(int a) : a_(a) {}`: one with an initializer list, which
@@ -109,22 +136,26 @@ fn before_constructor(ty: Node<'_>, src: &Source16) -> Vec<Blank> {
     Vec::new()
 }
 
-/// The words too many in a class's head, which names one class ([class.pre]): `class EXPORT N : public B {`
-/// and `class N FINAL : public B {`. The class is the word its body declares a constructor or a destructor
-/// of, and with none the last one.
-fn in_class_head(node: Node<'_>, class: Node<'_>, src: &Source16) -> Vec<Blank> {
-    let (None, Some(name)) = (
-        class.child_by_field_name("body"),
-        class.child_by_field_name("name"),
-    ) else {
-        return Vec::new();
-    };
-    let mut tokens = Tokens::new(&src.units, start(name)).peekable();
+/// The names of a class's head with a word too many, as it names one class ([class.pre]):
+/// `class EXPORT N : public B {` and `class N FINAL : public B {`. The class may be the one its body declares
+/// a constructor or a destructor of.
+fn class_head<'s>(node: Node<'_>, class: Node<'_>, src: &'s Source16) -> Option<Doubt<'s>> {
+    let name = class.child_by_field_name("name")?;
+    let has_body = class.child_by_field_name("body").is_some();
+    // With a body, the parser may have skipped a name before the one it took.
+    let skipped = children(class)
+        .into_iter()
+        .find(|c| c.is_error() && start(*c) < start(name));
+    if has_body && skipped.is_none() {
+        return None;
+    }
+    let mut tokens = Tokens::new(&src.units, start(skipped.unwrap_or(name))).peekable();
     // Each name of the head: where it is, and its last word.
     let mut names: Vec<(Blank, &[u16])> = Vec::new();
     let mut is_scope = false;
     let mut has_bases = false;
-    while let Some((from, to, token)) = tokens.next() {
+    // The class's own brace is left for the search of its constructors.
+    while let Some((from, to, token)) = tokens.next_if(|(_, _, token)| !is(token, "{")) {
         if is(token, "::") {
             is_scope = true;
         } else if is_word(token) && !is_keyword(token, true) {
@@ -134,17 +165,12 @@ fn in_class_head(node: Node<'_>, class: Node<'_>, src: &Source16) -> Vec<Blank> 
             }
             is_scope = false;
         } else if is(token, "<") {
-            let Some(close) = arguments_end(&mut tokens) else {
-                return Vec::new();
-            };
-            let Some(last) = names.last_mut() else {
-                return Vec::new();
-            };
-            last.0.1 = close;
+            let close = arguments_end(&mut tokens)?;
+            names.last_mut()?.0.1 = close;
         } else {
             has_bases = is(token, ":");
-            if !has_bases && !is(token, "{") {
-                return Vec::new();
+            if !has_bases {
+                return None;
             }
             break;
         }
@@ -154,17 +180,27 @@ fn in_class_head(node: Node<'_>, class: Node<'_>, src: &Source16) -> Vec<Blank> 
     }
     // `struct S s { 1 };` defines an object, and a width follows no class.
     let is_class = if has_bases {
-        node.has_error()
+        node.has_error() || node.parent().is_some_and(|around| around.is_error())
     } else {
-        node.kind() == "function_definition"
+        has_body || node.kind() == "function_definition"
     };
     if names.len() < 2 || !is_class {
-        return Vec::new();
+        return None;
     }
     let body = tokens.skip_while(|(_, _, token)| !is(token, "{") && !is(token, ";"));
-    let own = constructed(body.map(|(_, _, token)| token), &names);
-    names.remove(own.unwrap_or(names.len() - 1));
-    names.into_iter().map(|(span, _)| span).collect()
+    // Where the grammar reads `class M N {` as a function `N` of the type `class M`, the class is the last name.
+    let declarator = node.child_by_field_name("declarator");
+    let is_read_last = node.kind() == "function_definition"
+        && declarator.is_some_and(|d| matches!(d.kind(), "identifier" | "field_identifier"));
+    Some(Doubt {
+        at: start(node),
+        scope: scope_of(node),
+        declared: constructed(body.map(|(_, _, token)| token), &names),
+        read: is_read_last.then(|| names.len() - 1),
+        words: names,
+        before: Vec::new(),
+        ty: TypeBefore::Class,
+    })
 }
 
 /// Where the template arguments end whose `<` was read.
@@ -420,7 +456,7 @@ fn starts_another(tokens: &[Token<'_>], at: usize, class: &[Token<'_>]) -> bool 
 }
 
 /// The words that may follow a function's parameters ([dcl.fct], [dcl.fct.def.general]).
-const AFTER_PARAMETERS: &[&str] = &[
+pub(super) const AFTER_PARAMETERS: &[&str] = &[
     "const", "final", "noexcept", "override", "requires", "throw", "try", "volatile",
 ];
 

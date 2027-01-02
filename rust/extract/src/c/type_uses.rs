@@ -12,7 +12,7 @@ use super::family::{
     in_macro_arguments, is_scoped_enum, last_part, parts_of,
 };
 use super::field_uses::calls_macro;
-use super::names::told_by_shape;
+use super::names::told_by_place;
 use super::parse::{Blank, kind_of};
 use crate::collector::Collector;
 use crate::contract::{
@@ -327,7 +327,7 @@ fn inside(scope: &str, parts: &[String]) -> String {
 /// The function's name a function definition writes, itself or in the declarators around it.
 pub(super) fn function_name<'t>(function: Node<'t>, src: &Source16) -> Option<Node<'t>> {
     let declarator = function.child_by_field_name("declarator")?;
-    told_by_shape(function, declarator, src).map(|(name, _)| name)
+    told_by_place(function, declarator, true, src).map(|(name, _)| name)
 }
 
 /// The scope a type written at `node` is looked up from, outside every block: the namespaces and the

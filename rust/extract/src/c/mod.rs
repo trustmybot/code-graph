@@ -8,6 +8,7 @@ mod head_macros;
 pub mod macro_functions;
 mod names;
 pub mod parse;
+mod proofs;
 mod tokens;
 pub mod type_uses;
 

@@ -226,7 +226,7 @@ Each language is a module of its own. Every module answers the same questions fo
 | Go | Yes | Yes |
 | Java | Yes | Yes |
 | Rust | Yes | Yes |
-| C, C++ | Yes; a function that only a macro's expansion defines only under type-based resolution, from clangd's document symbols, since name-based resolution expands no macro ([Type-based resolution per language](#type-based-resolution-per-language)). A declaration a macro leaves with no name the parser can tell is no node | Yes |
+| C, C++ | Yes; a function that only a macro's expansion defines only under type-based resolution, from clangd's document symbols, since name-based resolution expands no macro ([Type-based resolution per language](#type-based-resolution-per-language)). Where a macro stands beside a name, the name is the parser's unless the file's text proves another ([the C++ README](../src/languages/cpp/README.md)), and a name the text proves false is no node | Yes |
 | bash | Yes, each named function as its name, held by its file wherever it is written, proven one to one against shfmt ([bash](../src/languages/bash/README.md)) | No |
 | SQL | Yes, each `CREATE FUNCTION` and `CREATE PROCEDURE` as its name's last part, held by its file or by the function that holds its string; in an `.sql` file one the parser reads in no dialect is named from its head alone, with no table edge; proven one to one against sqlglot ([SQL](../src/languages/sql/README.md)) | No |
 | Perl | Yes, each named sub as `Package::name`, proven one to one against PPI ([Perl](../src/languages/perl/README.md)) | No |

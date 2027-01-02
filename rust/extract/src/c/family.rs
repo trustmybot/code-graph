@@ -524,7 +524,9 @@ impl<'t> Family<'t, '_> {
 
     /// The name the declarator of `holder` gives a node, and whether it is a function's ([`names::told`]).
     fn told(&self, holder: Node<'t>, declarator: Node<'t>) -> Option<(Node<'t>, bool)> {
-        names::told(holder, declarator, self.cpp, self.src)
+        let (name, is_function) = names::told(holder, declarator, self.cpp, self.src)?;
+        let whole = (self.cpp && is_function).then(|| names::in_lost_class(name, self.src));
+        Some((whole.flatten().unwrap_or(name), is_function))
     }
 
     /// [`told`](Self::told) of the first declarator of `holder`.
