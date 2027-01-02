@@ -295,6 +295,38 @@ const FILES: Record<string, string> = {
     "def typed(t: Ticket): return t.token, t.summary, t.digest, t.origin",
   ),
   "app/props.py": PROPERTIES,
+  // A method value on `self` and `cls` that classes below override, one of them as a property.
+  "app/steps.py": lines(
+    "def register(*handlers): pass",
+    "",
+    "class Step:",
+    "    def act(self): pass",
+    "    def alone(self): pass",
+    "    def __kept(self): pass",
+    "    def reads(self): register(self.act); register(self.act)",
+    "    @classmethod",
+    "    def reads_on_cls(cls): register(cls.act)",
+    "    def reads_alone(self): register(self.alone)",
+    "    def reads_kept(self): register(self.__kept)",
+    "",
+    "class Middle(Step):",
+    "    def reads_inherited(self): register(self.act)",
+    "",
+    "class Low(Middle):",
+    "    def act(self): pass",
+    "    def __kept(self): pass",
+    "    def reads_lowest(self): register(self.act)",
+    "",
+    "class Beside(Step):",
+    "    @property",
+    "    def act(self): return 1",
+    "",
+    "class Field(Step):",
+    "    act = 1",
+    "",
+    "def by_name(): register(Step.act)",
+    "def by_value(step: Step): register(step.act)",
+  ),
 };
 
 let project: string;
@@ -404,6 +436,20 @@ for (const layer of ["name-based", ...PYTHON_TOOLS] as const) {
       expect(possible("Crate.reads_own")).toEqual(["references Pallet.label override, 1 of 1"]);
       expect(possible("Parcel.reads_weight")).toEqual([]);
       expect(possible("by_own_name")).toEqual([]);
+    });
+
+    test("each override of a method read as a value on self or cls, below the reader's class, is a may edge", () => {
+      const both = ["references Beside.act override, 1 of 2", "references Low.act override, 1 of 2"];
+      expect(members("Step.reads")).toEqual([`references Step.act ${strategy}`]);
+      expect(possible("Step.reads")).toEqual(both);
+      expect(possible("Step.reads_on_cls")).toEqual(both);
+      expect(possible("Middle.reads_inherited")).toEqual(["references Low.act override, 1 of 1"]);
+      for (const reader of ["Step.reads_alone", "Low.reads_lowest", "by_name", "by_value"]) expect(possible(reader)).toEqual([]);
+    });
+
+    test("a method value of a name Python keeps to its class has no override", () => {
+      expect(members("Step.reads_kept")).toEqual([`references Step.__kept ${strategy}`]);
+      expect(possible("Step.reads_kept")).toEqual([]);
     });
 
     test("a property's name the class binds otherwise, or that two properties share, is no edge to it", () => {

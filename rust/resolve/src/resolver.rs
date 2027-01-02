@@ -1800,12 +1800,12 @@ impl Resolver {
         }
     }
 
-    /// The overrides a read of the property `getter` on `self` or `cls` may run instead: what each
-    /// class of the repo below the one the read is in, at any depth, defines under the name itself.
-    pub fn property_overrides(&self, from: &str, edge: &ExtractedEdge, getter: u64) -> Vec<u64> {
-        let is_getter = self.candidate(getter).is_some_and(|c| c.getter == Some(1));
+    /// The overrides a read of the method or the property's getter `read` on `self` or `cls` may give
+    /// instead: what each class of the repo below the one the read is in, at any depth, defines under
+    /// the name itself.
+    pub fn read_overrides(&self, from: &str, edge: &ExtractedEdge, read: u64) -> Vec<u64> {
         let on_self = edge.bound.as_deref() == Some("self") && self.is_python(from);
-        if !is_getter || !on_self || is_mangled(&edge.dst_name) {
+        if !on_self || is_mangled(&edge.dst_name) {
             return Vec::new();
         }
         let hint = edge.hint.as_deref();
@@ -1831,7 +1831,8 @@ impl Resolver {
                 if seen.insert(id) {
                     ahead.push(id);
                     let own = self.candidate(id).map(|c| self.own_read(c, &edge.dst_name));
-                    found.extend(own.and_then(Member::id));
+                    // A tool may have proven the read to be one of a class below.
+                    found.extend(own.and_then(Member::id).filter(|id| *id != read));
                 }
             }
         }
