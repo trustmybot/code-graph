@@ -816,7 +816,7 @@ const UNKNOWN_EDGES: Record<string, string[]> = {
   "macro-of-members": [],
   "macro-after": [],
   "macro-in-head": ["Deep.Marked.f reads Deep.Marked.cap"],
-  "macro-before-base": [],
+  "macro-before-base": ["Deep.Based.f reads Deep.Based.cap"],
   known: ["Deep.Known.f reads Deep.cap"],
   "macro-over-base": [],
   "macro-beside-base": ["Copied.f reads Deep.held"],
