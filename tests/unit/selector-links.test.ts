@@ -2,7 +2,8 @@
 // selector"): a class or an id written as text in JSX or HTML links the symbol that holds the markup
 // to the selector of exactly that name. A must edge when the file loads the stylesheet or one
 // stylesheet alone defines the name, a may edge to each definer when a few do, none past that, and
-// none for a name the code computes. A `<style>` block of a markup file counts for its own file alone.
+// none for a name the code computes. The items of an array there are names as text is; an object's
+// key is a may edge alone, since a helper may take it for an option. A `<style>` block of a markup file counts for its own file alone.
 import type { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
@@ -71,9 +72,37 @@ const BLOCKS: Record<string, string> = {
   "four.css": lines(".wide { top: 0 }"),
 };
 
+// Names written as the items of an array and as the keys of an object. Every class of kit.css has one
+// definer but `.pair`, so a name written as text is a must edge; Loads.tsx imports kit.css.
+const KIT = ["solo", "item", "deep", "lit", "on", "open", "shut", "wide", "tall", "short", "both", "pair", "lg", "size", "tone", "slots", "root", "calc", "inner", "flat", "bare", "width", "many"];
+const KEYS: Record<string, string> = {
+  "kit.css": lines(...KIT.map((name) => `.${name} { top: 0 }`)),
+  "other.css": lines(".pair { top: 0 }"),
+  "kit.module.css": lines(".card { top: 0 }", ".wide { top: 0 }"),
+  "help.ts": lines("export const join = (...names: unknown[]): string => names.join(' ');", "export const button = (options: object): string => String(options);"),
+  "Array.tsx": lines('import { join } from "./help";', "export const A = ({ on }: { on: boolean }) => <p className={join(['solo', ['deep wide', on && 'lit'], on ? 'open' : 'shut'])} />;"),
+  "Direct.tsx": lines("export const D = ({ on }: { on: boolean }) => <p className={['item', on && 'lit', { flat: on }]} id={['solo']} />;"),
+  "Keys.tsx": lines(
+    'import { join } from "./help";',
+    "export const K = ({ on, short }: { on: boolean; short: boolean }) => <p className={join('solo', { on, open: on, 'wide  tall': !on, short: short }, [{ pair: on }], on && { inner: true })} />;",
+  ),
+  "Loads.tsx": lines('import "./kit.css";', 'import { join } from "./help";', "export const L = ({ on }: { on: boolean }) => <p className={join({ pair: on })} />;"),
+  "Both.tsx": lines('import { join } from "./help";', "export const B = ({ on }: { on: boolean }) => <p className={join({ both: on }, on || 'both')} />;"),
+  "Options.tsx": lines(
+    'import { button, join } from "./help";',
+    "export const O = ({ on, pick }: { on: boolean; pick: string }) => <p className={button({ size: 'lg', width: 2, tone: on ? 'lg' : 'solo', many: ['a'], slots: { root: on }, calc: () => on })}>",
+    "  <b className={join(button({ open: on, lit: on }))} />",
+    "  <i className={join({ [pick]: on, ['item']: on, [`${pick}-wide`]: on })} />",
+    "</p>;",
+  ),
+  "Style.tsx": lines("export const S = ({ on }: { on: boolean }) => <p style={{ width: on }} title={String({ open: on })} data-x={['item']} className={{ bare: on }} />;"),
+  "Module.tsx": lines('import { join } from "./help";', 'import styles from "./kit.module.css";', "export const M = ({ on }: { on: boolean }) => <p className={join([styles.wide], { [styles.card]: on })} />;"),
+};
+
 let scratch: string;
 let db: Database;
 let blocks: Database;
+let keys: Database;
 
 beforeAll(async () => {
   scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-selector-links-")));
@@ -85,11 +114,16 @@ beforeAll(async () => {
   const blocksSha = gitRepo(blocksRepo, BLOCKS);
   blocks = openGraphDb(blocksRepo, null);
   await buildLayer(blocks, blocksRepo, blocksSha, LAYER, { force: true, strategy: "name-based" });
+  const keysRepo = path.join(scratch, "keys");
+  const keysSha = gitRepo(keysRepo, KEYS);
+  keys = openGraphDb(keysRepo, null);
+  await buildLayer(keys, keysRepo, keysSha, LAYER, { force: true, strategy: "name-based" });
 });
 
 afterAll(() => {
   db?.close();
   blocks?.close();
+  keys?.close();
   if (scratch !== undefined) rmSync(scratch, { recursive: true, force: true });
 });
 
@@ -213,4 +247,58 @@ test("a style block of an HTML, Vue or Svelte file defines no name for TSX, impo
   expect(blockLinks("c.html")).toEqual(["must .card site.css", "must .sheet site.css", "may .pair site.css", "may .pair two.css"]);
   const candidates = blocks.query("SELECT DISTINCT candidates AS n, rule FROM may_edges WHERE layer = ?").all(LAYER);
   expect(candidates).toEqual([{ n: 2, rule: "selector-name" }]);
+});
+
+/** The links of `file` to selectors in the repo of KEYS: a must edge as "must", a may edge as its rule and number of candidates, each with the selector and its file. */
+const keyLinks = (file: string): string[] =>
+  (
+    keys
+      .query(
+        `SELECT how || ' ' || d.qualified_name || ' ' || d.path AS link FROM (
+           SELECT 'must' AS how, src_id, dst_id, layer FROM edges
+           UNION ALL SELECT rule || ' ' || candidates, src_id, dst_id, layer FROM may_edges
+         ) e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+         WHERE e.layer = ? AND s.path = ? AND d.kind = 'selector' ORDER BY link`,
+      )
+      .all(LAYER, file) as { link: string }[]
+  ).map(({ link }) => link);
+
+test("the items of an array in a class attribute link as names written as text, nested arrays included", () => {
+  expect(keyLinks("Array.tsx")).toEqual(["must .deep kit.css", "must .lit kit.css", "must .open kit.css", "must .shut kit.css", "must .solo kit.css", "must .wide kit.css"]);
+  // Outside a call too, where an object among the items maps classes to conditions. An id is no list.
+  expect(keyLinks("Direct.tsx")).toEqual(["must .item kit.css", "must .lit kit.css", "selector-key 1 .flat kit.css"]);
+});
+
+test("a key of an object passed to a call is a may edge with its own rule, even where a name written as text is proven", () => {
+  // `{ on }` is `{ on: on }`, and a key written as a string is split at white space.
+  expect(keyLinks("Keys.tsx")).toEqual([
+    "must .solo kit.css",
+    "selector-key 1 .inner kit.css",
+    "selector-key 1 .on kit.css",
+    "selector-key 1 .open kit.css",
+    "selector-key 1 .short kit.css",
+    "selector-key 1 .tall kit.css",
+    "selector-key 1 .wide kit.css",
+    "selector-key 2 .pair kit.css",
+    "selector-key 2 .pair other.css",
+  ]);
+  // The stylesheet the file loads is the one meant, and the edge is still a may edge.
+  expect(keyLinks("Loads.tsx")).toEqual(["selector-key 1 .pair kit.css"]);
+  // A name also written as text, after the key, keeps its must edge alone.
+  expect(keyLinks("Both.tsx")).toEqual(["must .both kit.css"]);
+  const on = lookupSymbol(keys, LAYER, ".on", "kit.css").cards[0]!;
+  expect(cardLinesNative(on)).toContain("    K  Keys.tsx:2  possible, 1 of 1 (selector-key)");
+});
+
+test("an option of a variant helper, a key of a call in a call and a computed key are no class", () => {
+  // A value of text, a number, an array, an object or a function is no condition.
+  expect(keyLinks("Options.tsx")).toEqual([]);
+});
+
+test("an object in another attribute, or as the class attribute's own value, names no class", () => {
+  expect(keyLinks("Style.tsx")).toEqual([]);
+});
+
+test("a computed key that reads a stylesheet's class links as the class read elsewhere does", () => {
+  expect(keyLinks("Module.tsx")).toEqual(["must .card kit.module.css", "must .wide kit.module.css"]);
 });

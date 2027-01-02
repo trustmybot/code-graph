@@ -3,11 +3,13 @@
 //! imports that bind no name, which say what stylesheets a file loads.
 use tree_sitter::Node;
 
-use super::{VALUE_WRAPPERS, field, literal_text, named, text};
+use super::{VALUE_WRAPPERS, field, literal_text, named, text, unwrapped};
 use crate::tree16::Source16;
 
 /// The attributes whose value is a list of classes.
 const CLASS_ATTRIBUTES: [&str; 2] = ["className", "class"];
+/// The mark of a selector that selects by a class.
+const CLASS_MARK: char = '.';
 /// The operators whose right side is the value when the left side allows it, and whose left side
 /// is the value otherwise.
 const EITHER_SIDE: [&str; 2] = ["||", "??"];
@@ -17,6 +19,8 @@ const EITHER_SIDE: [&str; 2] = ["||", "??"];
 pub(super) struct SelectorUse<'t> {
     pub name: String,
     pub local: Option<String>,
+    /// Whether it is an object's key, which the call it is passed to may take for an option.
+    pub key: bool,
     pub at: Node<'t>,
 }
 
@@ -31,10 +35,128 @@ fn on_page_element(src: &Source16, attribute: Node<'_>) -> bool {
         })
 }
 
+/// Where in an attribute's value an expression is, which says whether the keys of an object there
+/// may be classes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// The value itself: an object there is no list of classes.
+    Value,
+    /// An item of an array there, outside any call.
+    Item,
+    /// An argument of a call there, `clsx({ active: on })`, or an item of an array in one.
+    Argument,
+    /// An argument of a call in a call's argument, `clsx(button({ active }))`: on the repos measured
+    /// its keys are the inner call's options (CODE_GRAPH.md).
+    Inner,
+}
+
+impl Place {
+    fn in_array(self) -> Self {
+        if self == Self::Value {
+            Self::Item
+        } else {
+            self
+        }
+    }
+
+    fn in_call(self) -> Self {
+        match self {
+            Self::Value | Self::Item => Self::Argument,
+            Self::Argument | Self::Inner => Self::Inner,
+        }
+    }
+
+    fn keys_may_be_classes(self) -> bool {
+        matches!(self, Self::Item | Self::Argument)
+    }
+}
+
+/// The kinds of a value that is no condition: an object's key with one is an option with that value.
+const NO_CONDITIONS: [&str; 8] = [
+    "string",
+    "template_string",
+    "number",
+    "object",
+    "array",
+    "arrow_function",
+    "function_expression",
+    "class",
+];
+
+/// Whether the value of an object's key can be a condition.
+fn may_be_condition(value: Node<'_>) -> bool {
+    let Some(value) = unwrapped(Some(value)) else {
+        return false;
+    };
+    if value.kind() == "ternary_expression" {
+        return ["consequence", "alternative"]
+            .iter()
+            .any(|branch| field(value, branch).is_some_and(may_be_condition));
+    }
+    !NO_CONDITIONS.contains(&value.kind())
+}
+
+/// The classes the keys of `object` may name, and the members of a name its computed keys read,
+/// `[styles.card]: on`.
+fn keys<'t>(src: &Source16, object: Node<'t>, out: &mut Vec<SelectorUse<'t>>) {
+    for pair in named(object) {
+        // `{ active }` is `{ active: active }`.
+        let (key, value) = if pair.kind() == "shorthand_property_identifier" {
+            (pair, None)
+        } else if let (Some(key), Some(value)) = (field(pair, "key"), field(pair, "value")) {
+            (key, Some(value))
+        } else {
+            continue;
+        };
+        if key.kind() == "computed_property_name" {
+            out.extend(key.named_child(0).and_then(|inner| member(src, inner)));
+            continue;
+        }
+        let name = if key.kind() == "string" {
+            literal_text(src, key)
+        } else {
+            (key.kind() != "number").then(|| text(src, key))
+        };
+        if let Some(name) = name.filter(|_| value.is_none_or(may_be_condition)) {
+            out.extend(name.split_ascii_whitespace().map(|class| SelectorUse {
+                name: format!(".{class}"),
+                local: None,
+                key: true,
+                at: key,
+            }));
+        }
+    }
+}
+
+/// The class a member of a name reads, `styles.card` or `styles["card"]`.
+fn member<'t>(src: &Source16, node: Node<'t>) -> Option<SelectorUse<'t>> {
+    let object = field(node, "object").filter(|o| o.kind() == "identifier")?;
+    let member = match node.kind() {
+        "member_expression" => field(node, "property")
+            .filter(|p| p.kind() == "property_identifier")
+            .map(|p| text(src, p)),
+        "subscript_expression" => field(node, "index").and_then(|i| literal_text(src, i)),
+        _ => None,
+    };
+    member.filter(|m| !m.is_empty()).map(|member| SelectorUse {
+        name: format!(".{member}"),
+        local: Some(text(src, object)),
+        key: false,
+        at: node,
+    })
+}
+
 /// The names the value `node` can give, when text of the file says them: a string, a template with
-/// no substitution, each branch of a conditional, each argument of a call, and a member of a name,
+/// no substitution, each branch of a conditional, each argument of a call, and, for classes, each
+/// item of an array, a key of an object whose `place` is a list of classes, and a member of a name,
 /// `styles.card` or `styles["card"]`. Anything else is computed and gives none.
-fn written<'t>(src: &Source16, node: Node<'t>, mark: char, out: &mut Vec<SelectorUse<'t>>) {
+fn written<'t>(
+    src: &Source16,
+    node: Node<'t>,
+    mark: char,
+    place: Place,
+    out: &mut Vec<SelectorUse<'t>>,
+) {
     let kind = node.kind();
     if let Some(value) = literal_text(src, node) {
         let mut words = value.split_ascii_whitespace();
@@ -47,16 +169,17 @@ fn written<'t>(src: &Source16, node: Node<'t>, mark: char, out: &mut Vec<Selecto
         out.extend(names.into_iter().map(|name| SelectorUse {
             name: format!("{mark}{name}"),
             local: None,
+            key: false,
             at: node,
         }));
     } else if kind == "jsx_expression" || VALUE_WRAPPERS.contains(&kind) {
         if let Some(inner) = node.named_child(0) {
-            written(src, inner, mark, out);
+            written(src, inner, mark, place, out);
         }
     } else if kind == "ternary_expression" {
         for branch in ["consequence", "alternative"] {
             if let Some(value) = field(node, branch) {
-                written(src, value, mark, out);
+                written(src, value, mark, place, out);
             }
         }
     } else if kind == "binary_expression" {
@@ -65,33 +188,26 @@ fn written<'t>(src: &Source16, node: Node<'t>, mark: char, out: &mut Vec<Selecto
         if EITHER_SIDE.contains(&operator)
             && let Some(left) = field(node, "left")
         {
-            written(src, left, mark, out);
+            written(src, left, mark, place, out);
         }
         if (operator == "&&" || EITHER_SIDE.contains(&operator))
             && let Some(right) = field(node, "right")
         {
-            written(src, right, mark, out);
+            written(src, right, mark, place, out);
         }
     } else if kind == "call_expression" {
         for argument in field(node, "arguments").map(named).unwrap_or_default() {
-            written(src, argument, mark, out);
+            written(src, argument, mark, place.in_call(), out);
         }
-    } else if mark == '.'
-        && let Some(object) = field(node, "object").filter(|o| o.kind() == "identifier")
-    {
-        let member = match kind {
-            "member_expression" => field(node, "property")
-                .filter(|p| p.kind() == "property_identifier")
-                .map(|p| text(src, p)),
-            "subscript_expression" => field(node, "index").and_then(|i| literal_text(src, i)),
-            _ => None,
-        };
-        if let Some(member) = member.filter(|m| !m.is_empty()) {
-            out.push(SelectorUse {
-                name: format!(".{member}"),
-                local: Some(text(src, object)),
-                at: node,
-            });
+    } else if mark == CLASS_MARK {
+        match kind {
+            "array" => {
+                for item in named(node) {
+                    written(src, item, mark, place.in_array(), out);
+                }
+            }
+            "object" if place.keys_may_be_classes() => keys(src, node, out),
+            _ => out.extend(member(src, node)),
         }
     }
 }
@@ -105,13 +221,13 @@ pub(super) fn selector_uses<'t>(src: &Source16, attribute: Node<'t>) -> Vec<Sele
     };
     let name = text(src, *name);
     let mark = if CLASS_ATTRIBUTES.contains(&name.as_str()) {
-        '.'
+        CLASS_MARK
     } else if name == "id" && on_page_element(src, attribute) {
         '#'
     } else {
         return out;
     };
-    written(src, value, mark, &mut out);
+    written(src, value, mark, Place::Value, &mut out);
     out
 }
 

@@ -3,10 +3,12 @@
 //! name. One that a `<style>` block of the markup's own file defines is that block's alone, and a
 //! block defines nothing for another file. Else the stylesheet files count: a must edge when the
 //! markup's file loads the stylesheet or one stylesheet alone defines the name, a may edge to each
-//! definer when a few do, and none past that.
+//! definer when a few do, and none past that. A name that is an object's key gives may edges alone.
 use std::collections::{HashMap, HashSet};
 
-use code_graph_extract::contract::{ExtractedEdge, SELECTOR_USE, UNBOUND_IMPORT, labels};
+use code_graph_extract::contract::{
+    ExtractedEdge, SELECTOR_KEY, SELECTOR_USE, UNBOUND_IMPORT, labels,
+};
 use code_graph_resolve::Resolver;
 
 /// The most stylesheets that may define a name for its uses to get may edges. On the repos the rule
@@ -17,6 +19,10 @@ pub(crate) const MAY_DEFINERS_MAX: usize = 3;
 /// The may edge rule of a name that several stylesheets define and the file loads none of.
 pub(crate) const SELECTOR_NAME_RULE: &str = "selector-name";
 
+/// The may edge rule of a name that is the key of an object passed to a call: `clsx({ active: on })`
+/// names the class `active`, and `button({ active: on })`, of the same shape, an option of `button`.
+pub(crate) const SELECTOR_KEY_RULE: &str = "selector-key";
+
 /// The name a default import binds its module under, as the extraction writes it.
 const DEFAULT_EXPORT: &str = "default";
 
@@ -26,13 +32,13 @@ const DEFAULT_EXPORT: &str = "default";
 const SCOPED_MARK: &str = ".module.";
 
 /// One link from the symbol at row `src` to the selector at row `dst`, first written at `line`:
-/// a must edge, or a may edge among `candidates`.
+/// a must edge, or a may edge by a rule among a number of candidates (`possible`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SelectorLink {
     pub src: usize,
     pub dst: usize,
     pub line: u32,
-    pub candidates: Option<usize>,
+    pub possible: Option<(&'static str, usize)>,
 }
 
 /// Whether `edge` only feeds these links: the build makes no edge of it by any other rule.
@@ -112,10 +118,18 @@ pub(crate) fn selector_links(
         }
     }
     let mut linked: HashSet<(usize, usize)> = HashSet::new();
-    for (file, src, edge) in pending {
-        if edge.kind != SELECTOR_USE {
-            continue;
-        }
+    let is_key = |edge: &ExtractedEdge| edge.bound.as_deref() == Some(SELECTOR_KEY);
+    let uses = || {
+        pending
+            .iter()
+            .filter(|(_, _, edge)| edge.kind == SELECTOR_USE)
+    };
+    // The names written as text first: one that a key names too keeps the edge of the text.
+    let (texts, by_key) = (
+        uses().filter(|(_, _, edge)| !is_key(edge)),
+        uses().filter(|(_, _, edge)| is_key(edge)),
+    );
+    for (file, src, edge) in texts.chain(by_key) {
         let of_file = &loaded[file];
         let named = definers
             .get(edge.dst_name.as_str())
@@ -164,14 +178,21 @@ pub(crate) fn selector_links(
                 }
             }
         };
-        let candidates = (!possible.is_empty()).then_some(possible.len());
+        // A key proves no use, whatever defines its name.
+        let (proven, possible, rule) = if is_key(edge) {
+            let named = if proven.is_empty() { possible } else { proven };
+            (Vec::new(), named, SELECTOR_KEY_RULE)
+        } else {
+            (proven, possible, SELECTOR_NAME_RULE)
+        };
+        let possible_by = (!possible.is_empty()).then_some((rule, possible.len()));
         for dst in proven.into_iter().chain(possible) {
             if linked.insert((*src, dst)) {
                 links.push(SelectorLink {
                     src: *src,
                     dst,
                     line: edge.line,
-                    candidates,
+                    possible: possible_by,
                 });
             }
         }

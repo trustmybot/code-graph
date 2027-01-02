@@ -54,8 +54,12 @@ pub const IMPLEMENTS: &str = "implements";
 /// The kind of an edge from markup to a class or an id it names as text, which a stylesheet's rule
 /// may select by. `dst_name` is the name with its selector's mark, `.card` or `#main`. With a
 /// `local`, the name is read from what the file's import of a stylesheet binds under that name,
-/// `styles.card`, and means that stylesheet's selector alone.
+/// `styles.card`, and means that stylesheet's selector alone. With `bound` as `SELECTOR_KEY`, the
+/// name may be no class.
 pub const SELECTOR_USE: &str = "uses_selector";
+/// The `bound` of a class that is the key of an object passed to a call, `f({ active: on })`: the
+/// call may take the key for an option of its own, so it proves no use.
+pub const SELECTOR_KEY: &str = "key";
 /// The kind of an edge for an import that binds no name, `import "./site.css"`: `hint` is the
 /// module as written. It says which stylesheets a file loads, and makes no edge of its own.
 pub const UNBOUND_IMPORT: &str = "imports_unbound";

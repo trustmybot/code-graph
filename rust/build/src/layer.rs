@@ -13,7 +13,7 @@ use crate::database::{
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
-use crate::selector_links::{SELECTOR_NAME_RULE, feeds_selector_links, selector_links};
+use crate::selector_links::{feeds_selector_links, selector_links};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
@@ -1661,7 +1661,7 @@ fn apply_layer(
         .collect();
     for link in selector_links(&pending, &named_rows, &styled_markup, &resolver) {
         let line = Some(i64::from(link.line));
-        match link.candidates {
+        match link.possible {
             None => {
                 written += 1;
                 write::write_edge(
@@ -1683,7 +1683,7 @@ fn apply_layer(
                     },
                 )?;
             }
-            Some(candidates) => write::write_may_edge(
+            Some((rule, candidates)) => write::write_may_edge(
                 db,
                 layer,
                 &MayEdgeRow {
@@ -1693,7 +1693,7 @@ fn apply_layer(
                     line,
                     pos: None,
                     candidates: candidates as i64,
-                    rule: SELECTOR_NAME_RULE.to_string(),
+                    rule: rule.to_string(),
                 },
             )?,
         }

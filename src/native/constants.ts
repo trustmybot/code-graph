@@ -6,7 +6,7 @@ import packageJson from "../../package.json" with { type: "json" };
 /** The area every project has: the test files. Its patterns add to and take from the built-in test rule. */
 export const TESTS_AREA = "tests";
 /** Bumped whenever extraction changes what it returns, so cached parses and built layers are redone. */
-export const EXTRACTOR_VERSION = 169;
+export const EXTRACTOR_VERSION = 170;
 /** Why a minified bundle has no symbols: by design, so it is no problem to report. */
 export const MINIFIED = "minified; not parsed";
 /** Why a file over MAX_PARSE_BYTES has no symbols: by design, so it is no problem to report. */
