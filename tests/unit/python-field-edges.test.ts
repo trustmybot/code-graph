@@ -207,9 +207,9 @@ for (const strategy of ["name-based"] as const) {
 }
 
 describe("name-based resolution alone", () => {
-  test("an annotated parameter proves no class, and a property's access makes no edge", async () => {
+  test("an annotated parameter proves no class, and a property read on self is a reference to it, no field's read", async () => {
     const { edges } = await built("name-based");
     expect(fieldEdges(edges, lineOf("annotated-param"))).toEqual([]);
-    expect(edges.filter((e) => e.line === lineOf("property"))).toEqual([]);
+    expect(edges.filter((e) => e.line === lineOf("property"))).toEqual([{ src: "Cart.save", dst: "Cart.total", kind: "references", line: lineOf("property"), strategy: "name-based" }]);
   });
 });

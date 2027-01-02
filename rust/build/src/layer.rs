@@ -13,7 +13,7 @@ use crate::database::{
 };
 use crate::git_source::{TreeEntry, commit_reader, list_tree, read_blobs};
 use crate::languages::{file_languages, module_of_languages, unread_language};
-use crate::selector_links::{SELECTOR_NAME_RULE, feeds_selector_links, selector_links};
+use crate::selector_links::{feeds_selector_links, selector_links};
 use crate::summary::{file_summary, is_readme, readme_summary};
 use crate::tool_edges::{ToolEdges, most_bytes_read, still_built_with, tool_edges};
 use crate::{MAX_PARSE_BYTES, TOO_LARGE, commit_attributes, left_out_rule};
@@ -28,6 +28,7 @@ use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, GraphError, calls_of};
+use code_graph_resolve::go_packages::is_go;
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Paths, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, has_paths_to_settle,
@@ -57,6 +58,8 @@ const WHOLE_MODULE_RULE: &str = "whole-module";
 /// The rule of a may edge to a definition a Python name may mean, where the module binds the name to
 /// more than one thing and no one of them is proven to hold.
 const SEVERAL_BINDINGS_RULE: &str = "several-bindings";
+/// The rule of a may edge to an override of the property or the method a read on `self` gives.
+const OVERRIDE_RULE: &str = "override";
 /// How an unresolved call with no reason is counted: `REASON_NOT_STATED`.
 const REASON_NOT_STATED: &str = "not-stated";
 
@@ -1111,6 +1114,9 @@ fn apply_layer(
     let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each value read of a name with several bindings stored as a may edge, by its source and candidate.
     let mut several_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each override a read of a property or a method on `self` may give, stored as a may edge, by its
+    // source and the override.
+    let mut override_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each export a read of its module as a whole may use, stored as a may edge, by its source and
     // the export.
     let mut whole_reads: HashSet<(usize, u64)> = HashSet::new();
@@ -1118,6 +1124,12 @@ fn apply_layer(
     let mut type_uses: HashSet<(usize, u64)> = HashSet::new();
     // Each member read as a value on no proof, by its source and name.
     let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
+    // Where Go's type checker ran, its links are the whole answer: a read it leaves is mostly of a
+    // field, and it does not say which are not.
+    let go_checked = by_tool.answered.contains("go");
+    let may_read_method = |file: &str, edge: &ExtractedEdge| {
+        !(go_checked && is_go(file)) && resolver.may_read_method(file, edge)
+    };
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
         if feeds_selector_links(edge) || !is_sql(file, edge.passed.as_deref()) {
             continue;
@@ -1199,23 +1211,23 @@ fn apply_layer(
                 }
             } else if field_kind == FIELD_EDGES[0] {
                 // A read that names no field may give a method as a value, which is a use of it.
+                // No tool's answer links an accessor: the class order alone does, on `self`.
                 let typed: Vec<u64> = access
                     .iter()
                     .flat_map(|a| a.methods.iter().map(|dst| *dst as u64))
+                    .filter(|dst| resolver.is_plain_method(*dst))
                     .collect();
-                let (mut methods, provenance): (Vec<u64>, _) = if typed.is_empty() {
+                let (methods, provenance): (Vec<u64>, _) = if typed.is_empty() {
                     let named = resolver.method_read(file, edge);
                     (named.into_iter().collect(), NAME_BASED)
                 } else {
                     (typed, TYPE_BASED)
                 };
-                // A read of an accessor runs it, and gives no method.
-                methods.retain(|dst| resolver.is_plain_method(*dst));
                 // Like a member read elsewhere, one that may mean a method of the repo is told with its
                 // name alone.
                 if methods.is_empty()
                     && !access.is_some_and(|a| a.outside)
-                    && resolver.may_read_method(file, edge)
+                    && may_read_method(file, edge)
                     && unproven_reads.insert((*symbol_index, &pending[index].2.dst_name))
                 {
                     written += 1;
@@ -1229,6 +1241,25 @@ fn apply_layer(
                     )?;
                 }
                 for dst in methods {
+                    let overrides = resolver.read_overrides(file, edge, dst);
+                    for may in overrides.iter().copied() {
+                        if !override_reads.insert((*symbol_index, may)) {
+                            continue;
+                        }
+                        write::write_may_edge(
+                            db,
+                            layer,
+                            &MayEdgeRow {
+                                src_id: ids[*symbol_index],
+                                dst_id: ids[may as usize],
+                                kind: VALUE_REFERENCE.to_string(),
+                                line: Some(i64::from(edge.line)),
+                                pos: edge.pos.map(|p| p as i64),
+                                candidates: overrides.len() as i64,
+                                rule: OVERRIDE_RULE.to_string(),
+                            },
+                        )?;
+                    }
                     if !value_reads.insert((*symbol_index, dst)) {
                         continue;
                     }
@@ -1435,6 +1466,12 @@ fn apply_layer(
                 // That the method is some trait's is known, so it is told apart from one of none; and a
                 // process whose arguments are not known may run a script, which `tests_for` tells.
                 write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
+            } else if is_go(file) && may_read_method(file, edge) {
+                // Go's `x.M` where another file declares `x`, which reads as a package's name until then.
+                if unproven_reads.insert((*symbol_index, &pending[index].2.dst_name)) {
+                    written += 1;
+                    write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
+                }
             } else {
                 let may = resolver.possible(file, edge);
                 for dst in may.iter().copied() {
@@ -1661,7 +1698,7 @@ fn apply_layer(
         .collect();
     for link in selector_links(&pending, &named_rows, &styled_markup, &resolver) {
         let line = Some(i64::from(link.line));
-        match link.candidates {
+        match link.possible {
             None => {
                 written += 1;
                 write::write_edge(
@@ -1683,7 +1720,7 @@ fn apply_layer(
                     },
                 )?;
             }
-            Some(candidates) => write::write_may_edge(
+            Some((rule, candidates)) => write::write_may_edge(
                 db,
                 layer,
                 &MayEdgeRow {
@@ -1693,7 +1730,7 @@ fn apply_layer(
                     line,
                     pos: None,
                     candidates: candidates as i64,
-                    rule: SELECTOR_NAME_RULE.to_string(),
+                    rule: rule.to_string(),
                 },
             )?,
         }

@@ -182,7 +182,7 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
            WHERE e.layer = ? AND e.kind = 'references' ORDER BY 1, 2`,
         )
         .all(MAIN_LAYER),
-    ) as { src: string; dst: string; state: string | null }[];
+    ) as { src: string; dst: string | null; state: string | null }[];
     const system = process.platform === "linux" ? "linux" : "other";
     const checked = [
       ["Dotted", "go-shop/rates.go#Rate", null],
@@ -194,7 +194,8 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
     expect(edges.map((e) => [e.src, e.dst, e.state])).toEqual([
       ...(strategy === "type-based" ? checked.slice(0, 1) : []),
       ["Fire", "go-shop/rates.go#Hooks", null],
-      ...(strategy === "type-based" ? checked.slice(1, 4) : []),
+      // By name a method value is a use with no target.
+      ...(strategy === "type-based" ? checked.slice(1, 4) : [["Methods", null, null]]),
       ["Pass", "go-shop/rates.go#helper", null],
       ["Price", "go-shop/rates.go#Rate", null],
       ...(strategy === "type-based" ? checked.slice(4) : []),

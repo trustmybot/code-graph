@@ -1,6 +1,5 @@
 //! Where X lives: the search by words over symbols and files, with its helpers.
 use crate::areas::{self, Area, AreaFilter, SymbolAt, TEST_LANE, TestCode};
-use crate::card::{CALL_TO_NO_CODE, UNRESOLVED_REFERENCE};
 use crate::constructors::{self, TypesOfName};
 use crate::js_text::js_trim;
 use crate::word_endings::other_endings;
@@ -253,9 +252,10 @@ pub(crate) fn is_named(row: &SymbolRow, name: &str) -> bool {
 /// 1. the code whose full or stored short name it is exactly, since the languages the graph reads tell
 ///    names apart by case, with the types a constructor leads to;
 /// 2. the code whose full name ends in `.` and exactly the name, as `n.Status` does for `Status`;
-/// 3. the code whose full or stored short name it is by letter case ignored;
-/// 4. the code whose full name ends in `.` and the name by letter case ignored, unless the project
-///    writes the name as asked, which then means code the graph does not hold.
+/// 3. the code whose full or stored short name it is by letter case ignored.
+///
+/// Code whose full name only ends in the name by letter case ignored is no answer: the name may mean code
+/// the graph does not hold, so that code is only the first of the nearest names (`near::nearest_names`).
 ///
 /// A settings key or a selector answers only for a name no code has in any of them, the exact names
 /// first, or when written in full, a selector with its mark or a key below another with its path, unless
@@ -294,17 +294,19 @@ pub struct NamedRows {
 /// The references `e` written as `name`, as SQL with its values: those to the whole name, and those of
 /// the member it ends in on the receiver written before it.
 pub(crate) fn written_as(name: &str) -> (String, Vec<String>) {
-    let mut condition = "e.dst_name = ?".to_string();
-    let mut values = vec![name.to_string()];
     // A dot neither first nor last: `receiver.member`, or the whole name.
     if let Some(dot) = name.rfind('.')
         && dot > 0
         && dot + 1 < name.len()
     {
-        condition.push_str(" OR (e.dst_name = ? AND e.hint = ?)");
-        values.extend([name[dot + 1..].to_string(), name[..dot].to_string()]);
+        let (receiver, member) = (&name[..dot], &name[dot + 1..]);
+        // The list of names is what the index `edges_name` serves; an OR of the two alone reads every edge.
+        return (
+            "e.dst_name IN (?, ?) AND (e.dst_name = ? OR e.hint = ?)".to_string(),
+            [name, member, name, receiver].map(str::to_string).to_vec(),
+        );
     }
-    (condition, values)
+    ("e.dst_name = ?".to_string(), vec![name.to_string()])
 }
 
 /// Whether the project writes `name` in exactly these letters in one of `references`, an SQL condition
@@ -350,23 +352,13 @@ pub fn named_rows(
         .iter()
         .any(|row| row.is_code() && exact(row) || in_full(&row.qualified_name, name))
     {
-        let (mut ending, mut of_types) = without_own_constructors(
+        let (ending, of_types) = without_own_constructors(
             db,
             code_ending_in(db, layer, name)?
                 .into_iter()
-                .filter(|row| path.is_none_or(|path| row.path == path))
+                .filter(|row| exact(row) && path.is_none_or(|path| row.path == path))
                 .collect(),
         )?;
-        // Code found by case alone gives way only to an ending in exactly the name's letters.
-        if rows.iter().any(SymbolRow::is_code) {
-            ending.retain(exact);
-        } else if !ending.is_empty() && !ending.iter().any(exact) {
-            let to_no_code = format!("{CALL_TO_NO_CODE} OR {UNRESOLVED_REFERENCE}");
-            if is_written(db, layer, name, &to_no_code)? {
-                ending.clear();
-                of_types.clear();
-            }
-        }
         if !ending.is_empty() {
             by_ending = true;
             constructors.extend(of_types);
@@ -492,7 +484,7 @@ pub(crate) fn code_ending_in(
 /// `rows` without the constructors of the types among them, and those constructors: the names of a type
 /// and of its constructor end alike when the type has the name of what it is written in, as `n.A.A` and
 /// `n.A.A.A` do for `A.A`.
-fn without_own_constructors(
+pub(crate) fn without_own_constructors(
     db: &Connection,
     rows: Vec<SymbolRow>,
 ) -> rusqlite::Result<(Vec<SymbolRow>, Vec<SymbolRow>)> {
@@ -1578,13 +1570,14 @@ fn with_areas(
 #[cfg(test)]
 mod tests {
     use super::{
-        Asked, Found, Hit, Lanes, NameMatch, Search, SymbolHit, SymbolRow, asked, clamped_limit,
-        code_first, find, fuse_ranks, like_escaped, named_rows, symbol_rows_named,
-        without_extension,
+        Asked, Found, Hit, Lanes, Search, SymbolHit, SymbolRow, asked, clamped_limit, code_first,
+        find, fuse_ranks, like_escaped, named_rows, symbol_rows_named, without_extension,
+        written_as,
     };
     use crate::areas::{AreaFilter, is_test_path};
+    use crate::near::nearest_names;
     use crate::words::split_words;
-    use rusqlite::Connection;
+    use rusqlite::{Connection, params_from_iter};
 
     /// A graph of `outside` symbols in src/ whose words match "widget" better than the one symbol
     /// in the tests area does.
@@ -1821,55 +1814,72 @@ mod tests {
     }
 
     #[test]
-    fn an_ending_in_other_letter_case_comes_last() {
+    fn an_ending_in_other_letter_case_is_no_answer_but_the_first_of_the_nearest_names() {
         let db = nested(&[
             ("a.ts", "function", "open.graphStore"),
             ("b.ts", "function", "shut.GraphStore"),
+            ("b.ts", "function", "graphstores"),
             ("c.ts", "type", "Total"),
             ("c.ts", "function", "sum.tOTAL"),
         ]);
+        let near = |name| -> Vec<String> {
+            nearest_names(&db, "base", name, None)
+                .unwrap()
+                .into_iter()
+                .map(|near| near.qualified_name)
+                .collect()
+        };
+        assert_eq!(named(&db, "graphstore", None), rows(&[]));
         assert_eq!(
-            named(&db, "graphstore", None),
-            rows(&[("a.ts", "open.graphStore"), ("b.ts", "shut.GraphStore")])
+            near("graphstore"),
+            ["open.graphStore", "shut.GraphStore", "graphstores"]
         );
         assert_eq!(
             named(&db, "GraphStore", None),
             rows(&[("b.ts", "shut.GraphStore")])
         );
         assert_eq!(named(&db, "total", None), rows(&[("c.ts", "Total")]));
+        // With a file that has neither, in the order a lookup by name takes them.
+        assert_eq!(named(&db, "total", Some("a.ts")), rows(&[]));
+        assert_eq!(near("total"), ["Total", "sum.tOTAL"]);
     }
 
     #[test]
-    fn an_ending_that_differs_by_case_gives_way_to_a_name_the_project_writes() {
-        let db = nested(&[
-            ("a.java", "field", "Store.file"),
-            ("b.java", "type", "n.Reader"),
-            ("c.java", "field", "Store.Path"),
-            ("d.java", "type", "n.Writer"),
-            ("e.java", "type", "n.Saver"),
-            ("f.java", "type", "Loader"),
-        ]);
+    fn the_references_written_as_a_name_are_read_by_the_index_each_once() {
+        let db = graph_of(&[]);
         db.execute_batch(
-            "INSERT INTO edges VALUES
-               ('base', NULL, 'File', 'instantiates', NULL, 'unresolved', 'external'),
-               ('base', NULL, 'READER', 'references', NULL, 'unresolved', NULL),
-               ('base', NULL, 'Path', 'calls', NULL, 'unresolved', 'unresolved'),
-               ('base', NULL, 'loader', 'calls', NULL, 'unresolved', 'external'),
-               ('base', 4, 'WRITER', 'calls', NULL, 'exact', 'resolved'),
-               ('other', NULL, 'SAVER', 'calls', NULL, 'unresolved', 'external');",
+            "CREATE INDEX edges_name ON edges(layer, dst_name);
+             INSERT INTO edges (layer, dst_name, kind, hint, resolution) VALUES
+               ('base', 'a.b.run', 'calls', NULL, 'unresolved'),
+               ('base', 'run', 'calls', 'a.b', 'unresolved'),
+               ('base', 'run', 'calls', 'b', 'unresolved'),
+               ('base', 'run', 'calls', NULL, 'unresolved'),
+               ('other', 'run', 'calls', 'a.b', 'unresolved');",
         )
         .unwrap();
-        let found = |name| named_rows(&db, "base", name, None).unwrap().matched;
-        assert_eq!(found("File"), None);
-        assert_eq!(found("READER"), None);
-        assert_eq!(found("FILE"), Some(NameMatch::OtherCase));
-        assert_eq!(found("Path"), Some(NameMatch::Ending));
-        // Code whose full name differs by case keeps answering.
-        assert_eq!(found("loader"), Some(NameMatch::OtherCase));
-        assert_eq!(found("Loader"), Some(NameMatch::Exact));
-        // A call that leads to code, and one of another layer, leave the name free.
-        assert_eq!(found("WRITER"), Some(NameMatch::OtherCase));
-        assert_eq!(found("SAVER"), Some(NameMatch::OtherCase));
+        for (name, expected) in [
+            ("a.b.run", 2),
+            ("b.run", 1),
+            ("run", 3),
+            (".run", 0),
+            ("run.", 0),
+        ] {
+            let (condition, values) = written_as(name);
+            let sql = format!("SELECT count(*) FROM edges e WHERE e.layer = ? AND ({condition})");
+            let all = || std::iter::once("base").chain(values.iter().map(String::as_str));
+            let count: i64 = db
+                .query_row(&sql, params_from_iter(all()), |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, expected, "{name}");
+            let plan: String = db
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN {sql}"),
+                    params_from_iter(all()),
+                    |row| row.get(3),
+                )
+                .unwrap();
+            assert!(plan.contains("(layer=? AND dst_name=?)"), "{name}: {plan}");
+        }
     }
 
     #[test]
@@ -1941,6 +1951,28 @@ mod tests {
         assert_eq!(names(&found.rows), ["n.A.A"]);
         assert_eq!(names(&found.constructors), ["n.A.A.A"]);
         assert_eq!(named(&db, "A.A.A", None), rows(&[("a.h", "n.A.A.A")]));
+    }
+
+    #[test]
+    fn a_constructor_brings_in_no_other_type_whose_ending_differs_by_case() {
+        let db = nested(&[
+            ("a.h", "type", "n.Status"),
+            ("b.h", "type", "m.Status"),
+            ("c.h", "type", "k.status"),
+        ]);
+        db.execute_batch(
+            "UPDATE symbols SET makes_objects = 1 WHERE qualified_name = 'n.Status';
+             INSERT INTO symbols (layer, path, kind, qualified_name, name, constructs, parent_id)
+               SELECT 'base', 'a.h', 'method', 'n.Status.Status', 'Status', 1, id FROM symbols WHERE qualified_name = 'n.Status';",
+        )
+        .unwrap();
+        assert_eq!(
+            named(&db, "Status", None),
+            rows(&[("a.h", "n.Status"), ("b.h", "m.Status")])
+        );
+        // The constructor's stored name in another case leads to its class alone.
+        assert_eq!(named(&db, "STATUS", None), rows(&[("a.h", "n.Status")]));
+        assert_eq!(named(&db, "status", None), rows(&[("c.h", "k.status")]));
     }
 
     #[test]

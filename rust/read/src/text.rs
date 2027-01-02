@@ -745,6 +745,7 @@ pub fn symbol_lines(answer: &Value) -> Vec<String> {
     {
         lines.extend(calls_to_lines(calls, true));
     }
+    lines.extend(nearest_lines(answer));
     lines
 }
 
@@ -1413,18 +1414,26 @@ fn miss_lines(miss: &Value) -> Vec<String> {
         "No symbol or file {} in the graph.",
         text(miss, "name")
     )];
-    if miss.get("nearest").is_some() {
-        lines.push("Nearest names:".to_string());
-        lines.extend(list(miss, "nearest").iter().map(|n| {
-            format!(
-                "  {} {}  {}",
-                pad_end(text(n, "kind"), 9),
-                text(n, "qualifiedName"),
-                text(n, "path")
-            )
-        }));
-    }
+    lines.extend(nearest_lines(miss));
     lines
+}
+
+/// The nearest names of an answer that has them.
+fn nearest_lines(answer: &Value) -> Vec<String> {
+    if answer.get("nearest").is_none() {
+        return Vec::new();
+    }
+    let names = list(answer, "nearest").iter().map(|n| {
+        format!(
+            "  {} {}  {}",
+            pad_end(text(n, "kind"), 9),
+            text(n, "qualifiedName"),
+            text(n, "path")
+        )
+    });
+    std::iter::once("Nearest names:".to_string())
+        .chain(names)
+        .collect()
 }
 
 fn test_line(test: &Value) -> String {

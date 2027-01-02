@@ -198,15 +198,21 @@ impl Reasons {
 }
 
 /// The files or symbols nearest an anchor that resolved to nothing: for a file path (no `#`), the
-/// files of its name nearest its folder; else, or when no file has its name, the nearest names.
-fn anchor_suggestions(db: &Connection, layer: &str, text: &str) -> rusqlite::Result<Vec<NearName>> {
+/// files of its name nearest its folder; else, or when no file has its name, the names nearest `name`, the
+/// anchor's without its file.
+fn anchor_suggestions(
+    db: &Connection,
+    layer: &str,
+    text: &str,
+    name: &str,
+) -> rusqlite::Result<Vec<NearName>> {
     if !text.contains('#') && near::is_file_path(db, layer, text)? {
         let files = near::nearest_files(db, layer, text)?;
         if !files.is_empty() {
             return Ok(files);
         }
     }
-    near::nearest_names(db, layer, text, None)
+    near::nearest_names(db, layer, name, None)
 }
 
 /// Whether `c` is a character of a word: a letter, a digit or `_`.
@@ -482,7 +488,7 @@ pub fn scope(db: &Connection, layer: &str, input: ScopeInput) -> rusqlite::Resul
         rows.extend(constructors);
         if rows.is_empty() {
             unresolved_anchors.push(anchor.clone());
-            let nearest = anchor_suggestions(db, layer, text)?;
+            let nearest = anchor_suggestions(db, layer, text, asked.name)?;
             if !nearest.is_empty() {
                 anchor_suggestions_found.push(AnchorSuggestion {
                     anchor: anchor.clone(),

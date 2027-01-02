@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { BASE_LAYER, openGraphDb, type SymbolCard, TESTS_AREA, upsertArea, upsertConcept } from "../../../src/index.ts";
 import { frozenAnswers } from "../../lib/frozen.ts";
-import { impactNative, lookupSymbolNative, type SymbolLookup, symbolLinesNative, testsForNative, unresolvedCallsNative } from "../../../src/native/index.ts";
+import { callPathsNative, impactNative, lookupSymbolNative, scopeNative, type SymbolLookup, symbolLinesNative, testsForNative, unresolvedCallsNative } from "../../../src/native/index.ts";
 import { git } from "../../lib/git.ts";
 import { installPinnedTools } from "../../lib/pinned-tools.ts";
 import { graphDbPath, indexProject, openProjectStore, writeSetting } from "../../lib/workspace.ts";
@@ -311,10 +311,12 @@ describe("lookupSymbol from the Rust addon: a name only called and nested code o
   /** The project's own graph, by name alone: no language's tool has a say in what a name stands for. */
   const NAMES: Record<string, string> = {
     ".gitignore": ".code-graph/\n",
-    // A class of the JDK, and a field whose name differs from it by case.
+    // Classes of the JDK, one constructed and one only a type, and fields whose names differ from them by case.
     "Store.java": lines(
       "import java.io.File;",
+      "import java.util.concurrent.Executor;",
       "public class Store {",
+      "  private Executor executor;",
       "  private final File file;",
       "  Store(String p) { this.file = new File(p); }",
       "  File child(String n) { return new File(n); }",
@@ -322,6 +324,7 @@ describe("lookupSymbol from the Rust addon: a name only called and nested code o
     ),
     // A field, and calls of a method of the same letters whose receiver has no known type.
     "box.py": lines("class Box:", "    append = None", "", "def one(rows):", "    rows.append(2)", "", "def other(rows):", "    rows.append(3)"),
+    "other.py": lines("def more(book):", "    book.mores(1)"),
     // Classes whose full names differ by case from a name that is called and from one that is only read.
     "form.py": lines("class Search:", "    pass", "", "class Request:", "    def form(self):", "        return 1", "", "def page(request, db):", "    db.search(1)", "    return request.form"),
   };
@@ -351,19 +354,67 @@ describe("lookupSymbol from the Rust addon: a name only called and nested code o
     if (dir) rmSync(dir, { recursive: true, force: true });
   });
 
-  test("nested code whose ending differs from a called name by case gives way to the calls, in every lookup", () => {
-    for (const file of [undefined, "Store.java"]) {
-      const answer = lookup("File", file);
-      expect(answer.cards).toEqual([]);
-      expect(answer.callsTo?.total).toBe(2);
-      expect(answer.callsTo?.states.flatMap((s) => s.callers.map((c) => c.qualifiedName))).toEqual(["Store.Store", "Store.child"]);
-      expect(symbolLinesNative(answer)[0]).toStartWith("No symbol File is defined; the project calls it 2 times (");
+  test("nested code whose ending differs by case answers no lookup by name and is the first of the nearest names", () => {
+    const near = (qualifiedName: string) => ({ qualifiedName, kind: "field", path: "Store.java" });
+    const field = near("Store.file");
+    // Called in these letters, written only as a type and in an import, and written nowhere.
+    for (const [name, nested] of [["File", field], ["Executor", near("Store.executor")], ["FILE", field]] as const) {
+      for (const file of [undefined, "Store.java"]) {
+        const answer = lookup(name, file);
+        expect(answer.cards).toEqual([]);
+        expect(answer.nearest?.[0]).toEqual(nested);
+      }
     }
-    expect(impactNative(graph, BASE_LAYER, "File").symbol).toBeNull();
+    const paths = callPathsNative(graph, BASE_LAYER, "FILE", "Store.child");
+    const impact = impactNative(graph, BASE_LAYER, "FILE");
+    for (const miss of [
+      "miss" in impact ? impact.miss : undefined,
+      testsForNative(graph, BASE_LAYER, ["FILE"]).misses[0],
+      "misses" in paths ? paths.misses[0] : undefined,
+    ]) {
+      expect(miss?.nearest?.[0]).toEqual(field);
+    }
+    for (const anchor of ["FILE", "Store.java#FILE"]) {
+      const scope = scopeNative(graph, BASE_LAYER, { objective: "", anchors: [anchor] });
+      expect(scope.unresolvedAnchors).toEqual([anchor]);
+      expect(scope.anchorSuggestions?.[0]?.nearest[0]).toEqual(field);
+    }
     expect(unresolvedCallsNative(graph, BASE_LAYER, { name: "File", by: "name" }).groups.every((g) => "name" in g && g.name === "File")).toBe(true);
-    // Nothing is written in these letters, so the field answers.
-    expect(cardNames(lookup("FILE"))).toEqual(["Store.file"]);
-    expect(lookup("FILE").callsTo).toBeUndefined();
+    expect(symbolLinesNative(lookup("FILE"))).toContain("  field     Store.file  Store.java");
+  });
+
+  test("a name that is only called gives its calls, then the nearest names when one is equal but for case", () => {
+    const answer = lookup("File");
+    expect(answer.callsTo?.total).toBe(2);
+    expect(answer.callsTo?.states.flatMap((s) => s.callers.map((c) => c.qualifiedName))).toEqual(["Store.Store", "Store.child"]);
+    const text = symbolLinesNative(answer);
+    expect(text[0]).toStartWith("No symbol File is defined; the project calls it 2 times (");
+    expect(text.slice(text.indexOf("Nearest names:"))[1]).toBe("  field     Store.file  Store.java");
+    // Names that only resemble a called one are left out.
+    const resembled = lookup("mores");
+    expect(resembled.callsTo?.total).toBe(1);
+    expect(resembled.nearest).toBeUndefined();
+    expect(symbolLinesNative(resembled)).not.toContain("Nearest names:");
+  });
+
+  test("a name given with another file gives its calls and the nearest names", () => {
+    for (const [name, near] of [["search", "Search"], ["File", "Store.file"], ["mores", "more"]] as const) {
+      const answer = lookup(name, "other.py");
+      expect(answer.cards).toEqual([]);
+      expect(answer.callsTo?.total).toBeGreaterThan(0);
+      expect(answer.nearest?.map((n) => n.qualifiedName)).toContain(near);
+      if (name !== "mores") expect(answer.nearest?.[0]?.qualifiedName).toBe(near);
+      const text = symbolLinesNative(answer);
+      const title = text.indexOf("Nearest names:");
+      expect(title).toBeGreaterThan(1);
+      expect(text.slice(title).join("\n")).toContain(near);
+    }
+  });
+
+  test("a name with a dot counts a call once, by its whole name or by its member and receiver", () => {
+    expect(lookup("db.search").callsTo?.total).toBe(1);
+    expect(lookup("rows.append").callsTo?.total).toBe(2);
+    expect(lookup("db.append").callsTo).toBeUndefined();
   });
 
   test("code whose full name differs by case from a called name is given, and beside it the calls", () => {
