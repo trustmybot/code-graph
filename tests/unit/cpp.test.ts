@@ -890,6 +890,11 @@ describe("a macro takes no name and no owner from a declaration", () => {
       nodes: [["type", "Box", "FILE"], ["method", "Box.operator Id", "Box"], ["method", "Box.operator new", "Box"]],
     },
     {
+      form: "a macro's call with its `;` is no function around what follows it",
+      lines: ["FLAG(int64_t, one, 4L);", "struct Udt {", "}", "int run(int a) {", "return a;", "}"],
+      nodes: [["type", "Udt", "FILE"]],
+    },
+    {
       form: "a class whose declaration the parser cannot finish keeps its node",
       lines: ["class EXPORT Session : public Base", "{", "Session( Data *data = NULL );", "private:", "};", "{", "protected:", "};"],
       nodes: [["type", "Session", "FILE"]],
