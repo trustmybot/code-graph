@@ -27,8 +27,8 @@ use tree_sitter::{Language, Node};
 use crate::collector::Collector;
 use crate::contract::{
     EdgeChange, ExternalLookup, ExtractedEdge, ExtractedExport, ExtractedSymbol, Extraction,
-    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, RUNS, SELECTOR_USE,
-    UNBOUND_IMPORT, UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
+    HeldDefault, LOADED, LOADED_VARIABLE, PathConstant, RE_EXPORT, RUNS, SELECTOR_KEY,
+    SELECTOR_USE, UNBOUND_IMPORT, UNKNOWN_PATH, UnfinishedPath, WHOLE_MODULE, labels,
 };
 use crate::js::{DOC_MAX, clip, is_space, one_line};
 use crate::kit::{member_hint, slash_file_row};
@@ -1956,6 +1956,7 @@ impl<'t> Walk<'t, '_> {
                     kind: SELECTOR_USE.to_string(),
                     dst_name: used.name,
                     line: line(used.at),
+                    bound: used.key.then(|| SELECTOR_KEY.to_string()),
                     local: used.local,
                     ..Default::default()
                 });

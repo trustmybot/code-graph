@@ -72,6 +72,8 @@ const ABSTRACT_DECORATORS: [&str; 4] = [
     "abstractstaticmethod",
 ];
 const ABSTRACT_MODULES: [&str; 1] = ["abc"];
+/// The decorators whose property takes an assignment on the object itself, and so keeps its getter.
+const PLAIN_PROPERTIES: [&str; 2] = ["property", "abstractproperty"];
 const PROTOCOL: &str = "Protocol";
 const PROTOCOL_MODULES: [&str; 2] = OVERLOAD_MODULES;
 /// What the signature of a method declared with no code ends with, as a stub file writes one. The
@@ -411,15 +413,7 @@ fn no_plain_method(cls: Node<'_>, fields: &[String], src: &Source16) -> Vec<Stri
         .into_iter()
         .filter(|m| is_accessor(*m, src))
         .filter_map(|m| field_text(m, "name", src));
-    let bound = descendants_of_type(body, &["attribute"])
-        .into_iter()
-        .filter(|a| {
-            a.child_by_field_name("object")
-                .is_some_and(|o| o.kind() == "identifier" && is_receiver_of_class(&src.text(o)))
-                && is_target(*a)
-                && nearest_class(*a).map(|c| c.id()) == Some(cls.id())
-        })
-        .filter_map(|a| field_text(a, "attribute", src));
+    let bound = bound_on_self(cls, body, src).filter_map(|a| field_text(a, "attribute", src));
     let names = accessors.chain(bound).filter(|n| !fields.contains(n));
     sorted_utf16(names.collect())
 }
@@ -427,11 +421,65 @@ fn no_plain_method(cls: Node<'_>, fields: &[String], src: &Source16) -> Vec<Stri
 /// Whether a method is an accessor by a decorator: `@property` or one named after it, such as
 /// `@functools.cached_property`, or a part of a property, `@total.setter`.
 fn is_accessor(method: Node<'_>, src: &Source16) -> bool {
+    decorator_names(method, src).iter().any(|name| {
+        name.ends_with("property") || matches!(name.as_str(), "setter" | "getter" | "deleter")
+    })
+}
+
+/// The getters of a class's properties that a read of the name on an object of the class runs: the one
+/// method of the name under a decorator whose name ends in `property`, where the class's body binds
+/// the name to nothing but it and the other parts of its property. Where a method also assigns the
+/// name on `self`, only a plain property's: that assignment runs its setter, and replaces any other's
+/// value, as a `cached_property`'s.
+fn property_getters<'t>(
+    cls: Node<'t>,
+    bindings: &HashMap<String, Binding>,
+    src: &Source16,
+    is_stub: &dyn Fn(Node<'_>) -> bool,
+) -> Vec<Node<'t>> {
+    let Some(body) = cls.child_by_field_name("body") else {
+        return Vec::new();
+    };
+    let mut methods = Vec::new();
+    assignments_in(body, &mut Vec::new(), &mut methods);
+    let mut by_name: HashMap<String, Vec<Node<'t>>> = HashMap::new();
+    for method in methods.iter().copied().filter(|m| is_accessor(*m, src)) {
+        if let Some(name) = field_text(method, "name", src) {
+            by_name.entry(name).or_default().push(method);
+        }
+    }
+    if by_name.is_empty() {
+        return Vec::new();
+    }
+    let several = defined_more_than_once(cls, src, is_stub);
+    let assigned: HashSet<String> = bound_on_self(cls, body, src)
+        .filter(|a| a.parent().is_none_or(|p| p.kind() != "delete_statement"))
+        .filter_map(|a| field_text(a, "attribute", src))
+        .collect();
+    let getter_of = |(name, parts): (String, Vec<Node<'t>>)| {
+        let bound = match bindings.get(&name) {
+            Some(Binding::Function { .. }) => 1,
+            _ => several.get(&name).map_or(0, Vec::len),
+        };
+        let mut getters = parts.iter().copied().filter_map(|part| {
+            let names = decorator_names(part, src);
+            let getter = names.iter().find(|n| n.ends_with("property"))?;
+            Some((part, PLAIN_PROPERTIES.contains(&getter.as_str())))
+        });
+        let (getter, plain) = getters.next()?;
+        let is_one = getters.next().is_none() && parts.len() == bound;
+        (is_one && (plain || !assigned.contains(&name))).then_some(getter)
+    };
+    by_name.into_iter().filter_map(getter_of).collect()
+}
+
+/// The name of each decorator of a method: a plain name, an attribute's own, or what a call calls.
+fn decorator_names(method: Node<'_>, src: &Source16) -> Vec<String> {
     let Some(definition) = method
         .parent()
         .filter(|p| p.kind() == "decorated_definition")
     else {
-        return false;
+        return Vec::new();
     };
     named(definition)
         .into_iter()
@@ -441,8 +489,22 @@ fn is_accessor(method: Node<'_>, src: &Source16) -> bool {
             "call" => called_name(c, src),
             _ => target_name(c, src),
         })
-        .any(|name| {
-            name.ends_with("property") || matches!(name.as_str(), "setter" | "getter" | "deleter")
+        .collect()
+}
+
+/// Each attribute a method of a class binds on `self` or `cls`, or deletes there.
+fn bound_on_self<'t>(
+    cls: Node<'t>,
+    body: Node<'t>,
+    src: &Source16,
+) -> impl Iterator<Item = Node<'t>> {
+    descendants_of_type(body, &["attribute"])
+        .into_iter()
+        .filter(move |a| {
+            a.child_by_field_name("object")
+                .is_some_and(|o| o.kind() == "identifier" && is_receiver_of_class(&src.text(o)))
+                && is_target(*a)
+                && nearest_class(*a).map(|c| c.id()) == Some(cls.id())
         })
 }
 
@@ -987,6 +1049,8 @@ struct Py<'t> {
     with_stubs: RefCell<HashMap<usize, Bindings>>,
     stub_groups: RefCell<HashMap<usize, StubGroups<'t>>>,
     stub_nodes: HashMap<usize, usize>,
+    /// The getters of the classes visited (`property_getters`), by node.
+    getters: HashSet<usize>,
     module_names: BodyNames,
     /// The names the module binds once, and how; filled before the walk.
     module_once: HashMap<String, Binding>,
@@ -2423,6 +2487,8 @@ impl<'t> Py<'t> {
         let bindings = self.bindings_of(node);
         let fields = py_fields(node, &bindings, self.src);
         let data = no_plain_method(node, &fields, self.src);
+        let getters = property_getters(node, &bindings, self.src, &|d| self.is_stub(d));
+        self.getters.extend(getters.iter().map(Node::id));
         if !fields.is_empty() {
             self.out.symbol_mut(id).fields = Some(fields);
         }
@@ -2493,6 +2559,11 @@ impl<'t> Py<'t> {
                         around,
                         reach,
                     );
+                    if let Some(id) = id
+                        && self.getters.contains(&node.id())
+                    {
+                        self.out.symbol_mut(id).getter = Some(1);
+                    }
                     if let Some(id) = id
                         && CONSTRUCTORS.contains(&n.as_str())
                     {
@@ -2633,6 +2704,7 @@ pub fn extract_python(rel_path: &str, src: &str) -> Result<Extraction, String> {
         with_stubs: RefCell::default(),
         stub_groups: RefCell::default(),
         stub_nodes: HashMap::new(),
+        getters: HashSet::new(),
         module_names: body_names(root, &source),
         module_once: HashMap::new(),
         several_names: Several::default(),

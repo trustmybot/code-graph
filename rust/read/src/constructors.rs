@@ -6,7 +6,7 @@
 //! runs that one alone, and none of the class's others.
 use crate::card::{TYPE_KIND, TYPE_USE_EDGE, json_ids};
 use crate::dead_code::{IN_SCRIPT, extends_class};
-use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, code_ending_in, symbol_row};
+use crate::find::{SYMBOL_ROW_COLUMNS, SymbolRow, code_ending_in, is_named, symbol_row};
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
 
@@ -138,7 +138,8 @@ pub(crate) struct TypesOfName {
     /// The class of each constructor that has its class's short name: the one it is written in or, for
     /// one defined apart from its class, each class of the layer its full name gives.
     pub(crate) of_constructor: HashMap<i64, Vec<SymbolRow>>,
-    /// Every type whose full name ends in that short name, when such a constructor is found.
+    /// Every type whose full name ends in that short name, in exactly its letters, when such a constructor
+    /// is found.
     pub(crate) below: Vec<SymbolRow>,
 }
 
@@ -175,7 +176,9 @@ pub(crate) fn types_of_name(
         .any(|row| row.kind == TYPE_KIND && row.qualified_name.eq_ignore_ascii_case(name));
     if !in_full {
         found.below = code_ending_in(db, layer, name)?;
-        found.below.retain(|row| row.kind == TYPE_KIND);
+        found
+            .below
+            .retain(|row| row.kind == TYPE_KIND && is_named(row, name));
         found.below.sort_by_key(|row| row.id);
     }
     let class_name = "substr(c.qualified_name, 1, length(c.qualified_name) - length(c.name) - 1)";

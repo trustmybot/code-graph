@@ -134,9 +134,11 @@ pub struct FieldAccess {
 
 /// What the tools answered for a commit: each call's answer and each access's, by the edge's row in
 /// the layer's list of edges, with every node named by its row in the layer's list of symbols; the
-/// layer's notes, all of them and those the user can act on; and what the tools were built with.
+/// layer's notes, all of them and those the user can act on; what the tools were built with; and the
+/// languages a tool answered for.
 #[derive(Debug, Default)]
 pub struct ToolEdges {
+    pub answered: HashSet<&'static str>,
     pub answers: HashMap<usize, ToolAnswer>,
     pub accesses: HashMap<usize, FieldAccess>,
     pub note: Option<String>,
@@ -575,6 +577,7 @@ pub(crate) fn tool_edges(
         ));
     }
     let mut answers: HashMap<usize, ToolAnswer> = HashMap::new();
+    let mut languages: HashSet<&'static str> = HashSet::new();
     let mut accesses: HashMap<usize, FieldAccess> = HashMap::new();
     let mut built_with: Vec<(String, BuiltWithEntry)> = Vec::new();
     // The nodes the tools made: renames by plan and symbol index, and added nodes by file.
@@ -899,6 +902,7 @@ pub(crate) fn tool_edges(
             }
             Ok(Answered::Answers(answered)) => answered,
         };
+        languages.extend(langs.iter().copied());
         // Once Python's tool has answered, its note says whose copy ran, where, and why it was chosen.
         if is_python {
             notes.push((
@@ -963,6 +967,7 @@ pub(crate) fn tool_edges(
             .collect()
     };
     let mut edges = ToolEdges {
+        answered: languages,
         answers,
         accesses,
         note: crate::database::layer_note_column(&texts(None)),

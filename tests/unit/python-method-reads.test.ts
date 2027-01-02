@@ -34,6 +34,83 @@ const targets = (receiver: string): string[] => [
   `    {1 for (${receiver}.comp_packed, other) in xs}`,
 ];
 
+/** Properties read on `self` and `cls`: each form of one, where it is inherited, overridden or bound otherwise. */
+const PROPERTIES = lines(
+  "import threading",
+  "from functools import cached_property",
+  "class Parcel:",
+  "    def __init__(self):",
+  "        self.size = 1",
+  "        self.replaced = 1",
+  "    @property",
+  "    def label(self): return 1",
+  "    @property",
+  "    def size(self): return 1",
+  "    @size.setter",
+  "    def size(self, value): pass",
+  "    @size.deleter",
+  "    def size(self): pass",
+  "    @cached_property",
+  "    def weight(self): return 1",
+  "    @cached_property",
+  "    def replaced(self): return 1",
+  "    @property",
+  "    def covered(self): return 1",
+  "    covered = 1",
+  "    @property",
+  "    def noted(self): return 1",
+  "    noted: int",
+  "    @property",
+  "    def doubled(self): return 1",
+  "    @property",
+  "    def doubled(self): return 2",
+  "    @property",
+  "    def __secret(self): return 1",
+  "    @property",
+  "    def unread(self): return 1",
+  "    def reads_label(self): return self.label, self.label.upper()",
+  "    def reads_size(self): return self.size",
+  "    def reads_weight(self): return self.weight",
+  "    def reads_secret(self): return self.__secret",
+  "    def reads_rebound(self): return self.replaced, self.covered, self.noted, self.doubled",
+  "    def writes_size(self):",
+  "        self.size = 2",
+  "        self.size += 2",
+  "        del self.size",
+  "    @classmethod",
+  "    def of_class(cls): return cls.label",
+  "",
+  "class Box(Parcel):",
+  "    def reads_inherited(self): return self.label, self.size, self.weight",
+  "    def reads_other_secret(self): return self.__secret",
+  "",
+  "class Crate(Box):",
+  "    @property",
+  "    def label(self): return 2",
+  "    def reads_own(self): return self.label",
+  "",
+  "class Plain(Crate): pass",
+  "",
+  "class Pallet(Plain):",
+  "    @cached_property",
+  "    def label(self): return 3",
+  "",
+  "class Stamped(Parcel):",
+  "    label = 4",
+  "    def reads_field(self): return self.label",
+  "",
+  "class Beside:",
+  "    @property",
+  "    def label(self): return 5",
+  "",
+  "class Worker(threading.Thread):",
+  "    @property",
+  "    def badge(self): return 1",
+  "    def reads_badge(self): return self.badge",
+  "",
+  "def by_own_name(): return Parcel.label",
+);
+
 const FILES: Record<string, string> = {
   ".gitignore": RECORD_IGNORE,
   "app/base.py": lines(
@@ -217,6 +294,39 @@ const FILES: Record<string, string> = {
     "def or_of_the_repo(p: Path | Ticket): return p.name",
     "def typed(t: Ticket): return t.token, t.summary, t.digest, t.origin",
   ),
+  "app/props.py": PROPERTIES,
+  // A method value on `self` and `cls` that classes below override, one of them as a property.
+  "app/steps.py": lines(
+    "def register(*handlers): pass",
+    "",
+    "class Step:",
+    "    def act(self): pass",
+    "    def alone(self): pass",
+    "    def __kept(self): pass",
+    "    def reads(self): register(self.act); register(self.act)",
+    "    @classmethod",
+    "    def reads_on_cls(cls): register(cls.act)",
+    "    def reads_alone(self): register(self.alone)",
+    "    def reads_kept(self): register(self.__kept)",
+    "",
+    "class Middle(Step):",
+    "    def reads_inherited(self): register(self.act)",
+    "",
+    "class Low(Middle):",
+    "    def act(self): pass",
+    "    def __kept(self): pass",
+    "    def reads_lowest(self): register(self.act)",
+    "",
+    "class Beside(Step):",
+    "    @property",
+    "    def act(self): return 1",
+    "",
+    "class Field(Step):",
+    "    act = 1",
+    "",
+    "def by_name(): register(Step.act)",
+    "def by_value(step: Step): register(step.act)",
+  ),
 };
 
 let project: string;
@@ -281,8 +391,82 @@ for (const layer of ["name-based", ...PYTHON_TOOLS] as const) {
       expect(members("Flask.reads_rebound")).toEqual([]);
     });
 
-    test("fields keep their edges and a property's read makes none", () => {
-      expect(members("Flask.fields")).toEqual(["reads_field Flask.items name-based", "reads_field Flask.limit name-based"]);
+    test("fields keep their edges beside a property's", () => {
+      expect(members("Flask.fields")).toEqual(["reads_field Flask.items name-based", "reads_field Flask.limit name-based", "references Flask.total name-based"]);
+    });
+
+    /** The may edges `reader` has, as "kind member rule, 1 of N". */
+    const possible = (reader: string): string[] => {
+      const rows = db
+        .query(
+          `SELECT m.kind || ' ' || d.qualified_name || ' ' || m.rule || ', 1 of ' || m.candidates AS edge FROM may_edges m JOIN symbols s ON s.id = m.src_id JOIN symbols d ON d.id = m.dst_id
+            WHERE m.layer = ? AND s.qualified_name = ? ORDER BY edge`,
+        )
+        .all(layer, reader) as { edge: string }[];
+      return rows.map((row) => row.edge);
+    };
+
+    test("a property read on self or cls is one edge to it, whatever its form, by the class order", () => {
+      expect(members("Parcel.reads_label")).toEqual(["references Parcel.label name-based"]);
+      expect(members("Parcel.of_class")).toEqual(["references Parcel.label name-based"]);
+      expect(members("Parcel.reads_weight")).toEqual(["references Parcel.weight name-based"]);
+      expect(members("Worker.reads_badge")).toEqual(["references Worker.badge name-based"]);
+      expect(members("by_own_name")).toEqual(["references Parcel.label name-based"]);
+    });
+
+    test("an inherited property is an edge to the nearest base's", () => {
+      expect(members("Box.reads_inherited")).toEqual(["label", "size", "weight"].map((name) => `references Parcel.${name} name-based`));
+      expect(members("Crate.reads_own")).toEqual(["references Crate.label name-based"]);
+    });
+
+    test("a read of a property with a setter and a deleter is an edge to its getter alone, and a write is none", () => {
+      const read = db
+        .query(`SELECT d.end_line AS line FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND s.qualified_name = 'Parcel.reads_size'`)
+        .all(layer);
+      expect(read).toEqual([{ line: PROPERTIES.split("\n").indexOf("    def size(self): return 1") + 1 }]);
+      expect(members("Parcel.writes_size")).toEqual([]);
+      expect(members("Parcel.__init__")).toEqual([]);
+    });
+
+    test("each override of the property below the reader's class is a may edge, and one of no class below is not", () => {
+      const both = ["references Crate.label override, 1 of 2", "references Pallet.label override, 1 of 2"];
+      expect(possible("Parcel.reads_label")).toEqual(both);
+      expect(possible("Parcel.of_class")).toEqual(both);
+      expect(possible("Box.reads_inherited")).toEqual(both);
+      expect(possible("Crate.reads_own")).toEqual(["references Pallet.label override, 1 of 1"]);
+      expect(possible("Parcel.reads_weight")).toEqual([]);
+      expect(possible("by_own_name")).toEqual([]);
+    });
+
+    test("each override of a method read as a value on self or cls, below the reader's class, is a may edge", () => {
+      const both = ["references Beside.act override, 1 of 2", "references Low.act override, 1 of 2"];
+      expect(members("Step.reads")).toEqual([`references Step.act ${strategy}`]);
+      expect(possible("Step.reads")).toEqual(both);
+      expect(possible("Step.reads_on_cls")).toEqual(both);
+      expect(possible("Middle.reads_inherited")).toEqual(["references Low.act override, 1 of 1"]);
+      for (const reader of ["Step.reads_alone", "Low.reads_lowest", "by_name", "by_value"]) expect(possible(reader)).toEqual([]);
+    });
+
+    test("a method value of a name Python keeps to its class has no override", () => {
+      expect(members("Step.reads_kept")).toEqual([`references Step.__kept ${strategy}`]);
+      expect(possible("Step.reads_kept")).toEqual([]);
+    });
+
+    test("a property's name the class binds otherwise, or that two properties share, is no edge to it", () => {
+      expect(members("Parcel.reads_rebound").filter((edge) => edge.startsWith("references"))).toEqual([]);
+      expect(members("Stamped.reads_field")).toEqual(["reads_field Stamped.label name-based"]);
+      expect(possible("Stamped.reads_field")).toEqual([]);
+    });
+
+    test("a name Python keeps to its class is read there alone", () => {
+      expect(members("Parcel.reads_secret")).toEqual(["references Parcel.__secret name-based"]);
+      expect(members("Box.reads_other_secret")).toEqual([]);
+    });
+
+    test("a property read on self leaves the unused rows, and one nothing reads stays", () => {
+      const unused = deadCode(db, layer, { limit: 200 }).rows.filter((row) => row.category === "unused").map((row) => row.qualifiedName);
+      for (const read of ["Parcel.label", "Parcel.weight", "Crate.label", "Pallet.label"]) expect(unused).not.toContain(read);
+      expect(unused).toEqual(expect.arrayContaining(["Parcel.unread", "Beside.label"]));
     });
 
     test("a write and a deletion are no read of the method, and a call stays a call", () => {

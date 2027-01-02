@@ -357,10 +357,13 @@ describe("the order a name is read in", () => {
     expect(found("src/check.cc#total")).toEqual(["src/check.cc#check.total"]);
   });
 
-  test("then both with letter case ignored, the whole name first", () => {
+  test("then the whole name with letter case ignored; an ending in another case is only the first of the nearest names", () => {
     expect(found("sumup")).toEqual(["src/total.cc#SUMUP"]);
-    expect(found("RUN")).toEqual(["src/build.cc#build.run", "src/check.cc#check.run"]);
-    expect(found("STATUS.code")).toEqual(["src/status.h#n.Status.Code"]);
+    const nearest = (name: string) => lookupSymbolNative(graph, LAYER, name).nearest?.map((n) => `${n.path}#${n.qualifiedName}`);
+    for (const [name, nested] of [["RUN", ["src/build.cc#build.run", "src/check.cc#check.run"]], ["STATUS.code", ["src/status.h#n.Status.Code"]]] as const) {
+      expect(found(name)).toEqual([]);
+      expect(nearest(name)?.slice(0, nested.length)).toEqual([...nested]);
+    }
   });
 
   test("a settings key gives way to nested code of its name, and its file reaches it", () => {

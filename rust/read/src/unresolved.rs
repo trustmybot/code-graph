@@ -249,7 +249,7 @@ fn name_condition(
     layer: &str,
     name: &str,
 ) -> rusqlite::Result<(String, Vec<String>)> {
-    let (mut condition, mut values) = written_as(name);
+    let (written, mut values) = written_as(name);
     // A type in a namespace is stored under its full name, and its constructors under the short one.
     let NamedRows {
         rows,
@@ -258,7 +258,7 @@ fn name_condition(
         ..
     } = named_rows(db, layer, name, None)?;
     if matched == Some(NameMatch::OtherCase) && is_written(db, layer, name, UNRESOLVED_REFERENCE)? {
-        return Ok((format!("({condition})"), values));
+        return Ok((format!("({written})"), values));
     }
     let short: BTreeSet<String> = rows
         .into_iter()
@@ -266,10 +266,18 @@ fn name_condition(
         .filter(SymbolRow::is_code)
         .map(|row| row.name)
         .collect();
-    // One list, as a name that many types hold, such as `Meta`, would pass the depth SQLite allows.
-    condition.push_str(" OR e.dst_name IN (SELECT value FROM json_each(?))");
+    // The index `edges_name` serves one list of names, and no OR: this list holds each name either side of
+    // the OR takes. Lists, as a name that many types hold, such as `Meta`, would pass the depth SQLite allows.
+    let member = name.rsplit('.').next().unwrap_or(name);
+    let any: BTreeSet<&str> = short
+        .iter()
+        .map(String::as_str)
+        .chain([name, member])
+        .collect();
+    values.insert(0, serde_json::json!(any).to_string());
     values.push(serde_json::json!(short).to_string());
-    Ok((format!("({condition})"), values))
+    let listed = "e.dst_name IN (SELECT value FROM json_each(?))";
+    Ok((format!("({listed} AND ({written} OR {listed}))"), values))
 }
 
 /// `unresolvedCalls(db, layer, options)`: the layer's unresolved calls grouped by reason or called

@@ -75,6 +75,11 @@ const ARCHITECTURES: [&str; 24] = [
     "wasm",
 ];
 
+/// Whether a file is Go.
+pub fn is_go(path: &str) -> bool {
+    path.ends_with(GO_FILE)
+}
+
 /// Whether an edge is one this module alone answers.
 pub fn is_go_package_edge(edge: &ExtractedEdge) -> bool {
     [GO_PACKAGE, GO_IMPORT].contains(&edge.kind.as_str())
@@ -265,7 +270,7 @@ impl GoPackages {
             if posix::basename(path) == MODULE_FILE {
                 let stated = module_files.get(path).and_then(|text| module_path(text));
                 packages.modules.insert(posix::dirname(path), stated);
-            } else if path.ends_with(GO_FILE)
+            } else if is_go(path)
                 && !is_ignored(path)
                 && !packages.files.contains_key(path)
                 && let Some(folder) = packages.folders.get_mut(&posix::dirname(path))
@@ -297,6 +302,31 @@ impl GoPackages {
             _ => false,
         };
         named.then_some(found.id)
+    }
+
+    /// Whether `x.name`, a read written in `from` that nothing links, may select a method: each read
+    /// of a field may, and so may what is written as a name of an imported package where another
+    /// file of the package declares `x`, which no import of the file may then be named
+    /// ("Declarations and scope").
+    pub fn may_select_method(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        if edge.kind == FIELD_EDGES[0] {
+            return true;
+        }
+        let qualified = edge.kind == VALUE_REFERENCE
+            && matches!(edge.bound.as_deref(), Some(PACKAGE_NAME | PACKAGE_ELEMENT));
+        let Some(qualifier) = edge.hint.as_deref().filter(|_| qualified) else {
+            return false;
+        };
+        let (Some(reader), Some(folder)) = (
+            self.files.get(from),
+            self.folders.get(&posix::dirname(from)),
+        ) else {
+            return false;
+        };
+        let declared = folder.declared.get(qualifier).into_iter().flatten();
+        declared
+            .filter(|d| self.files[&d.path].clause == reader.clause)
+            .any(|d| is_seen(from, &d.path))
     }
 
     /// The field `v.name`, written in `from`, selects where `v` is of the type `holder` ("Selectors"):

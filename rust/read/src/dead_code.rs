@@ -607,32 +607,60 @@ fn reached_through_objects(
     Ok(found)
 }
 
-/// The other half of each accessor of `symbols` that has a getter and a setter: two TypeScript or
-/// JavaScript functions of one name that one class or one function's object literal holds, both
-/// `static` or neither. A read reaches the getter alone, and either half's use is the accessor's.
-fn accessor_pairs(symbols: &[&DeclaredSymbol]) -> HashMap<i64, i64> {
-    let mut halves: HashMap<(i64, &str, &str, bool), [Vec<i64>; 2]> = HashMap::new();
+/// The other parts of each accessor of `symbols` that has one getter and more: the functions of one
+/// name that one class or one function's object literal holds, all `static` or none, each a part by
+/// its signature (`accessor_half`) or, in Python, by its decorator (`property_parts`). A read reaches
+/// the getter alone, and any part's use is the accessor's.
+fn accessor_parts(
+    db: &Connection,
+    layer: &str,
+    symbols: &[&DeclaredSymbol],
+) -> rusqlite::Result<HashMap<i64, Vec<i64>>> {
+    let decorated = property_parts(db, layer)?;
+    // The getters and the other parts of each.
+    let mut accessors: HashMap<(i64, &str, &str, bool), [Vec<i64>; 2]> = HashMap::new();
     for symbol in symbols {
         let row = &symbol.row;
         // A member of a class is a method, one of an object literal a function.
         if row.kind != METHOD_KIND && row.kind != FUNCTION_KIND {
             continue;
         }
-        if let (Some(parent), Some((setter, on_class))) =
-            (symbol.parent_id, accessor_half(&row.signature))
-        {
+        let by_decorator = decorated.get(&row.id).map(|getter| (!getter, false));
+        let part = by_decorator.or_else(|| accessor_half(&row.signature));
+        if let (Some(parent), Some((other, on_class))) = (symbol.parent_id, part) {
             let key = (parent, &*row.kind, &*row.qualified_name, on_class);
-            halves.entry(key).or_default()[usize::from(setter)].push(row.id);
+            accessors.entry(key).or_default()[usize::from(other)].push(row.id);
         }
     }
-    halves
-        .into_values()
-        .filter_map(|halves| match halves.each_ref().map(Vec::as_slice) {
-            [[getter], [setter]] => Some([(*getter, *setter), (*setter, *getter)]),
-            _ => None,
-        })
-        .flatten()
-        .collect()
+    let mut others = HashMap::new();
+    for [getters, rest] in accessors.into_values() {
+        if getters.len() != 1 || rest.is_empty() {
+            continue;
+        }
+        let parts = [getters, rest].concat();
+        for part in &parts {
+            let beside = parts.iter().copied().filter(|id| id != part).collect();
+            others.insert(*part, beside);
+        }
+    }
+    Ok(others)
+}
+
+/// The Python methods that are parts of a property, each with whether it is the getter: one under a
+/// decorator whose name ends in `property`, or under `@total.setter`, `.getter` or `.deleter` with the
+/// method's own name before the dot. The graph stores no mark of a part, so this reads the calls its
+/// class makes on the lines of the method, where a decorator's is.
+fn property_parts(db: &Connection, layer: &str) -> rusqlite::Result<HashMap<i64, bool>> {
+    db.prepare_cached(&format!(
+        "SELECT s.id, max(substr(e.dst_name, -8) = 'property') FROM symbols s
+          JOIN files f ON f.layer = s.layer AND f.path = s.path AND f.lang = 'python'
+          JOIN edges e ON e.src_id = s.parent_id AND e.line BETWEEN s.start_line AND s.end_line
+        WHERE s.layer = ? AND s.kind = '{METHOD_KIND}' AND e.call_state IS NOT NULL
+          AND (substr(e.dst_name, -8) = 'property' OR e.dst_name IN ('setter', 'getter', 'deleter') AND e.hint = s.name)
+        GROUP BY s.id"
+    ))?
+    .query_map([layer], |row| Ok((row.get(0)?, row.get(1)?)))?
+    .collect()
 }
 
 /// Whether a signature is a setter's and not a getter's, and whether it is `static`: its parameters
@@ -1302,7 +1330,8 @@ pub(crate) struct UseRead {
     holder_importers: HashMap<i64, Vec<RefInto>>,
     mays: HashMap<i64, Vec<RefInto>>,
     inherited: Inherited,
-    pairs: HashMap<i64, i64>,
+    /// The other parts of each accessor (`accessor_parts`).
+    parts: HashMap<i64, Vec<i64>>,
     only_re_exporters: HashSet<(i64, String)>,
     pub(crate) re_exported: HashSet<i64>,
     pub(crate) from_outside: HashSet<i64>,
@@ -1370,7 +1399,7 @@ pub(crate) fn read_uses(
     let mays = by_target(not_self(may_edges_into(db, layer, &ids)?));
     let inherited = inherited_callers(db, layer, &symbols, &declared)?;
     let from_outside = called_from_outside(db, &symbols)?;
-    let pairs = accessor_pairs(&symbols);
+    let parts = accessor_parts(db, layer, &symbols)?;
     // Every user is judged in one read; the loops ask for the same verdicts.
     let every_user: Vec<Judged> = [
         &callers,
@@ -1394,7 +1423,7 @@ pub(crate) fn read_uses(
         holder_importers,
         mays,
         inherited,
-        pairs,
+        parts,
         only_re_exporters,
         re_exported,
         from_outside,
@@ -1411,14 +1440,16 @@ impl UseRead {
     fn uses_of<'a>(&'a self, symbol: &'a DeclaredSymbol) -> Uses<'a> {
         let cls = class_of(symbol);
         // Its own references and those of the class it is used with, but none from the symbol
-        // itself; for an accessor's half, the other's too, but none from either.
+        // itself; for an accessor's part, the other parts' too, but none from any of them.
         let id = symbol.row.id;
-        let half = self.pairs.get(&id).copied();
+        let others = self.parts.get(&id).map_or(&[][..], Vec::as_slice);
         let into = |refs| {
             let mut found = refs_of(refs, id, cls);
-            if let Some(half) = half {
-                found.extend(refs_of(refs, half, None));
-                found.retain(|r| r.id != id && r.id != half);
+            for other in others {
+                found.extend(refs_of(refs, *other, None));
+            }
+            if !others.is_empty() {
+                found.retain(|r| r.id != id && !others.contains(&r.id));
             }
             found
         };
@@ -1440,7 +1471,7 @@ impl UseRead {
             })
             .collect();
         let mut mays = into(&self.mays);
-        mays.extend(self.inherited.proven.get(&id).into_iter().flatten());
+        mays.extend(into(&self.inherited.proven));
         Uses {
             symbol,
             calling,

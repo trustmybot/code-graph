@@ -117,7 +117,7 @@ export type ScopeOptions = { objective: string; anchors: string[]; path?: string
 /** What an impact is asked besides the name, as `impact` takes it. */
 export type ImpactOptions = { path?: string; maxDepth?: number; includePossible?: boolean; unreachable?: boolean; limit?: number; offset?: number };
 
-/** What `lookupSymbol` answers: cards, or the calls to an undefined name, or the nearest names. */
+/** What `lookupSymbol` answers: cards, or the calls to an undefined name, or the nearest names, which may also come beside those calls. */
 export type SymbolLookup = ReturnType<typeof lookupSymbol>;
 
 /** What `statsOf` answers for a layer. */
@@ -306,7 +306,8 @@ export function nearestNamesNative(db: GraphArg, layer: string, query: string, a
 /**
  * Cards for every symbol of `layer` named `name` (or the file at that path), at most ten, from graph.db
  * `db` opened read-only: the Rust twin of `lookupSymbol`. The calls to a name no symbol has in full as
- * `callsTo`, and with neither, the nearest names as `nearest`; a graph of another schema throws as statsNative does.
+ * `callsTo`, and with no card the nearest names as `nearest`, beside `callsTo` only when `name` has a file or code
+ * has it but for letter case; a graph of another schema throws as statsNative does.
  */
 export function lookupSymbolNative(db: GraphArg, layer: string, name: string, path?: string): SymbolLookup {
   return loadAddon().lookupSymbol(db, layer, name, path);

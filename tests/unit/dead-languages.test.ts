@@ -192,6 +192,54 @@ const PYTHON: Record<string, string> = {
     "def price(lot): return lot.worth, lot.checked",
     "Lot(); price(None)",
   ),
+  "app/parts.py": lines(
+    "from functools import cached_property",
+    "def own_property(*of): return property",
+    "class Box:",
+    "    @property",
+    "    def read(self): return 1",
+    "    @read.setter",
+    "    def read(self, value): pass",
+    "    @read.deleter",
+    "    def read(self): pass",
+    "    @property",
+    "    def unread(self): return 1",
+    "    @unread.setter",
+    "    def unread(self, value): pass",
+    "    @property",
+    "    def own(self): return 1",
+    "    @own.setter",
+    "    def own(self, value): print(self.own)",
+    "    @own.deleter",
+    "    def own(self): self.own",
+    "    @own_property(1)",
+    "    def called(self): return 1",
+    "    @called.setter",
+    "    def called(self, value): pass",
+    "    @property",
+    "    def spoken(self): return 1",
+    "    def uses(self): return self.read, self.called",
+    "class Below(Box):",
+    "    @property",
+    "    def read(self): return 2",
+    "    @read.setter",
+    "    def read(self, value): Box.read.fset(self, value)",
+    "    @property",
+    "    def unread(self): return 2",
+    "    @unread.setter",
+    "    def unread(self, value): pass",
+    "class Apart:",
+    "    @property",
+    "    def read(self): return 3",
+    "    @read.setter",
+    "    def read(self, value): pass",
+    "class Set(Box):",
+    "    @property",
+    "    def spoken(self): return 2",
+    "    @spoken.setter",
+    "    def spoken(self, value): Box.spoken.fset(self, value)",
+    "Box().uses(); Below(); Apart(); Set()",
+  ),
   "tests/test_lots.py": lines("from app.lots import Lot", "def test_spare(lot): assert lot.spare"),
 };
 
@@ -223,6 +271,21 @@ inBoth("python", PYTHON, { runs: true, required: true, name: "pyrefly" }, (layer
     const uses = (name: string) => deadCode(db(), layer, { limit: 200 }).rows.find((row) => row.category === "unused" && row.qualifiedName === name)?.unresolvedSameName;
     expect([uses("Lot.worth"), uses("Lot.checked"), uses("Lot.spare")]).toEqual([1, 1, 1]);
     expect(uses("Hooks.ignored")).toBe(0);
+  });
+
+  /** The unused rows of `app/parts.py` of each name: a property's parts share theirs. */
+  const unusedParts = (...names: string[]): number[] => names.map((name) => unused(layer).filter((row) => row === name).length);
+
+  test("a use of a property's getter uses its setter and its deleter, an override's too", () => {
+    expect(unusedParts("Box.read", "Below.read", "Box.called")).toEqual([0, 0, 0]);
+  });
+
+  test("a property with no used part keeps each part in the unused list, and one of its name elsewhere uses none", () => {
+    expect(unusedParts("Box.unread", "Below.unread", "Apart.read")).toEqual([2, 2, 2]);
+  });
+
+  test("a part of a property that only its other parts name is unused, where one of them names the base's too", () => {
+    expect(unusedParts("Box.own", "Set.spoken", "Box.spoken")).toEqual([3, 2, 0]);
   });
 
   test("a name only a package's __init__ imports is re-export-only", () => {
@@ -538,9 +601,22 @@ const GO: Record<string, string> = {
     "\t_ = Loose{}",
     "}",
   ),
+  "values.go": lines(
+    "package main",
+    "",
+    "func (Square) Serve() {}",
+    "func (Square) Print() {}",
+    "",
+    "func register(f func()) { f() }",
+    "",
+    "func routes(s Square) {",
+    "\tregister(s.Serve)",
+    "\t_ = Square.Print",
+    "}",
+  ),
 };
 
-inBoth("go", GO, { runs: runs("go", "version"), required: required("CODE_GRAPH_REQUIRE_GO"), name: "go" }, (layer, { unused, listed }) => {
+inBoth("go", GO, { runs: runs("go", "version"), required: required("CODE_GRAPH_REQUIRE_GO"), name: "go" }, (layer, { unused, listed, db }) => {
   test("a method an interface declares is in no list, called or not", () => {
     each(["Shape.Area", "Shape.Unasked"], (name) => expect(listed(layer)).not.toContain(name));
   });
@@ -551,6 +627,13 @@ inBoth("go", GO, { runs: runs("go", "version"), required: required("CODE_GRAPH_R
 
   test("a call through the interface uses the method of a type the checker says satisfies it; by name nothing says so", () => {
     expect(unused(layer).includes("Square.Area")).toBe(layer === NAME);
+  });
+
+  test("a method read as a value has an unresolved use by name, so it is not among the surest unused rows; the checker links it", () => {
+    const uses = (name: string) => deadCode(db(), layer, { limit: 200 }).rows.find((row) => row.category === "unused" && row.qualifiedName === name)?.unresolvedSameName;
+    const read = layer === NAME ? 1 : undefined;
+    expect([uses("Square.Serve"), uses("Square.Print")]).toEqual([read, read]);
+    expect(uses("Square.Extra")).toBe(0);
   });
 });
 
