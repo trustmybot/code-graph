@@ -23,10 +23,16 @@ import { cargoOrExit, runCargo } from "./build-native.ts";
 const PYTHON_TOOL = ["native/python-tools", "pyrefly-tool", "python-scripts", "python-constructions", "python-narrowing", "python-method-reads"];
 const GO_TOOL = ["go-types", "go-helper", "go-may-edges", "go-modules", "go-own-calls", "go-no-module", "go-unresolved-reasons", "go-vendored-modules", "go-field-edges"];
 const JAVA_TOOL = ["java-tool", "java-may-edges", "java-type-uses", "java-cross-file-reads", "java-field-edges"];
-/** The tests whose saved answers hold this repo's own code at a frozen commit: the extractor of each language that code makes calls in changes both. */
-const SAVED_OWN_CODE = ["native/resolve", "native/knowledge-recheck"];
+/**
+ * The tests whose saved answers hold each code language and settings format, stylesheets and markup left
+ * out: native/build's made-up repo has a file of each; native/resolve's cases and this repo's own code
+ * at a frozen commit have one of each but dotenv and INI.
+ */
+const SAVED_EVERY_LANGUAGE = ["native/resolve", "native/build"];
+/** Those, and the one whose saved answers hold the calls of this repo's own code: for the extractor of each language that code makes calls in. */
+const SAVED_OWN_CODE = [...SAVED_EVERY_LANGUAGE, "native/knowledge-recheck"];
 /** The tests whose saved answers hold what the TypeScript extractor finds: each fails when it finds nothing. */
-const SAVED_TYPESCRIPT = [...SAVED_OWN_CODE, "native/build", "native/build-types", "native/typescript", "native/typescript-tools", "native/cli-build-parity", "native/cli-parity", "native/mcp-parity", "native/graph-session", "native/layer-reads", "native/area-edges", "native/audits", "native/duplicates", "native/find", "native/impact", "native/knowledge", "native/knowledge-writes", "native/lookup-symbol", "native/project-map", "native/rest-knowledge", "native/scope", "native/speed", "native/text-audits", "native/text-lookups"];
+const SAVED_TYPESCRIPT = [...SAVED_OWN_CODE, "native/build-types", "native/typescript", "native/typescript-tools", "native/cli-build-parity", "native/cli-parity", "native/mcp-parity", "native/graph-session", "native/layer-reads", "native/area-edges", "native/audits", "native/duplicates", "native/find", "native/impact", "native/knowledge", "native/knowledge-writes", "native/lookup-symbol", "native/project-map", "native/rest-knowledge", "native/scope", "native/speed", "native/text-audits", "native/text-lookups"];
 const TYPESCRIPT_EXTRACTOR = ["typescript/functions", "typescript/calls", "typescript/callee", "typescript/fields", ...SAVED_TYPESCRIPT];
 /** The tests whose saved answers hold EXTRACTOR_VERSION: a new version changes each. */
 const SAVED_VERSION = ["native/build", "native/build-types", "native/cli-parity"];
@@ -73,15 +79,15 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/extract": ["functions", "common-kinds", "link-position", "call-states", "doc-comments"],
   "rust/extract/src/bash": ["bash", "native/code-languages", ...SAVED_OWN_CODE],
-  "rust/extract/src/c": ["constructors", "c", "c-type-uses", "c-family-fields", "c-family-field-edges", "native/c-cpp"],
-  "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp"],
-  "rust/extract/src/cpp": ["constructors", "cpp", "c-type-uses", "c-family-fields", "c-family-field-edges", "native/c-cpp"],
+  "rust/extract/src/c": ["constructors", "c", "c-type-uses", "c-family-fields", "c-family-field-edges", "native/c-cpp", ...SAVED_EVERY_LANGUAGE],
+  "rust/extract/src/c/macro_functions": ["c-macro-functions", "native/c-cpp", ...SAVED_EVERY_LANGUAGE],
+  "rust/extract/src/cpp": ["constructors", "cpp", "c-type-uses", "c-family-fields", "c-family-field-edges", "native/c-cpp", ...SAVED_EVERY_LANGUAGE],
   "rust/extract/src/css": ["stylesheets", "stylesheet-selectors"],
   "rust/extract/src/depth": ["deep-files"],
   "rust/extract/src/go": ["go-type-uses", "go", "go-fields", "go-field-edges", "go-value-reads", "go-package-reads", "native/go-java", "dead-languages", ...SAVED_OWN_CODE],
   "rust/extract/src/html": ["selector-links"],
   "rust/extract/src/java": ["java-type-uses", "local-class-scope", "java", "java-fields", "java-field-edges", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls", "native/go-java", "dead-languages", ...SAVED_OWN_CODE],
-  "rust/extract/src/perl": ["perl", "native/code-languages"],
+  "rust/extract/src/perl": ["perl", "native/code-languages", ...SAVED_EVERY_LANGUAGE],
   "rust/extract/src/python": ["type-only-imports", "python-bindings", "python-possible-bindings", "python-fields", "python-field-edges", "python-method-reads", "python-holder-defaults", "python-nested", "python-overload", "python-spans", "python-type-uses", "native/python", "dead-languages", ...SAVED_OWN_CODE],
   "rust/extract/src/python/flow": ["python-bindings", "python-possible-bindings", "native/python", ...SAVED_OWN_CODE],
   "rust/extract/src/python/passed_sql": ["sql-call-site", "native/python", ...SAVED_OWN_CODE],
@@ -92,9 +98,9 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "rust/extract/src/rust/paths": ["rust-type-uses", "dead-languages", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-scopes", "rust", "native/rust-language", "rust-test-marks", ...SAVED_OWN_CODE],
   "rust/extract/src/rust/reads": ["rust-value-reads", "rust-reads-across-files", "rust-calls-across-files", "rust-included-files", "rust-scopes", "native/rust-language", ...SAVED_OWN_CODE],
   "rust/extract/src/rust/test_marks": ["rust-test-marks", "native/rust-language", ...SAVED_OWN_CODE],
-  "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings"],
-  "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql"],
-  "rust/extract/src/sql/chain": ["deep-files", "sql", "native/sql"],
+  "rust/extract/src/settings": ["settings-keys", "settings-coverage", "settings-reads", "native/settings", ...SAVED_EVERY_LANGUAGE],
+  "rust/extract/src/sql": ["sql", "sql-labels", "sql-shape", "sql-call-site", "native/sql", ...SAVED_EVERY_LANGUAGE],
+  "rust/extract/src/sql/chain": ["deep-files", "sql", "native/sql", ...SAVED_EVERY_LANGUAGE],
   "rust/extract/src/typescript": TYPESCRIPT_EXTRACTOR,
   "rust/extract/src/typescript/field_uses": [...TYPESCRIPT_EXTRACTOR, "typescript/field-edges", "global-variable"],
   "rust/extract/src/typescript/files": [...TYPESCRIPT_EXTRACTOR, "run-scripts", "dynamic-imports", "path-constants"],
@@ -193,6 +199,7 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
   "src/languages/settings": ["settings-keys"],
   "src/languages/sql": ["sql", "sql-shape", "native/sql"],
   "src/languages/typescript": ["typescript/edges", "native/typescript-tools"],
+  "src/languages/typescript/README.md": ["tool-cannot-run"],
   "src/languages/typescript/accesses": ["typescript/field-edges"],
   "src/languages/typescript/failures": COMPILER_FAILURES,
   "src/languages/typescript/missing": ["typescript/missing-dependencies"],

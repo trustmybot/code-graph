@@ -66,18 +66,22 @@ describe("the table", () => {
     expect([...select([file], ROOT).tests.keys()]).toEqual(expect.arrayContaining(names.map(unit)));
   });
 
-  test.each(["bash", "go", "java", "python", "rust", "typescript"])("a change to any file of the %s extractor picks the tests whose saved answers hold this repo's own code", (language) => {
+  test.each([
+    ...["bash", "go", "java", "python", "rust", "typescript"].map((language) => [language, ["native/resolve", "native/build", "native/knowledge-recheck"]] as const),
+    ...["c", "cpp", "perl", "settings", "sql"].map((language) => [language, ["native/resolve", "native/build"]] as const),
+  ])("a change to any file of the %s extractor picks the tests whose saved answers hold what it finds: %j", (language, names) => {
     const folder = `rust/extract/src/${language}`;
     const files = readdirSync(path.join(ROOT, folder), { recursive: true, encoding: "utf8" }).filter((file) => file.endsWith(".rs"));
     expect(files).not.toEqual([]);
     for (const file of files) {
       const changed = `${folder}/${file.split(path.sep).join("/")}`;
-      expect([...select([changed], ROOT).tests.keys()], changed).toEqual(expect.arrayContaining(["native/resolve", "native/knowledge-recheck"].map(unit)));
+      expect([...select([changed], ROOT).tests.keys()], changed).toEqual(expect.arrayContaining(names.map(unit)));
     }
   });
 
   test.each([
     ["docs/USAGE.md", ["cli/diff", "tool-cannot-run"]],
+    ["src/languages/typescript/README.md", ["tool-cannot-run"]],
     // No test reads it: what one read moved to docs/USAGE.md.
     ["README.md", []],
   ])("a change of the page %s alone picks the tests that read it: %j", (page, names) => {

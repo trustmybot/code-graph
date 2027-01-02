@@ -75,7 +75,7 @@ The jobs of `ci.yml`. `test` is the one check the rulesets require:
 A crate or a language folder without a row fails `tests/lint`, so add the row with the folder. So does a test file of `tests/unit` that no row, import, fixture or fixed set reaches: name it in the row of the code it tests, or in the script's `LEFT_OUT` with the reason.
 
 - **Example.** A pull request changes `rust/read/src/near.rs`. It runs `cargo test -p code-graph-read` and `tests/unit/near-names.test.ts`.
-- **Edge case.** Only prose changed. No test is picked, and the link check still runs.
+- **Edge case.** Only prose changed. No test is picked, unless the page has a row because a test reads it, as `docs/USAGE.md` has, and the link check still runs.
 - **Edge case.** A change breaks a test that its own rows, imports and fixtures do not lead to. The pull request passes, and the `test` job of `release.yml` fails, in the run by hand before the rc tag. Fix it on `dev`, and add the test to the row if the change should have reached it.
 - **Edge case.** clippy, the tests on macOS and all the tests on Windows run only in `release.yml`'s run by hand, so what they find shows first there, before the rc tag (section 4).
 
