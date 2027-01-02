@@ -1139,8 +1139,8 @@ mod tests {
             ("use rates::*; stack(1);", "", ""),
             ("fn helper(n: u8) {} helper(1);", "", ""),
             ("log!(1); helper(1);", "", ""),
-            // What the input of a macro calls is a candidate of its file alone.
-            ("dbg!(helper(1));", "", ""),
+            // What the input of a macro calls is what it calls as code.
+            ("dbg!(helper(1));", "", "self::rates helper"),
         ] {
             let want: Vec<&str> = [of_till, of_file]
                 .into_iter()

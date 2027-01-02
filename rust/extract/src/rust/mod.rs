@@ -473,8 +473,46 @@ fn field_text(node: Node<'_>, field: &str, src: &Source16) -> Option<String> {
     node.child_by_field_name(field).map(|c| src.text(c))
 }
 
+/// The macro written as a statement of `block` whose input `at` is in.
+fn statement_around<'t>(block: Node<'t>, at: Node<'t>) -> Option<Node<'t>> {
+    let call = ancestors(at)
+        .take_while(|n| *n != block)
+        .find(|n| n.kind() == MACRO_INVOCATION)?;
+    let statement = call.parent().filter(|n| n.kind() == "expression_statement");
+    let holder = statement.unwrap_or(call).parent();
+    (holder == Some(block)).then_some(call)
+}
+
+/// The scope of `holder`, a module or a block, for a name written at `at`. In the input of a macro
+/// written as a statement it is the scope without that macro: the name is looked up there as if it
+/// stood in the macro's place.
+fn scope_around<'s, 't>(
+    scopes: &'s mut HashMap<usize, Scope<'t>>,
+    macros: &Macros<'t>,
+    holder: Node<'t>,
+    at: Node<'t>,
+    src: &Source16,
+) -> &'s Scope<'t> {
+    let around = (holder.kind() == BLOCK)
+        .then(|| statement_around(holder, at))
+        .flatten();
+    scopes
+        .entry(around.unwrap_or(holder).id())
+        .or_insert_with(|| scope_without(holder, around, src, macros))
+}
+
 /// The items a module body, a file or a block declares, by name.
 fn scope_of<'t>(holder: Node<'t>, src: &Source16, macros: &Macros<'t>) -> Scope<'t> {
+    scope_without(holder, None, src, macros)
+}
+
+/// `scope_of`, but for what the macro `without` may add.
+fn scope_without<'t>(
+    holder: Node<'t>,
+    without: Option<Node<'t>>,
+    src: &Source16,
+    macros: &Macros<'t>,
+) -> Scope<'t> {
     let mut scope = Scope::default();
     for raw in named(holder) {
         // A macro invocation in a block is written as a statement.
@@ -528,7 +566,7 @@ fn scope_of<'t>(holder: Node<'t>, src: &Source16, macros: &Macros<'t>) -> Scope<
                     );
                 }
             }
-            MACRO_INVOCATION => {
+            MACRO_INVOCATION if Some(item) != without => {
                 if holder.kind() == BLOCK {
                     let added = macros.added_by(item, src);
                     scope.open |= added.items;
@@ -1302,12 +1340,10 @@ impl<'a, 't> RustFile<'a, 't> {
                 continue;
             }
             let src = self.src;
-            let scope = self
-                .scopes
-                .entry(n.id())
-                .or_insert_with(|| scope_of(n, src, &self.macros));
+            let scope = scope_around(&mut self.scopes, &self.macros, n, node, src);
             if !scope.named(name, space).is_empty() {
-                return self.scopes[&n.id()].named(name, space);
+                let held = scope_around(&mut self.scopes, &self.macros, n, node, src);
+                return held.named(name, space);
             }
             if (scope.may_hold(name, space) && !past_open) || module {
                 return &[];
@@ -1340,10 +1376,7 @@ impl<'a, 't> RustFile<'a, 't> {
                 continue;
             }
             let src = self.src;
-            let scope = self
-                .scopes
-                .entry(n.id())
-                .or_insert_with(|| scope_of(n, src, &self.macros));
+            let scope = scope_around(&mut self.scopes, &self.macros, n, node, src);
             match (scope.named(name, space), found) {
                 ([], None) if scope.may_hold(name, space) && !past_open => return None,
                 ([], _) => {}

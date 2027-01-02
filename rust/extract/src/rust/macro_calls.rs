@@ -30,9 +30,6 @@ const DECLARING_KEYWORDS: &[&str] = &["fn", "struct"];
 const MACRO_MARK: &str = "!";
 /// The type `Self` names inside an implementation (paths.html#self-1).
 const SELF_TYPE: &str = "Self";
-/// The keywords that are names in an edition of the language (keywords.html), which a macro's input
-/// does not tell.
-const NAMES_OF_AN_EDITION: &[&str] = &["async", "await", "dyn", "gen", "try"];
 /// The first name of a path that starts at the crate's root, and of those that start at the module
 /// it is written in (paths.html#path-qualifiers).
 const CRATE_ROOT: &str = "crate";
@@ -158,15 +155,14 @@ impl Names {
     }
 }
 
-/// Whether a token is a name: a word that is a keyword in no edition, or not in each. The grammar
-/// makes an identifier of a keyword it has no token for, such as `in`.
+/// Whether a token is a name, `Self` included. The grammar makes an identifier of a keyword it has no
+/// token for, such as `in`, which is none.
 fn is_name_token(token: Node<'_>, src: &Source16) -> bool {
     if !keywords::is_name_token(token, src) {
         return false;
     }
     let text = src.text(token);
-    let text = text.as_str();
-    !RUST_KEYWORDS.contains(text) || text == SELF_TYPE || NAMES_OF_AN_EDITION.contains(&text)
+    text == SELF_TYPE || !RUST_KEYWORDS.contains(text.as_str())
 }
 
 /// Reads what an import brings in, from the tokens after its `use` or in a group of it, into
@@ -283,7 +279,8 @@ fn read_tokens<'t>(
             );
             continue;
         }
-        if token.kind() == IMPORT_KEYWORD {
+        // `use<'a>` in a type is no import (types/impl-trait.html#precise-capturing).
+        if token.kind() == IMPORT_KEYWORD && kind_at(i + 1) != Some("<") {
             read_import(&tokens[i + 1..], src, names);
         }
         if !is_name_token(token, src) {
@@ -486,8 +483,17 @@ mod tests {
         ] {
             assert_eq!(through(&format!("println!(\"{{}}\", {call});")), [named]);
         }
-        // After a macro that may declare an item, what the call names as code is not proven either.
+        // A macro before it that may declare an item proves nothing for a call written as code either;
+        // the macro the call is in is none of those.
         assert_eq!(through("other::it!(); dbg!(helper(1));"), ["helper -"]);
+        assert_eq!(
+            through("other::it!(helper(1)); other::it!(crate::a::cut(1));"),
+            ["helper -", "cut crate::a cut"]
+        );
+        assert_eq!(
+            through("{ other::it!(helper(1)); }"),
+            ["helper crate::util helper"]
+        );
     }
 
     #[test]
@@ -520,8 +526,6 @@ mod tests {
         ] {
             assert_eq!(in_function(body), [""; 0], "{body}");
         }
-        // A name in the editions before 2024.
-        assert_eq!(in_function("dbg!(gen(1));"), ["gen -"]);
     }
 
     /// The names a macro's input in `body` reads as values, that the file's scopes prove.

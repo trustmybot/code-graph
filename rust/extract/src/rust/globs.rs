@@ -9,7 +9,7 @@ use super::conditions::{is_conditional, is_placed, is_there_with};
 use super::paths::{OWN_MODULE, PARENT_MODULE, plain, seen_by, used};
 use super::{
     BLOCK, Binding, MOD_ITEM, PRELUDE_TYPES, PRELUDE_VALUES, RustFile, Space, field_text,
-    is_module_scope, scope_of, sole,
+    is_module_scope, scope_around, scope_of, sole,
 };
 use crate::contract::Seen;
 use crate::tree16::{ancestors, end, named, start};
@@ -70,10 +70,7 @@ impl<'t> RustFile<'_, 't> {
             if holder.kind() != BLOCK && !is_module {
                 continue;
             }
-            let scope = self
-                .scopes
-                .entry(holder.id())
-                .or_insert_with(|| scope_of(holder, src, &self.macros));
+            let scope = scope_around(&mut self.scopes, &self.macros, holder, node, src);
             let may_hold = scope.may_hold(name, space);
             if !scope.named(name, space).is_empty() || (may_hold && !is_module) {
                 return None;
