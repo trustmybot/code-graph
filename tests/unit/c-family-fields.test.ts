@@ -265,6 +265,12 @@ int after;
       nodes: ["function zError"],
     },
     {
+      form: "the type after a macro in a prototype is no variable",
+      lang: "c",
+      lines: ["EXPORT", "opts_t*", "opts_create(void);", "EXPORT", "opts_t", "shared;", "int after;"],
+      nodes: ["global_variable after"],
+    },
+    {
       form: "a macro before the type: the name after the type is the function's",
       lang: "c",
       lines: ["EXPORT", "int", "total(int a)", "{ return a; }"],

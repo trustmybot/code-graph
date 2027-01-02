@@ -251,11 +251,11 @@ fn before_body(function: Node<'_>) -> Vec<Blank> {
 
 /// The macros alone among the declarations of a namespace or a class, beside what the parser skipped: a call
 /// with no `;`, `M(NE, !=)`, a word before a declaration's first keyword or an explicit instantiation's type,
-/// and one before the `}`. A declaration there ends with a `;` or a body ([dcl.pre], [class.mem]), and a macro
+/// and the words before the `}`. A declaration there ends with a `;` or a body ([dcl.pre], [class.mem]), and a macro
 /// before a `}` may take it for its own, so that the scope never ends.
 pub(super) fn macros_among_declarations(root: Node<'_>, src: &Source16) -> Vec<Blank> {
-    let skipped = errors_of(root);
-    if skipped.is_empty() {
+    let (skipped, made_up) = errors_of(root);
+    if skipped.is_empty() && made_up.is_empty() {
         return Vec::new();
     }
     let all: Vec<_> = Tokens::outside_directives(&src.units, 0).collect();
@@ -270,6 +270,8 @@ pub(super) fn macros_among_declarations(root: Node<'_>, src: &Source16) -> Vec<B
             .iter()
             .any(|(start, end)| *start < to && from < *end)
     };
+    // `A B }` is a declaration to the parser, `B` of the type `A`, whose `;` it makes up.
+    let is_made_up_in = |from: usize, to: usize| made_up.iter().any(|at| (from..=to).contains(at));
     while let Some((from, _, word)) = all.get(i).copied() {
         if i == head
             && around.iter().all(|(holds, _)| *holds)
@@ -295,15 +297,18 @@ pub(super) fn macros_among_declarations(root: Node<'_>, src: &Source16) -> Vec<B
             let before_another = words_before_keyword(&all, i);
             let last = if before_another.is_some() {
                 before_another
-            } else if is(token(i + 1), "}") && !around.is_empty() {
-                Some(i)
+            } else if !around.is_empty()
+                && let Some(last) = words_before(&all, i, |next| is(next, "}"))
+            {
+                Some(last)
             } else {
                 group_end(&all, i + 1).filter(|close| starts_another(&all, close + 1, class))
             };
             if let Some(last) = last {
                 let to = all[last].1;
                 let beside = all.get(last + 1).map_or(to, |(_, next, _)| *next);
-                if is_beside(from, beside) {
+                let is_last = is(token(last + 1), "}");
+                if is_beside(from, beside) || is_last && is_made_up_in(from, to) {
                     blanks.push((from, to));
                 }
                 i = last;
@@ -332,13 +337,19 @@ fn instantiation_macro(tokens: &[Token<'_>], at: usize) -> Option<Blank> {
 
 /// The last of the words from `at` on, when a keyword that starts a declaration follows them.
 fn words_before_keyword(tokens: &[Token<'_>], at: usize) -> Option<usize> {
+    words_before(tokens, at, |next| {
+        CPP_STARTERS.iter().any(|keyword| is(next, keyword))
+    })
+}
+
+/// The last of the words from `at` on that are no keywords, when `is_end` holds for the token after them.
+fn words_before(tokens: &[Token<'_>], at: usize, is_end: impl Fn(&[u16]) -> bool) -> Option<usize> {
     let words = tokens[at..]
         .iter()
         .take_while(|(_, _, token)| is_word(token) && !is_keyword(token, true))
         .count();
     let (_, _, next) = tokens.get(at + words)?;
-    let starts = CPP_STARTERS.iter().any(|keyword| is(next, keyword));
-    (words > 0 && starts).then(|| at + words - 1)
+    (words > 0 && is_end(next)).then(|| at + words - 1)
 }
 
 /// Whether `word` is an access specifier ([class.access.spec]).
@@ -431,16 +442,20 @@ fn group_end(tokens: &[Token<'_>], open: usize) -> Option<usize> {
     None
 }
 
-/// The spans the parser skipped in the tree of `root`, each outside the others.
-fn errors_of(root: Node<'_>) -> Vec<Blank> {
+/// The spans the parser skipped in the tree of `root`, each outside the others, and the places where it made up
+/// a token.
+fn errors_of(root: Node<'_>) -> (Vec<Blank>, Vec<usize>) {
     let mut out = Vec::new();
+    let mut made_up = Vec::new();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
-        if n.is_error() {
+        if n.is_missing() {
+            made_up.push(start(n));
+        } else if n.is_error() {
             out.push((start(n), end(n)));
         } else if n.has_error() {
             stack.extend(children(n));
         }
     }
-    out
+    (out, made_up)
 }

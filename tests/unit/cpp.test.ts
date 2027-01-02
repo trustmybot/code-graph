@@ -772,6 +772,21 @@ describe("a macro takes no name and no owner from a declaration", () => {
       ],
     },
     {
+      form: "macros alone in a class, which the parser reads as a field, leave the functions after it their owner",
+      lines: ["struct Tty {", "HANDLE_FIELDS", "STREAM_FIELDS", "};", "EXPORT int mode(Tty* tty);", "extern \"C++\" {", "inline int set() { return 1; }", "}"],
+      nodes: [["type", "Tty", "FILE"], ["function", "set", "FILE"]],
+    },
+    {
+      form: "a macro before a class's first field never makes its type a field",
+      lines: ["struct Poll {", "HANDLE_FIELDS", "poll_cb cb;", "int count;", "PRIVATE_FIELDS", "};", "struct Pipe {", "HANDLE_FIELDS", "STREAM_FIELDS", "int ipc;", "PRIVATE_FIELDS", "};"],
+      nodes: [["type", "Poll", "FILE"], ["field", "Poll.count", "Poll"], ["type", "Pipe", "FILE"], ["field", "Pipe.ipc", "Pipe"]],
+    },
+    {
+      form: "a macro's call after a field leaves the field its name",
+      lines: ["class Store {", "Cond done_ GUARDED_BY(mu_);", "int size_;", "};"],
+      nodes: [["type", "Store", "FILE"], ["field", "Store.done_", "Store"], ["field", "Store.size_", "Store"]],
+    },
+    {
       form: "a macro before a constructor with an initializer list is no type of it",
       lines: [
         "namespace lib {", "class Box {", "public:", "NOINLINE Box(Box&& b) noexcept(is_nothrow<A>::value)",

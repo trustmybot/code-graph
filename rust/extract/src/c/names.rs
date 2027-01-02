@@ -10,7 +10,8 @@
 //!   a group in parentheses right after the type is the arguments of a macro that gives it, `M(T) *f()`.
 //! - **A `::` nobody wrote** joins a type to the name after it, `EXPORT ns::T f()` read as `ns::T::f`. A
 //!   function's name is what follows; without parameters, `T m MACRO` and `MACRO T m` look the same: no name.
-//! - **A word skipped after a name alone**, `A b c;`, leaves the same doubt: no name.
+//! - **A word skipped after a name alone**, `A b c;`, leaves the same doubt: no name. So does a
+//!   `;` nobody wrote after it, `FIELDS T` of `FIELDS T m;`, but not before a macro's call, `T m GUARDED(mu);`.
 //! - **A keyword** is no name (C11 6.4.1; [lex.key]).
 use tree_sitter::Node;
 
@@ -87,7 +88,7 @@ pub(super) fn told_by_shape<'t>(
     if !is_whole_before(&siblings[..place], src) {
         return None;
     }
-    let is_cut = is_cut_after(&siblings[place + 1..]) && !declares_more(declarator);
+    let is_cut = is_cut_after(&siblings[place + 1..], src) && !declares_more(declarator);
     walk(declarator).filter(|(_, is_function)| *is_function || !is_cut)
 }
 
@@ -179,16 +180,30 @@ fn declares_more(declarator: Node<'_>) -> bool {
     }
 }
 
-/// Whether the parser skipped a word right after a declarator, or read the rest of `N::*m` as a width.
-fn is_cut_after(after: &[Node<'_>]) -> bool {
+/// Whether the parser skipped a word right after a declarator, ended the declaration there though more of it
+/// follows, or read the rest of `N::*m` as a width.
+fn is_cut_after(after: &[Node<'_>], src: &Source16) -> bool {
     let mut after = after.iter().filter(|s| !COMMENT_TYPES.contains(&s.kind()));
     after.next().is_some_and(|next| {
         next.is_error()
             && children(*next)
                 .first()
                 .is_some_and(|c| WORDS.contains(&c.kind()) || c.kind() == ":")
+            || next.kind() == ";" && next.is_missing() && goes_on(end(*next), src)
             || is_misread_width(*next)
     })
+}
+
+/// Whether the text at `at`, where the parser made up a `;`, goes on with the declaration before it: with its
+/// name, with the `*` of its type, or with the end of the file or of the class, which a macro alone stood before.
+/// A word and a parenthesis may be a macro's call after the name, `T m GUARDED(mu);`.
+fn goes_on(at: usize, src: &Source16) -> bool {
+    let mut tokens = Tokens::outside_directives(&src.units, at).map(|(_, _, token)| token);
+    let Some(first) = tokens.next() else {
+        return true;
+    };
+    let is_mark = ["}", "*", "&"].iter().any(|mark| is(first, mark));
+    is_mark || is_word(first) && !tokens.next().is_some_and(|second| is(second, "("))
 }
 
 /// The declarator or the name right in a declarator.
