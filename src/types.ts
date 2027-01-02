@@ -1567,7 +1567,8 @@ export type CallsTo = {
  * with its own constructors means the type: `constructors` gives the full name that reaches them, and
  * how many have it. When no symbol has the name in its letters as its full or stored short name but the
  * project calls it, the calls to it as `callsTo`, beside the cards of symbols that have it only nested
- * or in another case; when there is neither, the nearest names the layer holds, so a guessed name points at the real one.
+ * or in another case. With no card, the nearest names the layer holds, so a guessed name points at the
+ * real one; beside `callsTo` they come only when `name` has a file or code has it but for letter case.
  */
 export declare function lookupSymbol(db: Database, layer: string, name: string, path?: string): {
   cards: SymbolCard[];
@@ -1585,9 +1586,10 @@ export type NearName = {
 };
 /**
  * Up to five symbols whose names are nearest `query`, from the names the layer holds; files and
- * unnamed functions left out, and with `filter`, symbols whose own areas it does not allow. A name equal
- * but for case comes first, then names that share a prefix with the query or differ by a small
- * edit, the closest first, ties by the shorter name.
+ * unnamed functions left out, and with `filter`, symbols whose own areas it does not allow. Code that has
+ * the whole name comes first, also nested and in any letter case, then names whose last part is equal but
+ * for case, then names that share a prefix with the query or differ by a small edit, the closest first,
+ * ties by the shorter name.
  */
 export declare function nearestNames(db: Database, layer: string, query: string, filter?: AreaFilters | null): NearName[];
 /**

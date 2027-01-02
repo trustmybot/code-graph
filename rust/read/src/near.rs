@@ -1,9 +1,10 @@
 //! The names nearest a lookup that found nothing.
 //! Lengths and edits count UTF-16 code units, as JavaScript counts them.
 use crate::areas::AreaFilter;
-use crate::find::FILE_KIND;
+use crate::find::{self, FILE_KIND, SYMBOL_ROW_COLUMNS, SymbolRow, symbol_row};
 use crate::js_text::{is_js_space, js_trim, locale_compare, utf16_len};
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashSet;
 
 /// How many names are offered: `NEAREST_MAX`.
 const NEAREST_MAX: usize = 5;
@@ -79,29 +80,93 @@ fn utf16_prefix(text: &str, units: usize) -> String {
     String::from_utf16_lossy(&prefix)
 }
 
+/// How a symbol has the name asked, the nearest first: code that has the whole name, in the order a lookup
+/// by name takes it (`find::named_rows`) with a nested ending in another letter case last, then any other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Has {
+    Name,
+    Ending,
+    NameInOtherCase,
+    EndingInOtherCase,
+    Part,
+}
+
+impl Has {
+    fn of(row: &SymbolRow, name: &str) -> Has {
+        if !row.is_code() {
+            return Has::Part;
+        }
+        let (full, asked) = (row.qualified_name.as_bytes(), name.as_bytes());
+        let ends = full.len() > asked.len() && {
+            let (before, end) = full.split_at(full.len() - asked.len());
+            before.ends_with(b".") && end.eq_ignore_ascii_case(asked)
+        };
+        if row.name == name || row.qualified_name == name {
+            Has::Name
+        } else if find::is_named(row, name) {
+            Has::Ending
+        } else if row.name.eq_ignore_ascii_case(name)
+            || row.qualified_name.eq_ignore_ascii_case(name)
+        {
+            Has::NameInOtherCase
+        } else if ends {
+            Has::EndingInOtherCase
+        } else {
+            Has::Part
+        }
+    }
+}
+
+/// The names nearest the one asked, and whether the first is that whole name but for letter case.
+#[derive(Default)]
+pub(crate) struct Nearest {
+    pub(crate) names: Vec<NearName>,
+    pub(crate) same_but_for_case: bool,
+}
+
 /// `nearestNames(db, layer, query, filter)`: up to five symbols whose names are nearest `query`, with
-/// `filter` only those whose own areas it allows; a name
-/// equal but for case first, then names sharing a prefix with it or a small edit away, the closest
-/// first, ties by the shorter name, then by qualified name and path as `localeCompare` orders them.
+/// `filter` only those whose own areas it allows. Code that has the whole name, also nested and in any
+/// letter case, comes first (`Has`). Then a name whose last part is equal but for case, then names sharing
+/// a prefix with it or a small edit away, the closest first, ties by the shorter name, then by qualified
+/// name and path as `localeCompare` orders them.
 pub fn nearest_names(
     db: &Connection,
     layer: &str,
     query: &str,
     filter: Option<&AreaFilter>,
 ) -> rusqlite::Result<Vec<NearName>> {
+    Ok(nearest(db, layer, query, filter)?.names)
+}
+
+/// `nearest_names` with what the first of them is to the name asked.
+pub(crate) fn nearest(
+    db: &Connection,
+    layer: &str,
+    query: &str,
+    filter: Option<&AreaFilter>,
+) -> rusqlite::Result<Nearest> {
     let Some(key) = near_key(db, layer, query)? else {
-        return Ok(Vec::new());
+        return Ok(Nearest::default());
     };
+    let asked = js_trim(query);
     let key_len = utf16_len(&key);
     let prefix = utf16_prefix(&key, NEAR_PREFIX);
-    let rows: Vec<(String, String, String, String)> = db
-        .prepare(
-            "SELECT s.qualified_name, s.name, s.kind, s.path FROM symbols s
+    // Nested code is stored under its full name alone, which shares no prefix with its ending.
+    let (mut rows, own_constructors) =
+        find::without_own_constructors(db, find::code_ending_in(db, layer, asked)?)?;
+    let listed: HashSet<i64> = rows
+        .iter()
+        .chain(&own_constructors)
+        .map(|row| row.id)
+        .collect();
+    let near: Vec<SymbolRow> = db
+        .prepare(&format!(
+            "SELECT {SYMBOL_ROW_COLUMNS} FROM symbols s
               WHERE s.layer = ? AND s.kind <> 'file' AND s.unnamed = 0
                 AND s.name >= ? COLLATE NOCASE AND s.name < ? COLLATE NOCASE
               ORDER BY abs(length(s.name) - ?), s.name
-              LIMIT ?",
-        )?
+              LIMIT ?"
+        ))?
         .query_map(
             params![
                 layer,
@@ -110,42 +175,50 @@ pub fn nearest_names(
                 i64::try_from(key_len).unwrap_or(i64::MAX),
                 NEAR_CANDIDATES_MAX
             ],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            symbol_row,
         )?
         .collect::<rusqlite::Result<_>>()?;
+    rows.extend(near.into_iter().filter(|row| !listed.contains(&row.id)));
     let max_edits = (key_len / 3).max(1);
-    let mut ranked: Vec<(NearName, usize, usize)> = Vec::new();
-    for (qualified_name, name, kind, path) in rows {
+    let mut ranked: Vec<(NearName, Has, usize, usize)> = Vec::new();
+    for row in rows {
         if let Some(filter) = filter
-            && !filter.keeps_symbol(db, layer, &path, &qualified_name)?
+            && !filter.keeps_symbol(db, layer, &row.path, &row.qualified_name)?
         {
             continue;
         }
-        let lower = name.to_lowercase();
+        let has = Has::of(&row, asked);
+        let lower = row.name.to_lowercase();
         let distance = edit_distance(&key, &lower);
         let shares_prefix = lower.starts_with(&key) || key.starts_with(&lower);
-        if distance > max_edits && !shares_prefix {
+        if has == Has::Part && distance > max_edits && !shares_prefix {
             continue;
         }
-        let length = utf16_len(&name);
+        let length = utf16_len(&row.name);
         ranked.push((
             NearName {
-                qualified_name,
-                kind,
-                path,
+                qualified_name: row.qualified_name,
+                kind: row.kind,
+                path: row.path,
             },
-            distance,
+            has,
+            // Code that has the whole name is as near however long the names around it are.
+            if has == Has::Part { distance } else { 0 },
             length,
         ));
     }
     ranked.sort_by(|a, b| {
         a.1.cmp(&b.1)
             .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
             .then_with(|| locale_compare(&a.0.qualified_name, &b.0.qualified_name))
             .then_with(|| locale_compare(&a.0.path, &b.0.path))
     });
     ranked.truncate(NEAREST_MAX);
-    Ok(ranked.into_iter().map(|(near, _, _)| near).collect())
+    Ok(Nearest {
+        same_but_for_case: ranked.first().is_some_and(|near| near.1 != Has::Part),
+        names: ranked.into_iter().map(|(near, ..)| near).collect(),
+    })
 }
 
 /// `text` for a SQL `LIKE ? ESCAPE '\\'` pattern that matches it literally.

@@ -11,7 +11,7 @@ use crate::impact::{self, NotFollowed, RUN_EDGE, TestThrough};
 use crate::js_order::{Either, Null};
 use crate::js_order::{JsRecord, to_js_in_order};
 use crate::js_text::locale_compare;
-use crate::near;
+use crate::near::{self, Nearest};
 use crate::{CallCounts, counts_of};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -1534,7 +1534,7 @@ pub fn symbol_card(
 
 /// Whether an edge `e` is a call that leads to no code of the project, as SQL: a read of a value is no
 /// call, and a run whose script cannot be known names nothing.
-pub(crate) const CALL_TO_NO_CODE: &str = "e.dst_id IS NULL AND e.kind IN ('calls', 'instantiates', 'runs', 'sources') AND e.hint IS NOT '<unknown path>'";
+const CALL_TO_NO_CODE: &str = "e.dst_id IS NULL AND e.kind IN ('calls', 'instantiates', 'runs', 'sources') AND e.hint IS NOT '<unknown path>'";
 
 /// `callsTo`: the calls in the layer to `name` that reach no project symbol, or none when there are
 /// none; `obj.method` also matches a call of `method` with the receiver hint `obj`.
@@ -1624,7 +1624,8 @@ pub(crate) fn module_of(
 /// path), at most ten, with a count of the selectors and settings keys left out and the full names of the
 /// constructors a type stands for. `callsTo` gives the calls of the name that lead to no code when no
 /// symbol has it in its letters as its full or short name, beside the cards of code that has it only
-/// nested or in another case. With neither, the nearest names.
+/// nested or in another case. With no card, the nearest names, but beside the calls of a name asked for
+/// with no file only when code has that name but for letter case.
 pub fn lookup_symbol(
     db: &Connection,
     layer: &str,
@@ -1673,21 +1674,17 @@ pub fn lookup_symbol(
     if outside {
         answer.calls_to = calls_to(db, layer, asked.name)?;
     }
-    if !rows.is_empty() || answer.calls_to.is_some() {
+    if !rows.is_empty() {
         return Ok(answer);
     }
-    let nearest = near::nearest_names(db, layer, asked.name, None)?;
-    if !nearest.is_empty() {
-        answer.nearest = Some(
-            nearest
-                .into_iter()
-                .map(|near| crate::NearName {
-                    qualified_name: near.qualified_name,
-                    kind: near.kind,
-                    path: near.path,
-                })
-                .collect(),
-        );
+    let Nearest {
+        names,
+        same_but_for_case,
+    } = near::nearest(db, layer, asked.name, None)?;
+    // Beside the calls of a name asked for with no file, names that only resemble it are noise.
+    let shown = answer.calls_to.is_none() || asked.file.is_some() || same_but_for_case;
+    if shown && !names.is_empty() {
+        answer.nearest = Some(names);
     }
     Ok(answer)
 }
