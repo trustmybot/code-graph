@@ -57,6 +57,8 @@ const WHOLE_MODULE_RULE: &str = "whole-module";
 /// The rule of a may edge to a definition a Python name may mean, where the module binds the name to
 /// more than one thing and no one of them is proven to hold.
 const SEVERAL_BINDINGS_RULE: &str = "several-bindings";
+/// The rule of a may edge to an override of the property a read on `self` runs.
+const OVERRIDE_RULE: &str = "override";
 /// How an unresolved call with no reason is counted: `REASON_NOT_STATED`.
 const REASON_NOT_STATED: &str = "not-stated";
 
@@ -1111,6 +1113,9 @@ fn apply_layer(
     let mut macro_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each value read of a name with several bindings stored as a may edge, by its source and candidate.
     let mut several_reads: HashSet<(usize, u64)> = HashSet::new();
+    // Each override a read of a property on `self` may run, stored as a may edge, by its source and
+    // the override.
+    let mut override_reads: HashSet<(usize, u64)> = HashSet::new();
     // Each export a read of its module as a whole may use, stored as a may edge, by its source and
     // the export.
     let mut whole_reads: HashSet<(usize, u64)> = HashSet::new();
@@ -1199,18 +1204,18 @@ fn apply_layer(
                 }
             } else if field_kind == FIELD_EDGES[0] {
                 // A read that names no field may give a method as a value, which is a use of it.
+                // No tool's answer links an accessor: the class order alone does, on `self`.
                 let typed: Vec<u64> = access
                     .iter()
                     .flat_map(|a| a.methods.iter().map(|dst| *dst as u64))
+                    .filter(|dst| resolver.is_plain_method(*dst))
                     .collect();
-                let (mut methods, provenance): (Vec<u64>, _) = if typed.is_empty() {
+                let (methods, provenance): (Vec<u64>, _) = if typed.is_empty() {
                     let named = resolver.method_read(file, edge);
                     (named.into_iter().collect(), NAME_BASED)
                 } else {
                     (typed, TYPE_BASED)
                 };
-                // A read of an accessor runs it, and gives no method.
-                methods.retain(|dst| resolver.is_plain_method(*dst));
                 // Like a member read elsewhere, one that may mean a method of the repo is told with its
                 // name alone.
                 if methods.is_empty()
@@ -1229,6 +1234,25 @@ fn apply_layer(
                     )?;
                 }
                 for dst in methods {
+                    let overrides = resolver.property_overrides(file, edge, dst);
+                    for may in overrides.iter().copied() {
+                        if !override_reads.insert((*symbol_index, may)) {
+                            continue;
+                        }
+                        write::write_may_edge(
+                            db,
+                            layer,
+                            &MayEdgeRow {
+                                src_id: ids[*symbol_index],
+                                dst_id: ids[may as usize],
+                                kind: VALUE_REFERENCE.to_string(),
+                                line: Some(i64::from(edge.line)),
+                                pos: edge.pos.map(|p| p as i64),
+                                candidates: overrides.len() as i64,
+                                rule: OVERRIDE_RULE.to_string(),
+                            },
+                        )?;
+                    }
                     if !value_reads.insert((*symbol_index, dst)) {
                         continue;
                     }

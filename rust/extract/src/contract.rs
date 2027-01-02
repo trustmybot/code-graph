@@ -158,7 +158,8 @@ pub struct ExtractedSymbol {
     /// its accessors, and the names its methods bind on `self` or `cls`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<Vec<String>>,
-    /// 1 on the getter of an accessor that has a setter too (`getter`).
+    /// 1 on the getter of an accessor that has a setter too (`getter`). In Python, on the getter a read
+    /// of its name on an object of its class runs, with a setter or without.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
     /// 1 on a TypeScript or JavaScript field of the type itself and not of its objects: a `static`

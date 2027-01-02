@@ -2,7 +2,7 @@
 //! resolved import, an explicit path, a declared receiver type, or the one definition of a script.
 //! A bare name that matches a symbol elsewhere is never proof, so such a reference stays
 //! unresolved rather than risk a wrong edge.
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use code_graph_extract::contract::{
@@ -131,7 +131,8 @@ pub struct Candidate {
     /// an accessor, or a name a method binds on `self` or `cls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data: Option<Vec<String>>,
-    /// 1 on the getter of an accessor that has a setter too.
+    /// 1 on the getter of an accessor that has a setter too; in Python, on the getter a read of its
+    /// name on an object of its class runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub getter: Option<u32>,
     /// 1 on a TypeScript or JavaScript field of the type itself and not of its objects.
@@ -415,6 +416,12 @@ fn reads_no_method(cls: &Candidate, name: &str) -> bool {
     binds(cls, name) || cls.data.iter().flatten().any(|n| n == name)
 }
 
+/// Whether Python rewrites an attribute's name for the class it is written in, as it does `__check`:
+/// no other class has it.
+fn is_mangled(name: &str) -> bool {
+    name.starts_with("__") && !name.ends_with("__")
+}
+
 /// The one item of a list, else None: two that share a name prove neither.
 fn sole<T: Copy>(list: &[T]) -> Option<T> {
     if list.len() == 1 { Some(list[0]) } else { None }
@@ -460,6 +467,8 @@ pub struct Resolver {
     /// Each settings file's keys: the id of each `setting` node by its name.
     settings: HashMap<String, HashMap<String, u64>>,
     packages: RefCell<HashMap<String, bool>>,
+    /// The classes each Python class is a parent of, by the parent's id.
+    python_below: OnceCell<HashMap<u64, Vec<u64>>>,
     config: ImportConfig,
     go: GoPackages,
     exports: HashMap<String, Vec<ExtractedExport>>,
@@ -510,6 +519,7 @@ impl Resolver {
             cycle_steps_max: CYCLE_STEPS_MAX,
             settings: HashMap::new(),
             packages: RefCell::new(HashMap::new()),
+            python_below: OnceCell::new(),
             config,
             rust_modules: ModuleTree::default(),
             go,
@@ -1748,9 +1758,27 @@ impl Resolver {
             .collect()
     }
 
-    /// The method an attribute of a Python object read with no call gives, `self.handler`, on the
-    /// proof a call of it needs: a method that is no accessor, of the first class in the lookup order
-    /// that has the name.
+    /// What a read of `name` on a Python class or its object finds in the class itself: its one plain
+    /// method, or the getter of its property.
+    fn own_read(&self, cls: &Candidate, name: &str) -> Member {
+        let own = self.own_methods(cls, name);
+        let getter = |id: &u64| self.candidate(*id).is_some_and(|c| c.getter == Some(1));
+        if let Some(getter) = own.iter().copied().find(getter) {
+            return Member::Found(getter);
+        }
+        if reads_no_method(cls, name) {
+            return Member::Unproven;
+        }
+        match own[..] {
+            [] => Member::Absent,
+            [one] => Member::Found(one),
+            _ => Member::Unproven,
+        }
+    }
+
+    /// The method or the property's getter an attribute of a Python object read with no call gives,
+    /// `self.handler`, on the proof a call of it needs: the first class in the lookup order that has
+    /// the name decides.
     pub fn method_read(&self, from: &str, edge: &ExtractedEdge) -> Option<u64> {
         if !self.is_python(from)
             || edge.bound.as_deref() == Some("value")
@@ -1759,26 +1787,56 @@ impl Resolver {
             return None;
         }
         let name = edge.dst_name.as_str();
-        let own = |cls: &Candidate| {
-            if reads_no_method(cls, name) {
-                return Member::Unproven;
-            }
-            match self.own_methods(cls, name)[..] {
-                [] => Member::Absent,
-                [one] => Member::Found(one),
-                _ => Member::Unproven,
-            }
-        };
+        let own = |cls: &Candidate| self.own_read(cls, name);
         if let Some(held) = self.receiver(from, edge).ok()? {
             return own(self.held_class(&held)?).id();
         }
         let hint = edge.hint.as_deref()?;
         let cls = self.class_of(from, hint, Some(edge.line)).ok()??;
         match edge.bound.as_deref() {
-            Some("self") => self.inherited(cls, own).id(),
-            None => own(cls).id(),
+            Some("self") if !is_mangled(name) => self.inherited(cls, own).id(),
+            Some("self") | None => own(cls).id(),
             Some(_) => None,
         }
+    }
+
+    /// The overrides a read of the property `getter` on `self` or `cls` may run instead: what each
+    /// class of the repo below the one the read is in, at any depth, defines under the name itself.
+    pub fn property_overrides(&self, from: &str, edge: &ExtractedEdge, getter: u64) -> Vec<u64> {
+        let is_getter = self.candidate(getter).is_some_and(|c| c.getter == Some(1));
+        let on_self = edge.bound.as_deref() == Some("self") && self.is_python(from);
+        if !is_getter || !on_self || is_mangled(&edge.dst_name) {
+            return Vec::new();
+        }
+        let hint = edge.hint.as_deref();
+        let cls = hint.and_then(|hint| self.class_of(from, hint, Some(edge.line)).ok()?);
+        let Some(cls) = cls else {
+            return Vec::new();
+        };
+        let below = self.python_below.get_or_init(|| {
+            let mut below: HashMap<u64, Vec<u64>> = HashMap::new();
+            let classes = self.candidates.iter().filter(|c| c.is_class());
+            for class in classes.filter(|c| self.is_python(&c.path)) {
+                for parent in self.parents_of(class).into_iter().flatten() {
+                    below.entry(parent.id).or_default().push(class.id);
+                }
+            }
+            below
+        });
+        let mut seen = HashSet::from([cls.id]);
+        let mut ahead = vec![cls.id];
+        let mut found = Vec::new();
+        while let Some(id) = ahead.pop() {
+            for &id in below.get(&id).into_iter().flatten() {
+                if seen.insert(id) {
+                    ahead.push(id);
+                    let own = self.candidate(id).map(|c| self.own_read(c, &edge.dst_name));
+                    found.extend(own.and_then(Member::id));
+                }
+            }
+        }
+        found.sort_unstable();
+        found
     }
 
     /// Whether an attribute read with no call may be of a method or a property of the repo's Python
