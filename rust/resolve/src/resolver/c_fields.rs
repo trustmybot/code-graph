@@ -4,6 +4,7 @@
 //! those around that one ([basic.lookup.unqual]). What one step does not prove, the access does not.
 use super::c_types::{CTypes, Found, LOOKUP_DEPTH, Place, View, around};
 use super::*;
+use code_graph_extract::c::type_uses::last_of;
 use code_graph_extract::contract::{
     CAccess, CMember, CName, CNameIs, CObject, CStep, CTyped, HeaderFacts,
 };
@@ -135,7 +136,7 @@ impl CTypes {
 
     /// The class whose scope `scope` is.
     fn class_in(&self, view: &View, scope: &str) -> Option<(usize, String)> {
-        let own = scope.rsplit("::").next().filter(|own| !own.is_empty())?;
+        let own = Some(last_of(scope)).filter(|own| !own.is_empty())?;
         let seen = self.seen(view, around(scope), own);
         match self.settle(view, around(scope), own, &seen, LOOKUP_DEPTH) {
             Found::Type(id, inner) if inner == scope => Some((id, inner)),
@@ -149,7 +150,7 @@ impl CTypes {
     fn bare<'a>(&'a self, view: &View, scope: &str, name: &str, until: Option<&str>) -> Holds<'a> {
         let mut at = scope;
         while !at.is_empty() {
-            let own = at.rsplit("::").next().unwrap_or(at);
+            let own = last_of(at);
             let seen = self.seen(view, around(at), own);
             if seen.iter().any(|p| *self.is_of(*p) == CNameIs::Namespace) {
                 return Holds::Absent;
@@ -211,10 +212,7 @@ impl CTypes {
             _ => return Holds::Unproven,
         }
         // A class's own name is a name in it ([class.pre] p2), as its types' are.
-        if may_have_any
-            || scope.rsplit("::").next() == Some(name)
-            || !self.seen(view, scope, name).is_empty()
-        {
+        if may_have_any || last_of(scope) == name || !self.seen(view, scope, name).is_empty() {
             return Holds::Unproven;
         }
         let Some(&place) = self.members.classes.get(&id) else {

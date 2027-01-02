@@ -108,6 +108,41 @@ const FILES: Record<string, string> = {
     "}  // namespace yard", //                      16
     "class Plot { };", //                           17
   ),
+  // A scope with `::`, `>` and parentheses in its arguments, and templates with specialisations.
+  "bin/bin.h": lines(
+    "#pragma once", //                                                     1
+    "#include <functional>", //                                            2
+    "namespace bin {", //                                                  3
+    "struct Less { };", //                                                 4
+    "struct Tag { };", //                                                  5
+    "template <class K, class C> struct Adapter;", //                      6
+    "template <> struct Adapter<std::less<std::string>, Less> {", //       7
+    "  struct Inner { Less* first; };", //                                 8
+    "  Less* less(Inner* i);", //                                          9
+    "};", //                                                               10
+    "template <bool B> struct Flag { };", //                               11
+    "template <> struct Flag<(sizeof(std::less<int>) > 1)> { Tag* t; };", // 12
+    "template <class T> struct Bin { Tag* tag; };", //                     13
+    "template <class T> struct Bin<T*> { Less* less; Bin* same; Bin<T>* plain; };", // 14
+    "template <> struct Bin<std::less<int>> : Bin<int> { };", //           15
+    "namespace deep { template <class T> struct Box { Tag* tag; }; }", //  16
+    "template <> struct deep::Box<std::less<int>> { Less* less; };", //    17
+    "#ifdef BIN_WIDE", //                                                  18
+    "struct Any { int a; };", //                                           19
+    "#else", //                                                            20
+    "struct Any { char a; };", //                                          21
+    "#endif", //                                                           22
+    "class Node : public unknown::Base { Node* next; Less* less; };", //   23
+    "}", //                                                                24
+  ),
+  "bin/uses.cc": lines(
+    '#include "bin.h"',
+    "namespace bin {",
+    "int generic(Bin<int>* b) { return b != nullptr; }",
+    "int boxed(deep::Box<int>* b) { return b != nullptr; }",
+    "int either(Any* a) { return a != nullptr; }",
+    "}",
+  ),
   "yard/shed.h": lines("#pragma once", "namespace yard {", "class Shed { };", "}"),
   "yard/uses.cc": lines(
     '#include "plot.h"',
@@ -199,9 +234,35 @@ describeTypeUses("C and C++", FILES, { runs: HAS_CLANGD, required: false, name: 
     );
   });
 
+  /** The `uses_type` edges of a file, each end with its line. */
+  const placed = (file: string): string[] => {
+    const query = "SELECT s.qualified_name || '@' || s.start_line || ' -> ' || d.qualified_name || '@' || d.start_line AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.kind = 'uses_type' AND s.path = ? ORDER BY edge";
+    return (db().query(query).all(layer, file) as { edge: string }[]).map((row) => row.edge);
+  };
+
+  test("in C++ a type in a scope with `::` in its template arguments is found in the scopes around it", () => {
+    const edges = placed("bin/bin.h");
+    expect(edges).toContain("bin.Adapter.Inner@8 -> bin.Less@4");
+    expect(edges).toContain("bin.Adapter@7 -> bin.Adapter.Inner@8");
+    expect(edges).toContain("bin.Adapter@7 -> bin.Less@4");
+    expect(edges).toContain("bin.Flag@12 -> bin.Tag@5");
+  });
+
+  test("in C++ a class template's name is the template, and in a specialisation alone the specialisation", () => {
+    expect(placed("bin/uses.cc")).toEqual(["bin.boxed@4 -> bin.deep.Box@16", "bin.generic@3 -> bin.Bin@13"]);
+    const edges = placed("bin/bin.h");
+    expect(edges.filter((edge) => edge.startsWith("bin.Bin@14"))).toEqual(["bin.Bin@14 -> bin.Bin@13", "bin.Bin@14 -> bin.Bin@14", "bin.Bin@14 -> bin.Less@4"]);
+    expect(edges.filter((edge) => edge.startsWith("bin.Bin@15"))).toEqual(["bin.Bin@15 -> bin.Bin@13"]);
+    expect(edges).toContain("bin.deep.Box@17 -> bin.Less@4");
+  });
+
+  test("in C++ a class with a base not known has its own name, and no other of the scopes around it", () => {
+    expect(placed("bin/bin.h").filter((edge) => edge.startsWith("bin.Node"))).toEqual(["bin.Node@23 -> bin.Node@23"]);
+  });
+
   test("in C++ a class's base is a use its clause marks, and a base's member class is seen in the class", () => {
-    const heritage = "SELECT s.qualified_name || ' -> ' || d.path || '#' || d.qualified_name AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.hint = '<heritage>'";
-    expect((db().query(heritage).all(layer) as { edge: string }[]).map((row) => row.edge)).toEqual(["yard.Field -> yard/plot.h#yard.Plot"]);
+    const heritage = "SELECT s.qualified_name || ' -> ' || d.path || '#' || d.qualified_name AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id WHERE e.layer = ? AND e.hint = '<heritage>' ORDER BY edge";
+    expect((db().query(heritage).all(layer) as { edge: string }[]).map((row) => row.edge)).toEqual(["bin.Bin -> bin/bin.h#bin.Bin", "yard.Field -> yard/plot.h#yard.Plot"]);
     expect(from("yard/plot.h")).toContain("yard.Field -> yard/plot.h#yard.Plot.Row");
   });
 

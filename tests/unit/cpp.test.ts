@@ -586,6 +586,36 @@ describe("a constructor that runs another of its class", () => {
   });
 });
 
+const JAR = lines(
+  "namespace larder {", //                             1
+  "struct Jar { int size; };", //                      2
+  "template <typename T> struct Lid { T* of; };", //   3
+  "struct Tin { int size; };", //                      4
+  "int Tin();", //                                     5
+  "enum Salt { FINE };", //                            6
+  "Jar Empty() { return Jar(); }", //                  7
+  "int Others() {", //                                 8
+  "  Lid();", //                                       9
+  "  Tin();", //                                       10
+  "  Salt();", //                                      11
+  "  return Late();", //                               12
+  "}", //                                              13
+  "struct Late { };", //                               14
+  "}", //                                              15
+);
+
+test("outside a class, `T()` resolves to the class `T` the namespace has before the call; a template, a name a function has too, an enumeration and a later class do not ([expr.type.conv])", async () => {
+  const db = await built({ "larder/jar.cc": JAR });
+  try {
+    expect(calls(db, "a").map(({ line, call_state, dst }) => ({ line, call_state, dst }))).toEqual([
+      { line: 7, call_state: "resolved", dst: "larder/jar.cc:larder.Jar" },
+      ...[9, 10, 11, 12].map((line) => ({ line, call_state: "unresolved", dst: null })),
+    ]);
+  } finally {
+    db.close();
+  }
+});
+
 // A lambda bound to a global variable is the function of that name, as in every language: the
 // variable `Steep` holds the closure and nothing else, so its lines are the function's. A lambda
 // elsewhere stays an unnamed function.

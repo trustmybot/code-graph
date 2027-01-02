@@ -33,7 +33,7 @@ The code graph's rules for C++ files. They are read through tree-sitter's C++ gr
 - Every call is resolved or unresolved. No call is resolved by its name alone, only by these rules:
   - In a member function, `f(…)` or `this->f(…)` resolves to the class's member `f` when the class declares one member function of that name, no other member of that name and no using-declaration of it ([class.member.lookup], [basic.lookup.unqual]). The target is the member's node in the class, or its one definition outside it.
   - In a member function, a construction by the class's own name or by a member class's name resolves to that class ([class.pre] p2, the injected class name), as the page's "A construction resolves to the class" says.
-  - Outside a class, `f()` with no arguments, which has no argument-dependent lookup ([basic.lookup.argdep]), resolves when the file declares `f` in the call's namespace before the call and defines one `f` there, with nothing else of that name, compiled wherever the call is.
+  - Outside a class, `f()` with no arguments, which has no argument-dependent lookup ([basic.lookup.argdep]), resolves when the file declares `f` in the call's namespace before the call and defines one `f` there, with nothing else of that name, compiled wherever the call is. `T()` resolves to the class `T` by the same rule, when `T` is no template and has a body there before the call.
   - A name a block declares or a `#define` defines is unresolved, and so is a call written in the arguments of a macro the file defines.
   - Every other call is unresolved: an overload, a call through a value, a call with arguments outside a class, a function another file defines. Type-based resolution, clangd with the project's compile database, gives these ([../c/README.md](../c/README.md#type-based-resolution-clangd)). A using-declaration names what it brings in, so a call through `using std::abs;` goes to `abs`.
 
@@ -42,9 +42,11 @@ The code graph's rules for C++ files. They are read through tree-sitter's C++ gr
 A class, structure, union, enumeration, typedef or alias named in a type position gives a `uses_type` edge, by the rules of [C](../c/README.md#uses-of-a-type) and these of C++:
 
 - A name is looked up in the class and the namespaces around it, innermost first, and the first that has it decides ([basic.lookup.unqual]): in `namespace yard`, `Plot` is `yard::Plot`, even with a `::Plot` declared too. A member function defined outside its class looks in the class ([basic.scope.class]).
-- A class's bases are looked in after the class itself, and what a `using namespace` or an inline namespace names after the namespace itself. With a base that is no proven class of the repo, a name the class lacks makes no edge, since the base may have it.
+- A class's bases are looked in after the class itself, and what a `using namespace` or an inline namespace names after the namespace itself. With a base that is no proven class of the repo, a name the class lacks makes no edge, since the base may have it; the class's own name is in the class itself ([class.pre] p2), whatever its bases are.
 - `using Ground = Plot;` is followed to `Plot`. An alias template and an alias of a type made from others, `std::vector<Plot>`, make no edge to what they name; the arguments written in the alias are uses of their own.
 - A template's parameter hides the name in the whole template.
+- A class template and each of its specializations are types of their own. `Keg<int>` is a use of the template `Keg`, never of a specialization, even when one matches; a template only declared, `template <class T> struct Keg;`, has no node, so a use of it makes no edge. In the body of `struct Keg<T*>` the name `Keg` alone is that specialization and `Keg<T>` the template ([temp.local] p1); `Keg` alone as another template's argument may be either, and makes no edge.
+- A name two declarations may give makes no edge: a type two branches of an `#if` define, a class `Any` in each, or an alias in one and a class in the other. So does a name written in the body of such a class and found outside it.
 - A base clause makes an edge of its own mark, a heritage clause's.
 - A construction, `new T`, `T(x)` or `T x;`, is a call and gets no second edge.
 

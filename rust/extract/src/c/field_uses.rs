@@ -18,7 +18,7 @@ use super::parse::kind_of;
 use super::type_uses::{
     ANY_NAME, Locals, Reader, classes_with_arguments, conditions, in_macro_head,
     is_template_parameter, known_name, locals_of, name_of, names_enumerators, parameter_names,
-    scope_at, template_heads,
+    scope_at, split_scope, template_heads,
 };
 use crate::collector::Collector;
 use crate::contract::{
@@ -719,7 +719,7 @@ impl<'t> Reader<'t, '_> {
             if at.is_empty() {
                 return None;
             }
-            at = at.rsplit_once("::").map_or("", |(outer, _)| outer);
+            at = split_scope(at).0;
         };
         let of = |v: &Variable<'t>| self.declared_type(v.declaration, v.declarator);
         let (ty, pointers) = of(nearest[0])?;

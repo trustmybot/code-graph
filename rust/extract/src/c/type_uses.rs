@@ -312,10 +312,63 @@ fn is_guard(group: Node<'_>, src: &Source16) -> bool {
 /// The parts a namespace or a class adds to the scope of what is in its body. A specialization of a
 /// template is a scope of its own, by its whole name.
 fn scope_parts(name: Node<'_>, src: &Source16) -> Vec<String> {
-    if name.kind() == "template_type" {
-        return vec![src.text(name).split_whitespace().collect()];
+    let (mut parts, _) = parts_of(name, src);
+    let own = own_name(name);
+    if own.kind() == "template_type" {
+        parts.pop();
+        parts.push(src.text(own).split_whitespace().collect());
     }
-    parts_of(name, src).0
+    parts
+}
+
+/// The last name of `name`, with its arguments: `K<T>` of `a::K<T>`.
+fn own_name(name: Node<'_>) -> Node<'_> {
+    let mut at = name;
+    while at.kind() == "qualified_identifier"
+        && let Some(inner) = at.child_by_field_name("name")
+    {
+        at = inner;
+    }
+    at
+}
+
+/// What the name of a template alone is in the body of a class it names.
+enum OwnName {
+    /// The specialization around it, by its node.
+    Specialization(usize),
+    /// An argument of another template, which may take a type or a template there.
+    Unknown,
+}
+
+/// What `at`, a type's name with no arguments, is when the innermost class of its name around it is a
+/// specialization: that one, not the template ([temp.local] p1).
+fn own_specialization(at: Node<'_>, src: &Source16) -> Option<OwnName> {
+    let own = src.text(at);
+    let mut child = at;
+    for class in ancestors(at) {
+        let name = (TYPE_SPECIFIERS.contains(&class.kind())
+            && class.child_by_field_name("body") == Some(child))
+        .then(|| class.child_by_field_name("name"))
+        .flatten();
+        child = class;
+        let Some(name) = name.filter(|n| last_part(*n, src) == own) else {
+            continue;
+        };
+        if own_name(name).kind() != "template_type" {
+            return None;
+        }
+        let is_argument = at.parent().is_some_and(|p| {
+            p.kind() == "type_descriptor"
+                && p.child_by_field_name("declarator").is_none()
+                && kind_of(p.parent()) == "template_argument_list"
+        });
+        return Some(if is_argument {
+            OwnName::Unknown
+        } else {
+            OwnName::Specialization(class.id())
+        });
+    }
+    None
 }
 
 /// `scope` with `parts` inside it.
@@ -323,6 +376,41 @@ fn inside(scope: &str, parts: &[String]) -> String {
     let around = (!scope.is_empty()).then(|| scope.to_string());
     let all: Vec<String> = around.into_iter().chain(parts.iter().cloned()).collect();
     all.join("::")
+}
+
+/// The scope around `scope`, '' for the outermost, and the last name of `scope`. A `::` in the arguments of a
+/// specialization, `a::K<std::less<T>>`, is none between two scopes.
+pub fn split_scope(scope: &str) -> (&str, &str) {
+    let bytes = scope.as_bytes();
+    let (mut angles, mut brackets) = (0usize, 0usize);
+    let mut cut = None;
+    let mut at = 0;
+    while at < bytes.len() {
+        match (bytes[at], bytes.get(at + 1)) {
+            (b'(' | b'[' | b'{', _) => brackets += 1,
+            (b')' | b']' | b'}', _) => brackets = brackets.saturating_sub(1),
+            // In brackets a `<` or a `>` may compare ([temp.names] p4).
+            _ if brackets > 0 => {}
+            // No list of arguments opens or closes with an operator of two characters.
+            (b'<', Some(b'<' | b'=')) | (b'-', Some(b'>')) => at += 1,
+            (b'<', _) => angles += 1,
+            (b'>', _) => angles = angles.saturating_sub(1),
+            (b':', Some(b':')) => {
+                if angles == 0 {
+                    cut = Some(at);
+                }
+                at += 1;
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    cut.map_or(("", scope), |cut| (&scope[..cut], &scope[cut + 2..]))
+}
+
+/// The last name of `scope`, a specialization's with its arguments.
+pub fn last_of(scope: &str) -> &str {
+    split_scope(scope).1
 }
 
 /// The function's name a function definition writes, itself or in the declarators around it.
@@ -781,6 +869,16 @@ impl<'t> Reader<'t, '_> {
                 }
                 InBlock::Free => {}
             }
+            if !tag && whole_name(at) == at {
+                match own_specialization(at, self.src) {
+                    Some(OwnName::Specialization(class)) => {
+                        edge.target = Some(*self.rows.get(&class)?);
+                        return Some((edge, is_heritage));
+                    }
+                    Some(OwnName::Unknown) => return None,
+                    None => {}
+                }
+            }
         }
         edge.c = Some(Box::new(CUse {
             name,
@@ -1111,4 +1209,26 @@ pub fn by_language(when: &str, cpp: bool) -> Option<bool> {
         None => (false, when.strip_prefix("defined ")?),
     };
     (name == CPLUSPLUS).then_some(cpp != is_not)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::split_scope;
+
+    #[test]
+    fn a_scope_is_split_outside_its_arguments() {
+        for (scope, outer, own) in [
+            ("", "", ""),
+            ("a", "", "a"),
+            ("a::b::C", "a::b", "C"),
+            ("a::K<std::less<T>>", "a", "K<std::less<T>>"),
+            ("K<std::less<T>,::U>::In", "K<std::less<T>,::U>", "In"),
+            ("a::K<(n>1),b::C>", "a", "K<(n>1),b::C>"),
+            ("a::K<1<<2,b::C>", "a", "K<1<<2,b::C>"),
+            ("a::K<decltype(p->x::y)>::I", "a::K<decltype(p->x::y)>", "I"),
+            ("a::K<R(b::C...)>", "a", "K<R(b::C...)>"),
+        ] {
+            assert_eq!(split_scope(scope), (outer, own), "{scope}");
+        }
+    }
 }

@@ -836,7 +836,13 @@ impl<'t> Family<'t, '_> {
         if let Some(cls) = ctx.cls {
             self.class_infos[cls].others.insert(own_last.clone());
         } else if !ctx.local && self.cpp {
-            self.add_entry(&ctx.ns, &own_last, Self::other_entry(node));
+            let is_class = node.kind() != "enum_specifier";
+            let entry = NsEntry {
+                symbol: is_class.then_some(symbol),
+                template: kind_of(node.parent()) == "template_declaration",
+                ..Self::other_entry(node)
+            };
+            self.add_entry(&ctx.ns, &own_last, entry);
         }
         let inner = Ctx {
             container: symbol,
@@ -1827,9 +1833,26 @@ impl<'t> Family<'t, '_> {
             if !entries.iter().any(|e| start(e.node) < start(call)) {
                 return None;
             }
-            return self.one_definition(entries, call);
+            return self
+                .one_definition(entries, call)
+                .or_else(|| self.one_class(entries, call));
         }
         None
+    }
+
+    /// The class of the file `T()` makes an object of ([expr.type.conv]): the one declaration of its name in the
+    /// namespace, compiled whenever the call is.
+    fn one_class(&self, entries: &[NsEntry<'t>], call: Node<'t>) -> Option<usize> {
+        match entries {
+            [one]
+                if one.kind == EntryKind::Other
+                    && !one.template
+                    && compiled_with(one.node, call, self.kept) =>
+            {
+                one.symbol
+            }
+            _ => None,
+        }
     }
 
     /// The one member class of `cls` named `text`, compiled whenever the call is.

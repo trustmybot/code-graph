@@ -6,7 +6,7 @@
 //! condition gives a name only where the use is under that condition too.
 use super::c_fields::CMembers;
 use super::*;
-use code_graph_extract::c::type_uses::by_language;
+use code_graph_extract::c::type_uses::{by_language, last_of, split_scope};
 use code_graph_extract::contract::{CInclude, CName, CNameIs, CUse, HeaderFacts};
 use std::rc::Rc;
 
@@ -178,7 +178,7 @@ fn inside(scope: &str, name: &str) -> String {
 
 /// The scope around `scope`, '' for the outermost.
 pub(super) fn around(scope: &str) -> &str {
-    scope.rsplit_once("::").map_or("", |(outer, _)| outer)
+    split_scope(scope).0
 }
 
 impl CTypes {
@@ -368,7 +368,7 @@ impl CTypes {
 
     /// Whether `scope` is a namespace, or the one class of its name.
     fn is_scope(&self, view: &View, scope: &str) -> bool {
-        let name = scope.rsplit("::").next().unwrap_or(scope);
+        let name = last_of(scope);
         let seen = self.seen(view, around(scope), name);
         seen.iter().any(|p| *self.is_of(*p) == CNameIs::Namespace) || self.class_at(&seen).is_some()
     }
@@ -405,8 +405,22 @@ impl CTypes {
         if !seen.is_empty() {
             return self.settle(view, scope, name, &seen, depth);
         }
-        let own = scope.rsplit("::").next().unwrap_or(scope);
+        let own = last_of(scope);
         let class = self.seen(view, around(scope), own);
+        // A class's own name is a name in it, and comes before those of its bases ([class.pre] p2;
+        // [class.member.lookup]). In a specialization the template's name, with arguments, is the template
+        // ([temp.local] p1), which the scope around has; the extractor settles the name alone.
+        if self.class_at(&class).is_some() {
+            if own == name {
+                return self.settle(view, around(scope), own, &class, depth);
+            }
+            if own
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('<'))
+            {
+                return Found::Absent;
+            }
+        }
         let bases = self.class_at(&class).unwrap_or_default();
         let mut found = Found::Absent;
         for base in bases {
@@ -417,7 +431,7 @@ impl CTypes {
                 return Found::Unproven;
             };
             // A class's own name is a name in it ([class.pre] p2).
-            let given = if inner.rsplit("::").next() == Some(name) {
+            let given = if last_of(&inner) == name {
                 Found::Type(id, inner)
             } else {
                 self.in_scope(view, &inner, name, tag, depth)
