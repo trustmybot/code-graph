@@ -137,7 +137,7 @@
   "flask: rows of files": {"rows":235,"sha256":"40cf283be5b09452844a04aaec62522dc019890f243267a42653d9e13569d478"},
   "flask: rows of files_fts": {"rows":235,"sha256":"46af0127723fb62a82874cf6c0c3b63c9551f959e38d28144371db18b8db53a1"},
   "flask: rows of layers": {"rows":1,"sha256":"b7b5a30f9335930134f19ece777f0a566b2dbbce20a7864ed92c0e9343718ef0"},
-  "flask: rows of may_edges": {"rows":8,"sha256":"f060207898679cd591657bfe0c806c075aae1dfc55ca51a2760e0d5c4f97f678"},
+  "flask: rows of may_edges": {"rows":29,"sha256":"baf1a46c175ab5060598413b6e7409b6133ea0fb718359ee968b9e30402d4836"},
   "flask: rows of misses": {"rows":0,"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"},
   "flask: rows of parsed": {"rows":123,"sha256":"dc3d27e2259014fd1ee152f180b3be18c529566390ab2e4eafeb64a861234d68"},
   "flask: rows of shape_columns": {"rows":8,"sha256":"72cb44f576449e87524164860cbf14d65852611fb283d84fccc2c7f2c814e9a3"},
