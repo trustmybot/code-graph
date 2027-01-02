@@ -28,6 +28,7 @@ use code_graph_extract::{STYLED_MARKUP, STYLESHEETS, TOO_DEEP, on_deep_stack};
 use code_graph_linguist::{GitAttributes, HEURISTICS_CONSIDER, linguist, utf16_prefix};
 use code_graph_read::js_text::locale_compare;
 use code_graph_read::{CallCounts, EXTRACTOR_VERSION, GraphError, calls_of};
+use code_graph_resolve::go_packages::is_go;
 use code_graph_resolve::{
     CallState, Candidate, FIELD_EDGES, How, ImportConfig, NAME_ONLY_EDGES, Paths, Pending,
     RE_EXPORTED_IMPORT, ResolvedTarget, Resolver, VALUE_REFERENCE, call_state, has_paths_to_settle,
@@ -1123,6 +1124,12 @@ fn apply_layer(
     let mut type_uses: HashSet<(usize, u64)> = HashSet::new();
     // Each member read as a value on no proof, by its source and name.
     let mut unproven_reads: HashSet<(usize, &str)> = HashSet::new();
+    // Where Go's type checker ran, its links are the whole answer: a read it leaves is mostly of a
+    // field, and it does not say which are not.
+    let go_checked = by_tool.answered.contains("go");
+    let may_read_method = |file: &str, edge: &ExtractedEdge| {
+        !(go_checked && is_go(file)) && resolver.may_read_method(file, edge)
+    };
     for (index, (file, symbol_index, edge)) in pending.iter().enumerate() {
         if feeds_selector_links(edge) || !is_sql(file, edge.passed.as_deref()) {
             continue;
@@ -1220,7 +1227,7 @@ fn apply_layer(
                 // name alone.
                 if methods.is_empty()
                     && !access.is_some_and(|a| a.outside)
-                    && resolver.may_read_method(file, edge)
+                    && may_read_method(file, edge)
                     && unproven_reads.insert((*symbol_index, &pending[index].2.dst_name))
                 {
                     written += 1;
@@ -1459,6 +1466,12 @@ fn apply_layer(
                 // That the method is some trait's is known, so it is told apart from one of none; and a
                 // process whose arguments are not known may run a script, which `tests_for` tells.
                 write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
+            } else if may_read_method(file, edge) {
+                // A method of a type or a variable another file declares, told with its name alone.
+                if unproven_reads.insert((*symbol_index, &pending[index].2.dst_name)) {
+                    written += 1;
+                    write::write_edge(db, layer, &edge_row(*symbol_index, edge))?;
+                }
             } else {
                 let may = resolver.possible(file, edge);
                 for dst in may.iter().copied() {

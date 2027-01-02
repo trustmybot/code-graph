@@ -150,11 +150,11 @@ export const COVERS: Readonly<Record<string, readonly string[]>> = {
 
   "rust/resolve": RESOLVE,
   "rust/resolve/src/follow": [...RESOLVE, "type-uses", "path-constants"],
-  "rust/resolve/src/go_packages": ["go-package-reads", "go-type-uses"],
+  "rust/resolve/src/go_packages": ["go-package-reads", "go-type-uses", "go-value-reads", "dead-languages"],
   "rust/resolve/src/import_config": [...RESOLVE, "typescript/missed-uses"],
   "rust/resolve/src/json": [...RESOLVE, "deep-files"],
   "rust/resolve/src/paths": ["path-constants", "run-scripts", "dynamic-imports"],
-  "rust/resolve/src/resolver": [...RESOLVE, "python-method-reads", "typescript/field-edges", "typescript/namespace-reexports", "type-uses", "rust-type-uses", "rust-type-sources", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages", "rust-field-edges"],
+  "rust/resolve/src/resolver": [...RESOLVE, "python-method-reads", "go-value-reads", "typescript/field-edges", "typescript/namespace-reexports", "type-uses", "rust-type-uses", "rust-type-sources", "typescript/holder-defaults", "typescript/missed-uses", "dead-languages", "rust-field-edges"],
   "rust/resolve/src/resolver/c_fields": ["c-family-field-edges"],
   "rust/resolve/src/resolver/c_types": ["c-type-uses", "c-family-field-edges"],
   "rust/resolve/src/resolver/java": ["java-type-uses", "java-value-reads", "java-cross-file-reads", "java-cross-file-calls"],

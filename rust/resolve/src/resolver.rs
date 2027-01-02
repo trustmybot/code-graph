@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::builtins;
 use crate::follow::{self, Answer, CYCLE_STEPS_MAX, NotKnown, Step};
-use crate::go_packages::{GoPackages, is_go_package_edge};
+use crate::go_packages::{GoPackages, is_go, is_go_package_edge};
 use crate::import_config::{ImportConfig, ImportTarget, file_candidates};
 use crate::posix;
 use crate::rust_modules::{ModuleTree, RUST_FILE};
@@ -1839,15 +1839,20 @@ impl Resolver {
         found
     }
 
-    /// Whether an attribute read with no call may be of a method or a property of the repo's Python
-    /// code, for one nothing links: some class there has one of its name, and what the attribute is
-    /// read on does not settle it.
+    /// Whether a member read with no call may be a method, or a property in Python, of the repo's code
+    /// in the reader's language, for one nothing links: some type there has one of its name, and what
+    /// the member is read on does not settle it.
     pub fn may_read_method(&self, from: &str, edge: &ExtractedEdge) -> bool {
+        let has_method = |is_language: &dyn Fn(&str) -> bool| {
+            self.named(&edge.dst_name)
+                .any(|c| c.kind == labels::METHOD && is_language(&c.path))
+        };
+        if is_go(from) {
+            return self.go.may_select_method(from, edge) && has_method(&is_go);
+        }
         self.is_python(from)
             && edge.no_value.is_none()
-            && self
-                .named(&edge.dst_name)
-                .any(|c| c.kind == labels::METHOD && self.is_python(&c.path))
+            && has_method(&|path| self.is_python(path))
             && call_state(self, from, edge, None) == CallState::Unresolved
             && !self.settles_read(from, edge)
     }

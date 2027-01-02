@@ -247,3 +247,135 @@ describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("the graph, %s
     expect(unused).toContain("hookC");
   });
 });
+
+const MEMBERS: Record<string, string> = {
+  ".gitignore": ".code-graph/\n",
+  "go.mod": "module example.test/shop\n\ngo 1.22\n",
+  "tools/tools.go": "package tools\n\nfunc Close() {}\n",
+  "server.go": [
+    "package shop",
+    "",
+    "type Server struct{ limit int }",
+    "",
+    "func (s *Server) serve() {}",
+    "func (s *Server) Close() {}",
+    "func (s *Server) Idle() {}",
+    "",
+    "type Page struct{}",
+    "",
+    "func (p Page) Title() string { return \"\" }",
+    "",
+    "type Book struct {",
+    "\tTitle  string",
+    "\tPages  int",
+    "\thelper int",
+    "\tServer int",
+    "}",
+    "",
+    "var Default = &Server{}",
+    "",
+    "func helper() {}",
+    "func handle(f func()) {}",
+    "",
+  ].join("\n"),
+  "reads.go": [
+    "package shop",
+    "",
+    "import (",
+    '\t"strings"',
+    "",
+    '\t"example.test/shop/tools"',
+    ")",
+    "",
+    "func methodValue(s *Server) { handle(s.serve) }",
+    "func (s *Server) onReceiver() { handle(s.serve) }",
+    "func deeper(all []*Server) func() { return all[0].Close }",
+    "func methodExpression() { _ = (*Server).Close }",
+    "func ofAnotherFile() { _, _ = Page.Title, Default.Close }",
+    "func twice(s *Server) { handle(s.serve); handle(s.serve) }",
+    "func field(b Book) string { return b.Title }",
+    "func (b Book) ownField() string { return b.Title }",
+    "func noMethod(b Book) int { return b.Pages + b.helper + b.Server }",
+    "func ofPackage() { _, _ = strings.Title, tools.Close }",
+    "func shadowed(tools *Server) { handle(tools.Close) }",
+    "func calls(s *Server) { s.serve(); (s.Close)() }",
+    'func writes(b *Book) { b.Title = "a"; b.Title += "b"; _ = Book{Title: "c"} }',
+    "",
+  ].join("\n"),
+};
+
+describe.each(["name-based", ...(goFound ? ["type-based"] : [])])("a member read that nothing proves, %s", (strategy) => {
+  const byName = strategy === "name-based";
+  let scratch: string;
+  let db: ReturnType<typeof openGraphDb>;
+
+  beforeAll(async () => {
+    scratch = realpathSync(mkdtempSync(path.join(tmpdir(), "code-graph-go-member-reads-")));
+    const repo = path.join(scratch, "shop");
+    gitRepo(repo, MEMBERS);
+    const err: string[] = [];
+    const code = await runCli(["index", "--strategy", strategy], { out: () => {}, err: (t) => err.push(t), cwd: repo });
+    expect([code, errorsOf(err)]).toEqual([0, ""]);
+    db = openGraphDb(repo);
+  });
+
+  afterAll(() => {
+    db?.close();
+    rmSync(scratch, { recursive: true, force: true });
+  });
+
+  /** The names `reader` reads with no target and no call state, and those of what its `references` edges reach. */
+  const readsBy = (reader: string): { unproven: string[]; linked: string[] } => {
+    const rows = db
+      .query(
+        `SELECT e.dst_name AS name, d.qualified_name AS target FROM edges e JOIN symbols s ON s.id = e.src_id LEFT JOIN symbols d ON d.id = e.dst_id
+          WHERE e.layer = ? AND s.qualified_name = ? AND e.kind = 'references' AND e.call_state IS NULL ORDER BY name, target`,
+      )
+      .all(MAIN_LAYER, reader) as { name: string; target: string | null }[];
+    return {
+      unproven: rows.filter((r) => r.target === null).map((r) => r.name),
+      linked: rows.flatMap((r) => (r.target === null ? [] : [r.target])),
+    };
+  };
+
+  test.each([
+    ["a method value", "methodValue", ["serve"], ["Server.serve"]],
+    ["a method value on the receiver", "Server.onReceiver", ["serve"], ["Server.serve"]],
+    ["a method value on an element", "deeper", ["Close"], ["Server.Close"]],
+    ["a method expression", "methodExpression", ["Close"], ["Server.Close"]],
+    ["a type and a variable another file declares", "ofAnotherFile", ["Close", "Title"], ["Server.Close", "Page.Title"]],
+    ["a method value read twice", "twice", ["serve"], ["Server.serve"]],
+    ["a value named as a package", "shadowed", ["Close"], ["Server.Close"]],
+  ])("%s is one unresolved reference by name, and an edge with the type checker", (_what, reader, names, targets) => {
+    const { unproven, linked } = readsBy(reader);
+    expect(unproven).toEqual(byName ? names : []);
+    expect(linked.filter((target) => target.includes("."))).toEqual(byName ? [] : targets);
+  });
+
+  test("a field of a method's name is kept by name; the type checker settles it", () => {
+    expect(readsBy("field").unproven).toEqual(byName ? ["Title"] : []);
+  });
+
+  test("a field the receiver's type declares is settled", () => {
+    expect(readsBy("Book.ownField").unproven).toEqual([]);
+  });
+
+  test("a name only a field, a function or a type has is not kept", () => {
+    expect(readsBy("noMethod").unproven).toEqual([]);
+  });
+
+  test("a name of an imported package is settled, whether the repo holds the package or not", () => {
+    expect(readsBy("ofPackage")).toEqual({ unproven: [], linked: ["Close"] });
+  });
+
+  test("a call and a write are no reads", () => {
+    for (const reader of ["calls", "writes"]) expect(readsBy(reader).unproven).toEqual([]);
+  });
+
+  test("a method read so is not among the surest unused rows, and one nothing reads is", () => {
+    const rows = deadCode(db, MAIN_LAYER, { category: "unused", limit: 200 }).rows;
+    const surest = rows.filter((row) => row.unresolvedSameName === 0).map((row) => row.qualifiedName);
+    expect(surest).toContain("Server.Idle");
+    for (const read of ["Server.serve", "Server.Close", "Page.Title"]) expect(surest).not.toContain(read);
+  });
+});

@@ -538,9 +538,22 @@ const GO: Record<string, string> = {
     "\t_ = Loose{}",
     "}",
   ),
+  "values.go": lines(
+    "package main",
+    "",
+    "func (Square) Serve() {}",
+    "func (Square) Print() {}",
+    "",
+    "func register(f func()) { f() }",
+    "",
+    "func routes(s Square) {",
+    "\tregister(s.Serve)",
+    "\t_ = Square.Print",
+    "}",
+  ),
 };
 
-inBoth("go", GO, { runs: runs("go", "version"), required: required("CODE_GRAPH_REQUIRE_GO"), name: "go" }, (layer, { unused, listed }) => {
+inBoth("go", GO, { runs: runs("go", "version"), required: required("CODE_GRAPH_REQUIRE_GO"), name: "go" }, (layer, { unused, listed, db }) => {
   test("a method an interface declares is in no list, called or not", () => {
     each(["Shape.Area", "Shape.Unasked"], (name) => expect(listed(layer)).not.toContain(name));
   });
@@ -551,6 +564,13 @@ inBoth("go", GO, { runs: runs("go", "version"), required: required("CODE_GRAPH_R
 
   test("a call through the interface uses the method of a type the checker says satisfies it; by name nothing says so", () => {
     expect(unused(layer).includes("Square.Area")).toBe(layer === NAME);
+  });
+
+  test("a method read as a value has an unresolved use by name, so it is not among the surest unused rows; the checker links it", () => {
+    const uses = (name: string) => deadCode(db(), layer, { limit: 200 }).rows.find((row) => row.category === "unused" && row.qualifiedName === name)?.unresolvedSameName;
+    const read = layer === NAME ? 1 : undefined;
+    expect([uses("Square.Serve"), uses("Square.Print")]).toEqual([read, read]);
+    expect(uses("Square.Extra")).toBe(0);
   });
 });
 
