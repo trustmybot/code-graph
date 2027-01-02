@@ -666,6 +666,11 @@ struct Kept<K> {
     at: HashMap<K, usize>,
 }
 
+/// Whether an edge rests on the standard library's macros, as a flag.
+fn on_standard(edge: &ExtractedEdge) -> u32 {
+    edge.unless_included.unwrap_or(0) & RESTS_ON_STANDARD
+}
+
 impl<K: Hash + Eq> Kept<K> {
     fn new() -> Self {
         Self {
@@ -674,8 +679,13 @@ impl<K: Hash + Eq> Kept<K> {
         }
     }
 
+    /// Whether the edge of the key, if there is one, rests on no macro of the standard library.
+    fn is_sure(&self, key: &K) -> bool {
+        let held = self.at.get(key).map(|place| &self.edges[*place]);
+        held.is_some_and(|edge| on_standard(edge) == 0)
+    }
+
     fn keep(&mut self, key: K, edge: ExtractedEdge) {
-        let rests = |edge: &ExtractedEdge| edge.unless_included.unwrap_or(0) & RESTS_ON_STANDARD;
         match self.at.entry(key) {
             Entry::Vacant(place) => {
                 place.insert(self.edges.len());
@@ -683,7 +693,7 @@ impl<K: Hash + Eq> Kept<K> {
             }
             Entry::Occupied(place) => {
                 let held = &mut self.edges[*place.get()];
-                if rests(held) > rests(&edge) {
+                if on_standard(held) > on_standard(&edge) {
                     *held = edge;
                 }
             }
@@ -837,7 +847,8 @@ impl<'a, 't> RustFile<'a, 't> {
             );
         }
         // A symbol has one edge to what it reads, however often it reads it; a read written as
-        // code comes before one a macro's input only has the shape of.
+        // code comes before one a macro's input only has the shape of. The latter stands beside one
+        // that rests on the standard library's macros, for the layer to take where that is not proven.
         let mut reads = std::mem::take(&mut self.reads);
         reads.sort_by_key(|(_, _, in_macro)| *in_macro);
         let mut kept = Kept::new();
@@ -862,7 +873,9 @@ impl<'a, 't> RustFile<'a, 't> {
                     unless_included: self.rests_on(unless_included),
                     ..edge
                 };
-                kept.keep((scope, Ok(target)), edge);
+                if !(in_macro && kept.is_sure(&(scope, false, Ok(target)))) {
+                    kept.keep((scope, in_macro, Ok(target)), edge);
+                }
             } else if let Some(((module, original), unless_included)) =
                 self.used_from(name, in_macro, Space::Values)
             {
@@ -873,7 +886,10 @@ impl<'a, 't> RustFile<'a, 't> {
                     unless_included: self.rests_on(unless_included),
                     ..edge
                 };
-                kept.keep((scope, Err((module, original))), edge);
+                let from = Err((module, original));
+                if !(in_macro && kept.is_sure(&(scope, false, from.clone()))) {
+                    kept.keep((scope, in_macro, from), edge);
+                }
             }
         }
         for edge in kept.edges {

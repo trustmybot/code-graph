@@ -239,6 +239,8 @@ const SHEET: Record<string, string> = {
     'pub fn by_self() { println!("{}", self::here()); }',
     "pub fn here() -> u32 { 1 }",
     "pub fn made() { assert!(Drop(1).0 == 1); }",
+    "const RATE: u32 = 3;",
+    'pub fn reads_both_ways() -> u32 { let rate = RATE; println!("{}", RATE); rate }',
     // Unresolved, from here on: as code too, or as the input has the name for itself.
     "pub fn unproven_as_code() -> u32 { ink::twice() + crate::placed::spot() + gone(1) + gone::dip(1) + Drop::new().0 }",
     'pub fn unproven() { println!("{}", ink::twice() + crate::placed::spot() + gone(1) + gone::dip(1) + Drop::new().0); }',
@@ -281,6 +283,17 @@ describe("name-based resolution for Rust: a call in a macro's input of a functio
     const unused = listedDead(db).unused;
     for (const used of ["dip", "blot", "drip", "well.deep", "at_root"]) expect(unused).not.toContain(used);
     for (const name of ["smear", "dry"]) expect(unused).toContain(name);
+  });
+
+  test("a constant read as code and in a macro's input has the edge of the read as code alone", () => {
+    const must = db
+      .query(
+        `SELECT e.kind || ' ' || d.qualified_name AS edge FROM edges e JOIN symbols s ON s.id = e.src_id JOIN symbols d ON d.id = e.dst_id
+          WHERE e.layer = 'b' AND s.qualified_name = 'reads_both_ways'`,
+      )
+      .all();
+    expect(must).toEqual([{ edge: "references RATE" }]);
+    expect(from("reads_both_ways")).toEqual([]);
   });
 
   test("one that is unresolved as code, and one whose name the code around or the input binds, has no edge", () => {
