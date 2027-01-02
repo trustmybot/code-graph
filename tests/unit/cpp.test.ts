@@ -708,3 +708,191 @@ describe("a conditional inside a construct", () => {
     }
   });
 });
+
+describe("a macro takes no name and no owner from a declaration", () => {
+  // Each form is written on the lines given and on one line: a line break says nothing in C++.
+  const FORMS: { form: string; lines: string[]; nodes: [string, string, string][] }[] = [
+    {
+      form: "a prototype with a macro before a qualified return type makes no member",
+      lines: ["namespace lib {", "EXPORT", "ns::Thing", "make();", "int after;", "}"],
+      nodes: [["type", "lib", "FILE"], ["field", "lib.after", "lib"]],
+    },
+    {
+      form: "a macro before a qualified return type: the function is the namespace's, not the type's",
+      lines: ["namespace lib {", "EXPORT", "ns::Thing", "make() { return {}; }", "}"],
+      nodes: [["type", "lib", "FILE"], ["function", "lib.make", "lib"]],
+    },
+    {
+      form: "a macro between the type and the name is no scope",
+      lines: ["LRESULT", "WINAPI", "proc(int a)", "{ return a; }"],
+      nodes: [["function", "proc", "FILE"]],
+    },
+    {
+      form: "the macro before a name never names the function",
+      lines: ["namespace lib {", "static int", "CALLCONV", "run(int a)", "{ return a; }", "}"],
+      nodes: [["type", "lib", "FILE"], ["function", "lib.run", "lib"]],
+    },
+    {
+      form: "a class with an export macro and a base keeps its namespace, and so does every class after it",
+      lines: [
+        "namespace testing {", "class EXPORT Failure : public Base {", "public:", "explicit Failure(int a);", "};",
+        "class EXPORT Listeners {", "public:", "Listeners() {}", "};",
+        "class EXPORT Unit {", "private:", "Unit() {}", "};", "}",
+      ],
+      nodes: [
+        ["type", "testing", "FILE"], ["type", "testing.Failure", "testing"],
+        ["type", "testing.Listeners", "testing"], ["method", "testing.Listeners.Listeners", "testing.Listeners"],
+        ["type", "testing.Unit", "testing"], ["method", "testing.Unit.Unit", "testing.Unit"],
+      ],
+    },
+    {
+      form: "a macro after a class's name leaves the name to the class its constructor names",
+      lines: ["namespace lib {", "class Session FINAL : public Base {", "public:", "Session() {}", "};", "}"],
+      nodes: [["type", "lib", "FILE"], ["type", "lib.Session", "lib"], ["method", "lib.Session.Session", "lib.Session"]],
+    },
+    {
+      form: "a macro before `namespace` leaves the namespace its members",
+      lines: ["NS_BEGIN", "namespace lib {", "NS_BEGIN", "namespace inner {", "class Box {", "public:", "Box() {}", "};", "}", "}"],
+      nodes: [
+        ["type", "lib", "FILE"], ["type", "lib.inner", "lib"],
+        ["type", "lib.inner.Box", "lib.inner"], ["method", "lib.inner.Box.Box", "lib.inner.Box"],
+      ],
+    },
+    {
+      form: "a macro alone before the `}` of a class leaves the scopes around it their end",
+      lines: [
+        "namespace lib {", "class Box {", "public:", "void Open(int* os) {}", "NO_COPY(Box)", "};",
+        "class Lid {", "public:", "void Shut() {}", "WARNINGS_POP", "};", "}",
+        "namespace other {", "Names All(const Box& b) { return 1; }", "}",
+      ],
+      nodes: [
+        ["type", "lib", "FILE"], ["type", "lib.Box", "lib"], ["method", "lib.Box.Open", "lib.Box"],
+        ["type", "lib.Lid", "lib"], ["method", "lib.Lid.Shut", "lib.Lid"],
+        ["type", "other", "FILE"], ["function", "other.All", "other"],
+      ],
+    },
+    {
+      form: "a macro before a constructor with an initializer list is no type of it",
+      lines: [
+        "namespace lib {", "class Box {", "public:", "NOINLINE Box(Box&& b) noexcept(is_nothrow<A>::value)",
+        ": set_(f() ? b.g() : Common{tag{}}, b.h()) {}", "void Open() {}", "};", "}",
+      ],
+      nodes: [["type", "lib", "FILE"], ["type", "lib.Box", "lib"], ["method", "lib.Box.Box", "lib.Box"], ["method", "lib.Box.Open", "lib.Box"]],
+    },
+    {
+      form: "calls of macros alone in a namespace, with an operator as argument and no `;`, leave it whole",
+      lines: ["namespace lib {", "COMPARE(NE, !=)", "COMPARE(LE, <=)", "EXPORT Result same(int a);", "class Box {", "public:", "Box() {}", "};", "}"],
+      nodes: [["type", "lib", "FILE"], ["type", "lib.Box", "lib"], ["method", "lib.Box.Box", "lib.Box"]],
+    },
+    {
+      form: "a macro's call before a constructor with an initializer list leaves the class whole",
+      lines: [
+        "namespace lib {", "class Box : public Base {", "public:", "DEFAULTS(Box, Base, Check)", "DEPRECATED(\"no\")",
+        "Box(Obj *p, bool b)", ": Base(b ? Base(p, A{}) : Base(p, B{})) {}", "void Open() {}", "};", "}",
+      ],
+      nodes: [["type", "lib", "FILE"], ["type", "lib.Box", "lib"], ["method", "lib.Box.Box", "lib.Box"], ["method", "lib.Box.Open", "lib.Box"]],
+    },
+    {
+      form: "a macro's call between a constructor and its initializer list takes nothing from it",
+      lines: [
+        "class SCOPED Lock {", "public:", "explicit Lock(Mutex* mu) ACQUIRES(mu)", ": mu_(mu) {}",
+        "Lock(Mutex* mu, int n) ACQUIRES(mu)", ": mu_(mu) {}", "~Lock() RELEASES() {}",
+        "virtual void Drop(const Mutex* mu) const", "EXCLUDES(mu) = 0;", "};",
+      ],
+      nodes: [
+        ["type", "Lock", "FILE"], ["method", "Lock.Lock", "Lock"], ["method", "Lock.Lock", "Lock"], ["method", "Lock.~Lock", "Lock"],
+        ["method", "Lock.Drop", "Lock"],
+      ],
+    },
+    {
+      form: "a macro in explicit instantiations leaves the function after them its name",
+      lines: [
+        "namespace lib {", "extern template EXPORT void to(Buf<char>&, View,", "typename Args<>::type,", "Ref);",
+        "extern template EXPORT auto sep<char>(Ref)", "-> Result<char>;",
+        "extern template EXPORT auto sep<wchar_t>(Ref)", "-> Result<wchar_t>;",
+        "extern template EXPORT auto point(Ref) -> wchar_t;",
+        "extern template EXPORT auto point(Ref) -> char;", "END_EXPORT",
+        "template <typename T, typename Char, type TYPE>", "template <typename Context>",
+        "CONSTEXPR INLINE auto Native<T, Char, TYPE>::format(", "const T& val, Context& ctx) const -> decltype(ctx.out()) { return 1; }", "}",
+      ],
+      nodes: [["type", "lib", "FILE"], ["method", "lib.Native.format", "FILE"]],
+    },
+    {
+      form: "a template head the parser closes too early leaves the member after it its name",
+      lines: [
+        "namespace lib {", "class Opt {", "public:", "template <typename U = T, int&...,",
+        "typename = typename std::enable_if<all<no<std::is_same<Opt<T>, typename std::decay<U>::type> >,",
+        "no<all<std::is_scalar<T>, std::is_same<T, typename std::decay<U>::type> > >,",
+        "std::is_constructible<T, U>, std::is_assignable<T&, U> >::value>::type>",
+        "Opt& operator=(U&& v) { return *this; }", "};", "}",
+      ],
+      nodes: [["type", "lib", "FILE"], ["type", "lib.Opt", "lib"], ["method", "lib.Opt.operator=", "lib.Opt"]],
+    },
+    {
+      form: "a macro before `template` in a text the parser skips leaves the class its name",
+      lines: [
+        "BEGIN_EXPORT", "namespace lib {", "template <typename T> struct Is : bool_constant<true> {};",
+        "EXPORT template <typename T> class View {", "public:", "constexpr View(const T* s) noexcept : s_(s) {}",
+        "FORCE constexpr NOINLINE View(const T* s, int n) : s_(s) {}", "void Open() {}", "};", "}",
+      ],
+      nodes: [
+        ["type", "lib", "FILE"], ["type", "lib.Is", "lib"], ["type", "lib.View", "lib"], ["method", "lib.View.View", "lib.View"],
+        ["method", "lib.View.View", "lib.View"], ["method", "lib.View.Open", "lib.View"],
+      ],
+    },
+  ];
+  // A directive needs its own line, so here only the class's head is on one line and on several.
+  for (const [layout, separator] of [["one line", " "], ["several lines", "\n"]] as const) {
+    test(`a class with an export macro and a base under a condition leaves the classes after it their namespace, its head on ${layout}`, async () => {
+      const file = "testing/unit.h";
+      const text = lines(
+        "namespace testing {",
+        "#if HAS_EXCEPTIONS",
+        ["class EXPORT Failure", ": public internal::Base {"].join(separator),
+        " public:",
+        "  explicit Failure(const Result& result)",
+        "      : Base(result) {}",
+        "};",
+        "#endif",
+        "class Listener {",
+        " public:",
+        "  virtual ~Listener() = default;",
+        "  virtual void OnStart(const Unit& unit) = 0;",
+        "};",
+        "class EXPORT Listeners {",
+        " public:",
+        "  Listeners() {}",
+        "};",
+        "class EXPORT Unit {",
+        "  Unit() {}",
+        "};",
+        "}",
+      );
+      const db = await built({ [file]: text });
+      try {
+        const owner = (name: string) => symbols(db, "a").find((r) => r.path === file && r.qualified_name === name)?.parent;
+        const names = ["testing.Failure", "testing.Listeners", "testing.Listeners.Listeners", "testing.Unit", "testing.Unit.Unit"];
+        expect(names.map(owner)).toEqual(["testing", "testing", "testing.Listeners", "testing", "testing.Unit"]);
+      } finally {
+        db.close();
+      }
+    });
+  }
+
+  for (const { form, lines, nodes } of FORMS) {
+    test(form, async () => {
+      for (const separator of ["\n", " "]) {
+        const file = "lib/forms.cc";
+        const db = await built({ [file]: `${lines.join(separator)}\n` });
+        try {
+          const rows = symbols(db, "a").filter((r) => r.path === file && r.kind !== "file");
+          const got = rows.map((r): [string, string, string] => [r.kind, r.qualified_name, r.parent ?? ""]);
+          const wanted = nodes.map(([kind, name, parent]) => [kind, name, parent === "FILE" ? file : parent]);
+          expect(got.map((row) => row.join(" ")).sort()).toEqual(wanted.map((row) => row.join(" ")).sort());
+        } finally {
+          db.close();
+        }
+      }
+    });
+  }
+});

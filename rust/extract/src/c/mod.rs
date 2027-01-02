@@ -4,40 +4,34 @@
 mod declarators;
 pub mod family;
 mod field_uses;
+mod head_macros;
 pub mod macro_functions;
+mod names;
 pub mod parse;
+mod tokens;
 pub mod type_uses;
 
-use tree_sitter::{Language, Node};
+use tree_sitter::Language;
 
 use crate::collector::Collector;
 use crate::contract::Extraction;
 use crate::kit::slash_file_row;
-use crate::tree16::{self, Source16};
-use parse::Blank;
+use crate::tree16;
 
 /// The extraction of the C file at `rel_path` with text `text`, as `extractFile` gives it for `c`.
 pub fn extract_c(rel_path: &str, text: &str) -> Result<Extraction, String> {
-    extract_dialect(
-        &tree_sitter_c::LANGUAGE.into(),
-        false,
-        |_, _| Vec::new(),
-        rel_path,
-        text,
-    )
+    extract_dialect(&tree_sitter_c::LANGUAGE.into(), false, rel_path, text)
 }
 
-/// A C or C++ file's extraction: `parseFamily` with the dialect's own spans to blank, then
-/// `extractFamily` over the text it parsed.
+/// A C or C++ file's extraction: `parseFamily`, then `extractFamily` over the text it parsed.
 pub(crate) fn extract_dialect(
     language: &Language,
     cpp: bool,
-    find: fn(Node<'_>, &Source16) -> Vec<Blank>,
     rel_path: &str,
     text: &str,
 ) -> Result<Extraction, String> {
     let mut parser = tree16::parser(language, rel_path)?;
-    let parsed = parse::parse_family(&mut parser, rel_path, text, cpp, find)?;
+    let parsed = parse::parse_family(&mut parser, rel_path, text, cpp)?;
     let mut out = Collector::with_file(slash_file_row(rel_path, text));
     family::extract_family(
         cpp,

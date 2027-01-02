@@ -1,12 +1,13 @@
 //! A C or C++ file parsed, then each span the grammar
 //! cannot read blanked, keeping every line and column, and the file parsed again. The spans are the
-//! macros around a function's head, the dialect's own (C++'s class-head macros), and the
+//! macros around a function's head and alone in any head, and the
 //! conditionals the grammar cannot place, read with their first group.
 use std::collections::HashSet;
 use std::iter;
 
 use tree_sitter::{Node, Parser, Tree};
 
+use super::head_macros::{macros_among_declarations, macros_in_head};
 use crate::js::{is_space_unit, is_word};
 use crate::tree16::{self, Source16, ancestors, children, descendants_of_type, end, named, start};
 
@@ -57,15 +58,14 @@ pub struct Parsed {
     pub reading: ConditionalReading,
 }
 
-/// `parseFamily`: parses the file, blanking each span `find` gives and the macros around a
-/// function's head, and parsing again until none is left (at most `MACRO_PASSES` times); then, the
+/// `parseFamily`: parses the file, blanking the macros around a function's head
+/// and alone in any head, and parsing again until none is left (at most `MACRO_PASSES` times); then, the
 /// same way, reading each conditional the grammar cannot place with its first group.
 pub fn parse_family(
     parser: &mut Parser,
     rel_path: &str,
     text: &str,
     cpp: bool,
-    find: fn(Node<'_>, &Source16) -> Vec<Blank>,
 ) -> Result<Parsed, String> {
     let mut src = Source16::new(text);
     let mut tree = tree16::parse(parser, rel_path, &src, &[])?;
@@ -74,9 +74,7 @@ pub fn parse_family(
     loop {
         let root = tree.root_node();
         let mut blanks = if macro_passes < MACRO_PASSES {
-            let mut found = find(root, &src);
-            found.extend(macros_around_heads(root, &src, cpp));
-            found
+            macros_around_heads(root, &src, cpp)
         } else {
             Vec::new()
         };
@@ -132,9 +130,14 @@ pub fn kind_of<'t>(n: Option<Node<'t>>) -> &'t str {
 /// `macrosAroundHeads`: the macro calls around a function's head the grammar cannot read, and C++'s
 /// annotation macros between a declarator and a body.
 fn macros_around_heads(root: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> {
-    let mut blanks = Vec::new();
+    let mut blanks = if cpp {
+        macros_among_declarations(root, src)
+    } else {
+        Vec::new()
+    };
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
+        blanks.extend(macros_in_head(n, src, cpp));
         let outside = OUTSIDE_CLASSES.contains(&kind_of(n.parent()));
         if !cpp
             && n.kind() == "macro_type_specifier"
@@ -167,14 +170,28 @@ fn macros_around_heads(root: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> 
             }
             // `int f(int a) M(x) { … }`: a word after a declarator and before a body, as an
             // annotation macro writes it; a declaration ends with `;` ([dcl.dcl]), so `M(x)` is blanked.
+            // A constructor has a specifier before it, or an initializer list, `= default` or `= delete` after
+            // it. A macro's call has one of these only after the constructor, which has the class's name
+            // ([class.ctor]); and no constructor is virtual, so that one before `= 0` is a macro's.
             let before = n.prev_sibling();
             let last = before.and_then(|b| b.child(b.child_count().saturating_sub(1)));
+            let follows = before.and_then(|b| b.child_by_field_name("declarator"));
+            let is_alone = children(n).iter().all(|c| match c.kind() {
+                "function_declarator"
+                | "compound_statement"
+                | "pure_virtual_clause"
+                | "comment" => true,
+                "field_initializer_list" | "default_method_clause" | "delete_method_clause" => {
+                    follows.is_some_and(|f| is_constructor(f, src))
+                }
+                _ => false,
+            });
             if let Some(declarator) = declarator
+                && is_alone
                 && matches!(kind_of(name), "identifier" | "field_identifier")
                 && matches!(kind_of(before), "declaration" | "field_declaration")
                 && last.is_some_and(|e| e.kind() == ";" && e.is_missing())
-                && kind_of(before.and_then(|b| b.child_by_field_name("declarator")))
-                    == "function_declarator"
+                && kind_of(follows) == "function_declarator"
             {
                 blanks.push((start(declarator), end(declarator)));
             }
@@ -182,6 +199,26 @@ fn macros_around_heads(root: Node<'_>, src: &Source16, cpp: bool) -> Vec<Blank> 
         stack.extend(named(n).into_iter().rev());
     }
     blanks
+}
+
+/// Whether the function of `declarator` has the name of the class around it.
+fn is_constructor(declarator: Node<'_>, src: &Source16) -> bool {
+    let mut around = declarator.parent();
+    while let Some(node) = around {
+        if matches!(
+            node.kind(),
+            "class_specifier" | "struct_specifier" | "union_specifier"
+        ) {
+            let class = node.child_by_field_name("name");
+            let class = class.and_then(|c| c.child_by_field_name("name")).or(class);
+            let own = declarator.child_by_field_name("declarator");
+            return class.zip(own).is_some_and(|(class, own)| {
+                src.slice(start(class), end(class)) == src.slice(start(own), end(own))
+            });
+        }
+        around = node.parent();
+    }
+    false
 }
 
 /// One directive line: the word after its `#`, where the `#` is, where its line starts, and where
@@ -294,7 +331,7 @@ fn index_of(text: &[u16], needle: &[u16], from: usize) -> Option<usize> {
 }
 
 /// `endOfLogicalLine`: before the newline after `i` that no backslash escapes.
-fn end_of_logical_line(text: &[u16], i: usize) -> usize {
+pub(super) fn end_of_logical_line(text: &[u16], i: usize) -> usize {
     let mut at = i;
     loop {
         let Some(nl) = index_of(text, &[NL], at) else {

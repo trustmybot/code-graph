@@ -241,6 +241,61 @@ int after;
     const { symbols } = extractFile(parsers, "lib/p.cc", "cpp", text);
     expect(fieldsOf(symbols).map((s) => s.qualified_name)).toEqual(["lib.after"]);
   });
+
+  // Each form is written on the lines given and on one line: a line break says nothing in C or C++.
+  const nodesOf = (file: string, lang: "c" | "cpp", text: string): string[] =>
+    extractFile(parsers, file, lang, text).symbols.filter((s) => s.kind !== "file").map((s) => `${s.kind} ${s.qualified_name}`);
+  const FORMS: { form: string; lang: "c" | "cpp"; lines: string[]; nodes: string[] }[] = [
+    {
+      form: "the parameters of a function after a macro with no `;` are no fields",
+      lang: "cpp",
+      lines: ["namespace lib {", "NS_BEGIN", "template <typename T>", "void fill(const std::vector<T>& x, T* y, T& out);", "int after;", "}"],
+      nodes: ["type lib", "field lib.after"],
+    },
+    {
+      form: "a prototype with a parameter after a macro with no `;`, and its template head, make no field",
+      lang: "cpp",
+      lines: ["namespace lib {", "NS_BEGIN", "template <typename T>", "bool P(const std::string& input,", "std::vector<T>* out);", "int after;", "}"],
+      nodes: ["type lib", "field lib.after"],
+    },
+    {
+      form: "a pointer, a macro and the name: the name is the function's",
+      lang: "c",
+      lines: ["const char *", "ZEXPORT", "zError(int err)", "{ return 0; }"],
+      nodes: ["function zError"],
+    },
+    {
+      form: "a macro before the type: the name after the type is the function's",
+      lang: "c",
+      lines: ["EXPORT", "int", "total(int a)", "{ return a; }"],
+      nodes: ["function total"],
+    },
+    {
+      form: "the arguments of a macro that gives the type leave the name",
+      lang: "cpp",
+      lines: ["const ElfW(Sym) *", "Image::GetSym(int index) const", "{ return 0; }"],
+      nodes: ["method Image.GetSym"],
+    },
+    {
+      form: "an attribute whose arguments hold parentheses leaves the field its name",
+      lang: "c",
+      lines: ["struct msg {", "__declspec(align (8))", "unsigned char", "data[64];", "};"],
+      nodes: ["type msg", "field msg.data"],
+    },
+    {
+      form: "a function after an explicit instantiation the parser skips keeps its name",
+      lang: "cpp",
+      lines: ["namespace lib {", "extern template Tree* Tree::Add<Tree::kBack>(Tree* t);", "inline Tree* Tree::Append(Tree* t)", "{ return t; }", "}"],
+      nodes: ["type lib", "method lib.Tree.Append"],
+    },
+  ];
+  for (const { form, lang, lines, nodes } of FORMS) {
+    test(form, () => {
+      const file = lang === "c" ? "lib/m.c" : "lib/m.cc";
+      expect(nodesOf(file, lang, `${lines.join("\n")}\n`)).toEqual(nodes);
+      expect(nodesOf(file, lang, `${lines.join(" ")}\n`)).toEqual(nodes);
+    });
+  }
 });
 
 describe("every C field is a node", () => {
