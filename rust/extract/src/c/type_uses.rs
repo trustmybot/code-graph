@@ -12,7 +12,6 @@ use super::family::{
     in_macro_arguments, is_scoped_enum, last_part, parts_of,
 };
 use super::field_uses::calls_macro;
-use super::names::told_by_place;
 use super::parse::{Blank, kind_of};
 use crate::collector::Collector;
 use crate::contract::{
@@ -325,9 +324,8 @@ fn inside(scope: &str, parts: &[String]) -> String {
 }
 
 /// The function's name a function definition writes, itself or in the declarators around it.
-pub(super) fn function_name<'t>(function: Node<'t>, src: &Source16) -> Option<Node<'t>> {
-    let declarator = function.child_by_field_name("declarator")?;
-    told_by_place(function, declarator, true, src).map(|(name, _)| name)
+pub(super) fn function_name(function: Node<'_>) -> Option<Node<'_>> {
+    declared(function.child_by_field_name("declarator")).map(|(name, _)| name)
 }
 
 /// The scope a type written at `node` is looked up from, outside every block: the namespaces and the
@@ -359,7 +357,7 @@ pub(super) fn scope_at(node: Node<'_>, src: &Source16) -> Option<String> {
             }
             "function_definition" if !in_function => {
                 in_function = true;
-                if let Some(name) = function_name(*at, src)
+                if let Some(name) = function_name(*at)
                     && start(name) < start(node)
                 {
                     let (mut qualifier, global) = parts_of(name, src);
@@ -494,7 +492,7 @@ pub(super) fn locals_of<'t>(root: Node<'t>, src: &Source16) -> Locals<'t> {
     let mut locals: Locals<'t> = HashMap::new();
     let of_classes = Some(root)
         .filter(|f| f.kind() == "function_definition")
-        .and_then(|f| function_name(f, src))
+        .and_then(function_name)
         .map_or(0, |name| classes_with_arguments(name).len());
     for head in template_heads(root).into_iter().skip(of_classes) {
         for (name, at) in parameter_names(head, src) {

@@ -66,7 +66,7 @@ pub(super) fn hidden_in<'t>(
         }
     };
     // The heads of the classes around come after the members of those ([temp.local]).
-    let of_classes = function_name(root, src)
+    let of_classes = function_name(root)
         .filter(|_| root.kind() == "function_definition")
         .map_or(0, |name| classes_with_arguments(name).len());
     for head in template_heads(root).into_iter().skip(of_classes) {

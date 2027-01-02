@@ -8,7 +8,6 @@ use tree_sitter::Node;
 
 use super::declarators::{hidden_by_member, is_misread_width};
 use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from, unread_names};
-use super::names;
 use super::parse::{Blank, ConditionalReading, kind_of};
 use super::type_uses::{Made, Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
@@ -109,8 +108,7 @@ fn default_access(kind: &str) -> &'static str {
     }
 }
 
-/// `declared`: the name a declarator may declare, and whether it declares a function. Where the parser broke the
-/// declaration the name is a guess: it may hide another, and only [`names::told`] names a node.
+/// `declared`: the name a declarator declares, and whether it declares a function.
 pub fn declared(decl: Option<Node<'_>>) -> Option<(Node<'_>, bool)> {
     let mut chain: Vec<&str> = Vec::new();
     let mut n = decl;
@@ -174,11 +172,6 @@ pub fn parts_of(n: Node<'_>, src: &Source16) -> (Vec<String>, bool) {
         }
         "template_function" | "template_type" | "template_method" => n
             .child_by_field_name("name")
-            .map_or_else(|| (vec![src.text(n)], false), |name| parts_of(name, src)),
-        // `template N<T>`, whose first word the parser may take from a template's head before it.
-        "dependent_name" => named(n)
-            .into_iter()
-            .rfind(|c| !c.is_error())
             .map_or_else(|| (vec![src.text(n)], false), |name| parts_of(name, src)),
         "destructor_name" => (vec![format!("~{}", without_tilde(&src.text(n)))], false),
         "operator_name" => {
@@ -522,18 +515,6 @@ impl<'t> Family<'t, '_> {
         self.src.text(n)
     }
 
-    /// The name the declarator of `holder` gives a node, and whether it is a function's ([`names::told`]).
-    fn told(&self, holder: Node<'t>, declarator: Node<'t>) -> Option<(Node<'t>, bool)> {
-        let (name, is_function) = names::told(holder, declarator, self.cpp, self.src)?;
-        let whole = (self.cpp && is_function).then(|| names::in_lost_class(name, self.src));
-        Some((whole.flatten().unwrap_or(name), is_function))
-    }
-
-    /// [`told`](Self::told) of the first declarator of `holder`.
-    fn first_told(&self, holder: Node<'t>) -> Option<(Node<'t>, bool)> {
-        self.told(holder, holder.child_by_field_name("declarator")?)
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn symbol_of(
         &mut self,
@@ -582,12 +563,7 @@ impl<'t> Family<'t, '_> {
     /// `recordDeclaration`: a namespace-scope declaration's entries for the lookup rules.
     fn record_declaration(&mut self, decl: Node<'t>, ctx: &Ctx) {
         for d in field_children(decl, "declarator") {
-            let Some((name, fn_)) = self.told(decl, d) else {
-                // A name that cannot be told may still be that of what it hides.
-                if let Some((name, _)) = declared(Some(d)) {
-                    let name = last_part(name, self.src);
-                    self.add_entry(&ctx.ns, &name, Self::other_entry(decl));
-                }
+            let Some((name, fn_)) = declared(Some(d)) else {
                 continue;
             };
             let (parts, _) = parts_of(name, self.src);
@@ -639,10 +615,10 @@ impl<'t> Family<'t, '_> {
         }
         let anchor = span_of(decl);
         for d in declarators {
-            let Some((name, fn_)) = self.told(decl, d) else {
+            let Some((name, fn_)) = declared(Some(d)) else {
                 continue;
             };
-            if fn_ {
+            if fn_ || name.is_missing() {
                 continue;
             }
             let own = last_part(name, self.src);
@@ -707,11 +683,13 @@ impl<'t> Family<'t, '_> {
         if let Some(name) = node.child_by_field_name("name") {
             own = Some(parts_of(name, self.src).0);
         } else if let Some(statement) = statement.filter(|s| s.kind() == "type_definition") {
-            let typedef = self.first_told(statement).map(|(n, _)| n).or_else(|| {
-                named(statement)
-                    .into_iter()
-                    .find(|c| c.kind() == "type_identifier")
-            });
+            let typedef = declared(statement.child_by_field_name("declarator"))
+                .map(|(n, _)| n)
+                .or_else(|| {
+                    named(statement)
+                        .into_iter()
+                        .find(|c| c.kind() == "type_identifier")
+                });
             if let Some(n) = typedef {
                 own = Some(vec![self.text(n)]);
             }
@@ -876,7 +854,7 @@ impl<'t> Family<'t, '_> {
                     self.fields_of(m, (&full, symbol), public);
                 }
                 for d in field_children(m, "declarator") {
-                    let Some((name, fn_)) = self.told(m, d) else {
+                    let Some((name, fn_)) = declared(Some(d)) else {
                         continue;
                     };
                     let own = last_part(name, self.src);
@@ -912,7 +890,7 @@ impl<'t> Family<'t, '_> {
             "friend_declaration" => {
                 for c in named(m) {
                     let f = if matches!(c.kind(), "function_definition" | "declaration") {
-                        self.first_told(c)
+                        declared(c.child_by_field_name("declarator"))
                     } else {
                         None
                     };
@@ -953,8 +931,8 @@ impl<'t> Family<'t, '_> {
     /// `visitFunction`: a function definition, a member function, a constructor, a destructor or a
     /// conversion function.
     fn visit_function(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>, friend: bool) {
-        let Some((d_name, d_fn)) = self.first_told(node) else {
-            self.visit_unnamed(node, ctx, friend);
+        let Some((d_name, d_fn)) = declared(node.child_by_field_name("declarator")) else {
+            self.visit_children(node, ctx, None);
             return;
         };
         let (parts, global) = parts_of(d_name, self.src);
@@ -1105,35 +1083,13 @@ impl<'t> Family<'t, '_> {
         self.visit_children(node, &inner, None);
     }
 
-    /// Visits a function whose name cannot be told. It is no node, so what is around it owns what it
-    /// writes, and its locals are still a function's.
-    fn visit_unnamed(&mut self, node: Node<'t>, ctx: &Ctx, friend: bool) {
-        let cls = ctx.cls.filter(|_| !friend);
-        self.fns.push(FnInfo {
-            node,
-            cls,
-            member: cls.is_some(),
-            ns: ctx.ns.clone(),
-            in_local_class: cls.is_some() && ctx.local,
-            has_type: node.child_by_field_name("type").is_some(),
-        });
-        let inner = Ctx {
-            prefix: Vec::new(),
-            cls: None,
-            fn_: Some(self.fns.len() - 1),
-            local: true,
-            ..ctx.clone()
-        };
-        self.visit_children(node, &inner, None);
-    }
-
     /// `visitDeclaration`: a declaration at namespace scope, its global variables or a namespace's fields.
     fn visit_declaration(&mut self, node: Node<'t>, ctx: &Ctx) {
         self.record_declaration(node, ctx);
         let file_level = !self.cpp || ctx.prefix.is_empty();
         let mut data: Vec<(String, Node<'t>)> = Vec::new();
         for d in field_children(node, "declarator") {
-            let Some((name, fn_)) = self.told(node, d) else {
+            let Some((name, fn_)) = declared(Some(d)) else {
                 continue;
             };
             if fn_ {
@@ -1259,7 +1215,7 @@ impl<'t> Family<'t, '_> {
                     return;
                 } else if written == made.name {
                     // No member has the name of its class when that has a constructor ([class.mem] p20).
-                    let name = self.first_told(within.node);
+                    let name = declared(within.node.child_by_field_name("declarator"));
                     let mut parts = name.map_or_else(Vec::new, |(n, _)| parts_of(n, self.src).0);
                     parts.pop();
                     if parts.last() == Some(&self.text(written)) {

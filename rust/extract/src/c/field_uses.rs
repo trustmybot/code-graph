@@ -323,7 +323,7 @@ impl<'t> Reader<'t, '_> {
         let read = |at: Node<'t>| {
             let is_class_known = one
                 .function
-                .and_then(|f| function_name(f, self.src))
+                .and_then(function_name)
                 .is_none_or(|name| !names_specialization(name, self.src));
             Some((scope_at(at, self.src)?, is_class_known))
         };
@@ -406,7 +406,7 @@ impl<'t> Reader<'t, '_> {
             let is_class = |ty: Node<'t>| TYPE_SPECIFIERS.contains(&ty.kind());
             is_known = !frame.child_by_field_name("type").is_some_and(is_class)
                 || declared(frame.child_by_field_name("declarator")).is_none_or(|(_, fn_)| fn_);
-            if let Some(name) = function_name(frame, self.src) {
+            if let Some(name) = function_name(frame) {
                 let (path, global) = parts_of(name, self.src);
                 let outer = if global {
                     None
