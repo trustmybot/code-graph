@@ -16,9 +16,9 @@ use super::family::{
 };
 use super::parse::kind_of;
 use super::type_uses::{
-    ANY_NAME, Locals, Reader, classes_with_arguments, conditions, function_name, in_macro_head,
-    is_template_parameter, locals_of, name_of, names_enumerators, parameter_names, scope_at,
-    template_heads,
+    ANY_NAME, Locals, Reader, classes_with_arguments, conditions, in_macro_head,
+    is_template_parameter, known_name, locals_of, name_of, names_enumerators, parameter_names,
+    scope_at, template_heads,
 };
 use crate::collector::Collector;
 use crate::contract::{
@@ -323,9 +323,9 @@ impl<'t> Reader<'t, '_> {
         let read = |at: Node<'t>| {
             let is_class_known = one
                 .function
-                .and_then(function_name)
+                .and_then(|f| known_name(f, self.src, &self.names))
                 .is_none_or(|name| !names_specialization(name, self.src));
-            Some((scope_at(at, self.src)?, is_class_known))
+            Some((scope_at(at, self.src, &self.names)?, is_class_known))
         };
         match one.function {
             Some(function) if !one.in_local_class => shared
@@ -406,12 +406,12 @@ impl<'t> Reader<'t, '_> {
             let is_class = |ty: Node<'t>| TYPE_SPECIFIERS.contains(&ty.kind());
             is_known = !frame.child_by_field_name("type").is_some_and(is_class)
                 || declared(frame.child_by_field_name("declarator")).is_none_or(|(_, fn_)| fn_);
-            if let Some(name) = function_name(frame) {
+            if let Some(name) = known_name(frame, self.src, &self.names) {
                 let (path, global) = parts_of(name, self.src);
                 let outer = if global {
                     None
                 } else {
-                    scope_at(frame, self.src)
+                    scope_at(frame, self.src, &self.names)
                 };
                 let heads = template_heads(frame).into_iter();
                 let of: Vec<_> = heads.zip(classes_with_arguments(name)).collect();
@@ -428,7 +428,7 @@ impl<'t> Reader<'t, '_> {
             if is_class {
                 let heads = template_heads(at);
                 if !heads.is_empty()
-                    && let Some(scope) = scope_at(member, self.src)
+                    && let Some(scope) = scope_at(member, self.src, &self.names)
                 {
                     heads.into_iter().rev().for_each(|head| keep(head, &scope));
                 }

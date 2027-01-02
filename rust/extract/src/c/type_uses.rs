@@ -3,6 +3,7 @@
 //! [basic.scope.block]). Any other may be the file's own or a header's it includes, so the edge says
 //! what is written and where, and `HeaderFacts` what a file declares: the resolver looks the one up in
 //! the other (rust/resolve/src/resolver/c_types.rs).
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
@@ -12,6 +13,7 @@ use super::family::{
     in_macro_arguments, is_scoped_enum, last_part, parts_of,
 };
 use super::field_uses::calls_macro;
+use super::names::told_by_place;
 use super::parse::{Blank, kind_of};
 use crate::collector::Collector;
 use crate::contract::{
@@ -324,16 +326,36 @@ fn inside(scope: &str, parts: &[String]) -> String {
 }
 
 /// The function's name a function definition writes, itself or in the declarators around it.
-pub(super) fn function_name(function: Node<'_>) -> Option<Node<'_>> {
-    declared(function.child_by_field_name("declarator")).map(|(name, _)| name)
+pub(super) fn function_name<'t>(function: Node<'t>, src: &Source16) -> Option<Node<'t>> {
+    let declarator = function.child_by_field_name("declarator")?;
+    told_by_place(function, declarator, true, src).map(|(name, _)| name)
+}
+
+/// The names of a file's functions, by their nodes. One with an error in it is long to read, and each type in it asks.
+pub(super) type FunctionNames<'t> = RefCell<HashMap<usize, Option<Node<'t>>>>;
+
+/// [`function_name`], read once.
+pub(super) fn known_name<'t>(
+    function: Node<'t>,
+    src: &Source16,
+    names: &FunctionNames<'t>,
+) -> Option<Node<'t>> {
+    let mut names = names.borrow_mut();
+    *names
+        .entry(function.id())
+        .or_insert_with(|| function_name(function, src))
 }
 
 /// The scope a type written at `node` is looked up from, outside every block: the namespaces and the
 /// classes around it, and in a member's definition outside its class, the class once the name has
 /// said which ([basic.lookup.unqual]). None in a class of a function that has a base, whose members
 /// are not read.
-pub(super) fn scope_at(node: Node<'_>, src: &Source16) -> Option<String> {
-    let around: Vec<Node<'_>> = ancestors(node).collect();
+pub(super) fn scope_at<'t>(
+    node: Node<'t>,
+    src: &Source16,
+    names: &FunctionNames<'t>,
+) -> Option<String> {
+    let around: Vec<Node<'t>> = ancestors(node).collect();
     let mut parts: Vec<String> = Vec::new();
     let mut in_function = false;
     for (i, at) in around.iter().enumerate().rev() {
@@ -357,7 +379,7 @@ pub(super) fn scope_at(node: Node<'_>, src: &Source16) -> Option<String> {
             }
             "function_definition" if !in_function => {
                 in_function = true;
-                if let Some(name) = function_name(*at)
+                if let Some(name) = known_name(*at, src, names)
                     && start(name) < start(node)
                 {
                     let (mut qualifier, global) = parts_of(name, src);
@@ -492,7 +514,7 @@ pub(super) fn locals_of<'t>(root: Node<'t>, src: &Source16) -> Locals<'t> {
     let mut locals: Locals<'t> = HashMap::new();
     let of_classes = Some(root)
         .filter(|f| f.kind() == "function_definition")
-        .and_then(function_name)
+        .and_then(|f| function_name(f, src))
         .map_or(0, |name| classes_with_arguments(name).len());
     for head in template_heads(root).into_iter().skip(of_classes) {
         for (name, at) in parameter_names(head, src) {
@@ -632,6 +654,7 @@ pub(super) struct Reader<'t, 's> {
     /// The names the file defines as macros, those of a group the parse left out included.
     pub macros: &'s HashSet<String>,
     pub root: Node<'t>,
+    pub names: FunctionNames<'t>,
 }
 
 impl<'t> Reader<'t, '_> {
@@ -762,7 +785,7 @@ impl<'t> Reader<'t, '_> {
         edge.c = Some(Box::new(CUse {
             name,
             scope: if self.cpp {
-                scope_at(at, self.src)?
+                scope_at(at, self.src, &self.names)?
             } else {
                 String::new()
             },

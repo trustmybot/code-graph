@@ -2,13 +2,17 @@
 //! name-based resolution proves inside one file; each rule names the section of the C standard
 //! (ISO/IEC 9899:2011, "C11") or of the C++ standard (ISO/IEC 14882:2020, by its stable names) it
 //! reads.
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use tree_sitter::Node;
 
+use super::compare::{Declared, Kind};
 use super::declarators::{hidden_by_member, is_misread_width};
 use super::field_uses::{FieldRow, FieldUse, Variable, accesses_at, misread_from, unread_names};
+use super::names;
 use super::parse::{Blank, ConditionalReading, kind_of};
+use super::scopes::Scopes;
 use super::type_uses::{Made, Reader, TypeUse};
 use crate::collector::{CallAt, Collector};
 use crate::contract::{Declares, ExtractedSymbol, HeaderFacts, labels};
@@ -108,7 +112,21 @@ fn default_access(kind: &str) -> &'static str {
     }
 }
 
-/// `declared`: the name a declarator declares, and whether it declares a function.
+/// Where the last part of a name starts.
+pub(super) fn place_of(name: Node<'_>) -> usize {
+    let mut at = name;
+    while matches!(
+        at.kind(),
+        "qualified_identifier" | "nested_namespace_specifier"
+    ) && let Some(last) = at.child_by_field_name("name").or_else(|| named(at).pop())
+    {
+        at = last;
+    }
+    start(at)
+}
+
+/// `declared`: the name a declarator may declare, and whether it declares a function. Where the parser broke the
+/// declaration the name is a guess: it may hide another, and only [`names::told`] names a node.
 pub fn declared(decl: Option<Node<'_>>) -> Option<(Node<'_>, bool)> {
     let mut chain: Vec<&str> = Vec::new();
     let mut n = decl;
@@ -172,6 +190,11 @@ pub fn parts_of(n: Node<'_>, src: &Source16) -> (Vec<String>, bool) {
         }
         "template_function" | "template_type" | "template_method" => n
             .child_by_field_name("name")
+            .map_or_else(|| (vec![src.text(n)], false), |name| parts_of(name, src)),
+        // `template N<T>`, whose first word the parser may take from a template's head before it.
+        "dependent_name" => named(n)
+            .into_iter()
+            .rfind(|c| !c.is_error())
             .map_or_else(|| (vec![src.text(n)], false), |name| parts_of(name, src)),
         "destructor_name" => (vec![format!("~{}", without_tilde(&src.text(n)))], false),
         "operator_name" => {
@@ -339,6 +362,8 @@ struct Ctx {
     cls: Option<usize>,
     fn_: Option<usize>,
     local: bool,
+    /// Whether the parser reads what is around as a function and the text does not.
+    is_misread: bool,
     /// The symbol that writes a type there, when it is not `scope`.
     type_owner: Option<usize>,
 }
@@ -423,6 +448,11 @@ struct Family<'t, 's> {
     misread: HashMap<usize, usize>,
     /// The variables declared outside every function, by name.
     variables: HashMap<String, Vec<Variable<'t>>>,
+    /// The bodies of the file's text.
+    scopes: &'s Scopes<'s>,
+    /// What the file declares, and where the text proves a name of the parser false.
+    declared: Vec<Declared>,
+    false_names: RefCell<HashSet<usize>>,
 }
 
 /// A construction written with no call expression, waiting for the rules.
@@ -433,14 +463,24 @@ struct Written<'t> {
     fn_: Option<usize>,
 }
 
-/// `extractFamily`: the nodes and calls of a C or C++ file, by its dialect's rules, into `out`.
-pub fn extract_family(
+/// What a parse of a file declares, to be compared with another's: each name by its place in the text, and the places
+/// of the names the text proves false.
+pub(super) struct Answer {
+    pub declared: Vec<Declared>,
+    pub false_names: HashSet<usize>,
+}
+
+/// `extractFamily`: the nodes and calls of a C or C++ file, by its dialect's rules, into `out`. With `only_declared`
+/// it stops at what the file declares, which is all a comparison of two parses reads.
+pub(super) fn extract_family(
     cpp: bool,
     root: Node<'_>,
     src: &Source16,
     reading: &ConditionalReading,
+    scopes: &Scopes<'_>,
+    only_declared: bool,
     out: &mut Collector,
-) {
+) -> Answer {
     let mut family = Family {
         cpp,
         src,
@@ -466,6 +506,9 @@ pub fn extract_family(
         field_rows: Vec::new(),
         misread: HashMap::new(),
         variables: HashMap::new(),
+        scopes,
+        declared: Vec::new(),
+        false_names: RefCell::default(),
     };
     let ctx = Ctx {
         prefix: Vec::new(),
@@ -477,11 +520,18 @@ pub fn extract_family(
         cls: None,
         fn_: None,
         local: false,
+        is_misread: false,
         type_owner: None,
     };
     let macros = family.macros(root, &reading.dropped);
     family.macros = macros.clone();
     family.visit_children(root, &ctx, None);
+    if only_declared {
+        return Answer {
+            declared: family.declared,
+            false_names: family.false_names.into_inner(),
+        };
+    }
     family.calls(&macros);
     let made = family.proven_made(&macros);
     let reader = Reader {
@@ -491,6 +541,7 @@ pub fn extract_family(
         rows: &family.type_rows,
         macros: &macros,
         root,
+        names: RefCell::default(),
     };
     reader.write_made(made, family.out);
     reader.write_uses(family.type_uses, family.out);
@@ -508,11 +559,53 @@ pub fn extract_family(
     hiding.dedup();
     reader.write_members(&family.field_rows, hiding, &mut facts);
     reader.write_facts(facts, family.out);
+    Answer {
+        declared: family.declared,
+        false_names: family.false_names.into_inner(),
+    }
 }
 
 impl<'t> Family<'t, '_> {
     fn text(&self, n: Node<'_>) -> String {
         self.src.text(n)
+    }
+
+    /// The name the declarator of `holder` gives a node, and whether it is a function's ([`names::told`]).
+    fn told(&self, holder: Node<'t>, declarator: Node<'t>) -> Option<(Node<'t>, bool)> {
+        let Some((name, is_function)) = names::told(holder, declarator, self.cpp, self.src) else {
+            if let Some((name, _)) = declared(Some(declarator)) {
+                self.false_names.borrow_mut().insert(place_of(name));
+            }
+            return None;
+        };
+        let whole =
+            (self.cpp && is_function).then(|| names::in_lost_class(name, self.src, self.scopes));
+        Some((whole.flatten().unwrap_or(name), is_function))
+    }
+
+    /// [`told`](Self::told) of the first declarator of `holder`.
+    fn first_told(&self, holder: Node<'t>) -> Option<(Node<'t>, bool)> {
+        self.told(holder, holder.child_by_field_name("declarator")?)
+    }
+
+    /// Records that `node` declares `name` as `path`, for the comparison of two parses.
+    fn declare(&mut self, kind: Kind, name: Node<'t>, node: Node<'t>, path: &str, ctx: &Ctx) {
+        let of_type = node
+            .child_by_field_name("type")
+            .and_then(|ty| ty.child_by_field_name("body"));
+        let body = node.child_by_field_name("body");
+        let head = body.or(of_type).map_or(end(node), start);
+        self.declared.push(Declared {
+            kind,
+            place: place_of(name),
+            head: (start(node), head.max(end(name))),
+            body: body.map(|body| (start(body), end(body))),
+            own: last_part(name, self.src),
+            path: path.to_string(),
+            around: ctx.prefix.clone(),
+            is_local: ctx.local,
+            is_misread: kind == Kind::Data && ctx.is_misread,
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -563,7 +656,12 @@ impl<'t> Family<'t, '_> {
     /// `recordDeclaration`: a namespace-scope declaration's entries for the lookup rules.
     fn record_declaration(&mut self, decl: Node<'t>, ctx: &Ctx) {
         for d in field_children(decl, "declarator") {
-            let Some((name, fn_)) = declared(Some(d)) else {
+            let Some((name, fn_)) = self.told(decl, d) else {
+                // A name that cannot be told may still be that of what it hides.
+                if let Some((name, _)) = declared(Some(d)) {
+                    let name = last_part(name, self.src);
+                    self.add_entry(&ctx.ns, &name, Self::other_entry(decl));
+                }
                 continue;
             };
             let (parts, _) = parts_of(name, self.src);
@@ -595,7 +693,7 @@ impl<'t> Family<'t, '_> {
     }
 
     /// `fieldsOf`: a data member declaration's fields, held by `holder`.
-    fn fields_of(&mut self, decl: Node<'t>, holder: (&str, usize), visible: bool) {
+    fn fields_of(&mut self, decl: Node<'t>, holder: (&str, usize), visible: bool, ctx: &Ctx) {
         let exported = visible && self.out.symbol_mut(holder.1).exported == 1;
         let declarators = field_children(decl, "declarator");
         if declarators.is_empty() {
@@ -607,7 +705,7 @@ impl<'t> Family<'t, '_> {
             {
                 for m in members_of(body) {
                     if m.kind() == "field_declaration" {
-                        self.fields_of(m, holder, visible);
+                        self.fields_of(m, holder, visible, ctx);
                     }
                 }
             }
@@ -615,15 +713,16 @@ impl<'t> Family<'t, '_> {
         }
         let anchor = span_of(decl);
         for d in declarators {
-            let Some((name, fn_)) = declared(Some(d)) else {
+            let Some((name, fn_)) = self.told(decl, d) else {
                 continue;
             };
-            if fn_ || name.is_missing() {
+            if fn_ {
                 continue;
             }
             let own = last_part(name, self.src);
             if !own.is_empty() {
                 let field = format!("{}.{own}", holder.0);
+                self.declare(Kind::Data, name, decl, &field, ctx);
                 let row = self.symbol_of(
                     labels::FIELD,
                     &field,
@@ -680,16 +779,16 @@ impl<'t> Family<'t, '_> {
             )
         });
         let mut own: Option<Vec<String>> = None;
-        if let Some(name) = node.child_by_field_name("name") {
+        let mut named_by = node.child_by_field_name("name");
+        if let Some(name) = named_by {
             own = Some(parts_of(name, self.src).0);
         } else if let Some(statement) = statement.filter(|s| s.kind() == "type_definition") {
-            let typedef = declared(statement.child_by_field_name("declarator"))
-                .map(|(n, _)| n)
-                .or_else(|| {
-                    named(statement)
-                        .into_iter()
-                        .find(|c| c.kind() == "type_identifier")
-                });
+            let typedef = self.first_told(statement).map(|(n, _)| n).or_else(|| {
+                named(statement)
+                    .into_iter()
+                    .find(|c| c.kind() == "type_identifier")
+            });
+            named_by = typedef;
             if let Some(n) = typedef {
                 own = Some(vec![self.text(n)]);
             }
@@ -715,6 +814,9 @@ impl<'t> Family<'t, '_> {
             name.clone()
         };
         let reach = ctx.local.then_some("nested");
+        if let Some(named_by) = named_by {
+            self.declare(Kind::Type, named_by, node, &label, ctx);
+        }
         let symbol = self.symbol_of(
             labels::TYPE,
             &label,
@@ -755,7 +857,7 @@ impl<'t> Family<'t, '_> {
             if !ctx.local {
                 for m in members_of(body) {
                     if m.kind() == "field_declaration" {
-                        self.fields_of(m, (&name, symbol), true);
+                        self.fields_of(m, (&name, symbol), true, ctx);
                     }
                 }
             }
@@ -851,13 +953,13 @@ impl<'t> Family<'t, '_> {
                 if !ctx.local {
                     let full = self.class_infos[cls].full.clone();
                     let symbol = self.class_infos[cls].symbol;
-                    self.fields_of(m, (&full, symbol), public);
+                    self.fields_of(m, (&full, symbol), public, ctx);
                 }
                 for d in field_children(m, "declarator") {
-                    let Some((name, fn_)) = declared(Some(d)) else {
+                    let Some((d_name, fn_)) = self.told(m, d) else {
                         continue;
                     };
-                    let own = last_part(name, self.src);
+                    let own = last_part(d_name, self.src);
                     if !fn_ {
                         self.class_infos[cls].others.insert(own);
                         continue;
@@ -872,6 +974,7 @@ impl<'t> Family<'t, '_> {
                     if pure {
                         let name = format!("{}.{own}", self.class_infos[cls].full);
                         let parent = self.class_infos[cls].symbol;
+                        self.declare(Kind::Function, d_name, m, &name, ctx);
                         let symbol = self.symbol_of(
                             labels::METHOD,
                             &name,
@@ -890,7 +993,7 @@ impl<'t> Family<'t, '_> {
             "friend_declaration" => {
                 for c in named(m) {
                     let f = if matches!(c.kind(), "function_definition" | "declaration") {
-                        declared(c.child_by_field_name("declarator"))
+                        self.first_told(c)
                     } else {
                         None
                     };
@@ -931,8 +1034,8 @@ impl<'t> Family<'t, '_> {
     /// `visitFunction`: a function definition, a member function, a constructor, a destructor or a
     /// conversion function.
     fn visit_function(&mut self, node: Node<'t>, ctx: &Ctx, access: Option<&str>, friend: bool) {
-        let Some((d_name, d_fn)) = declared(node.child_by_field_name("declarator")) else {
-            self.visit_children(node, ctx, None);
+        let Some((d_name, d_fn)) = self.first_told(node) else {
+            self.visit_unnamed(node, ctx, friend);
             return;
         };
         let (parts, global) = parts_of(d_name, self.src);
@@ -1030,6 +1133,7 @@ impl<'t> Family<'t, '_> {
             exported = !ctx.internal && !has_storage(node, "static", self.src);
         }
         let reach = (ctx.local && !is_member).then_some("nested");
+        self.declare(Kind::Function, d_name, node, &name, ctx);
         let symbol = self.symbol_of(kind, &name, node, anchor, parent, exported, reach);
         // One defined apart from its class says its class's name twice ([class.qual] p2) and states no
         // type, whether or not the file defines the class.
@@ -1083,16 +1187,58 @@ impl<'t> Family<'t, '_> {
         self.visit_children(node, &inner, None);
     }
 
+    /// Visits a function whose name cannot be told. It is no node, so what is around it owns what it
+    /// writes. Its locals are a function's, but for two that are not: one the parser gives no name, unless the text has
+    /// a function's body there, and one that is a namespace or a class the parser lost, where the text has the
+    /// same ones around it as the parser.
+    fn visit_unnamed(&mut self, node: Node<'t>, ctx: &Ctx, friend: bool) {
+        let place = node.child_by_field_name("body").unwrap_or(node);
+        let is_function = self.scopes.is_in_function(start(place));
+        let has_name = declared(node.child_by_field_name("declarator")).is_some();
+        let is_around = || {
+            let units = |name: &String| name.encode_utf16().collect();
+            let prefix: Vec<Vec<u16>> = ctx.prefix.iter().map(units).collect();
+            self.scopes.are_around(start(node), &prefix)
+        };
+        if !ctx.local && !is_function && (!has_name || is_around()) {
+            let inner = Ctx {
+                is_misread: true,
+                ..ctx.clone()
+            };
+            self.visit_children(node, &inner, None);
+            return;
+        }
+        let cls = ctx.cls.filter(|_| !friend);
+        self.fns.push(FnInfo {
+            node,
+            cls,
+            member: cls.is_some(),
+            ns: ctx.ns.clone(),
+            in_local_class: cls.is_some() && ctx.local,
+            has_type: node.child_by_field_name("type").is_some(),
+        });
+        let inner = Ctx {
+            prefix: Vec::new(),
+            cls: None,
+            fn_: Some(self.fns.len() - 1),
+            local: true,
+            ..ctx.clone()
+        };
+        self.visit_children(node, &inner, None);
+    }
+
     /// `visitDeclaration`: a declaration at namespace scope, its global variables or a namespace's fields.
     fn visit_declaration(&mut self, node: Node<'t>, ctx: &Ctx) {
         self.record_declaration(node, ctx);
         let file_level = !self.cpp || ctx.prefix.is_empty();
-        let mut data: Vec<(String, Node<'t>)> = Vec::new();
+        let mut data: Vec<(String, Node<'t>, Node<'t>)> = Vec::new();
         for d in field_children(node, "declarator") {
-            let Some((name, fn_)) = declared(Some(d)) else {
+            let Some((name, fn_)) = self.told(node, d) else {
                 continue;
             };
-            if fn_ {
+            // A variable of a function the parser lost.
+            let is_lost = ctx.is_misread && self.scopes.is_in_function(place_of(name));
+            if fn_ || is_lost {
                 continue;
             }
             let (mut parts, _) = parts_of(name, self.src);
@@ -1102,7 +1248,7 @@ impl<'t> Family<'t, '_> {
             if is_extern(node, self.src) && d.kind() != "init_declarator" {
                 continue;
             }
-            data.push((parts.remove(0), d));
+            data.push((parts.remove(0), d, name));
         }
         let exported = !ctx.internal && !has_storage(node, "static", self.src);
         let mut scope = ctx.scope;
@@ -1112,6 +1258,7 @@ impl<'t> Family<'t, '_> {
             None
         };
         if file_level && let Some(lambda) = lambda.filter(|l| l.kind() == "lambda_expression") {
+            self.declare(Kind::Function, data[0].2, node, &data[0].0, ctx);
             let symbol = self.symbol_of(
                 labels::FUNCTION,
                 &data[0].0,
@@ -1133,7 +1280,8 @@ impl<'t> Family<'t, '_> {
         if file_level {
             let made: Vec<usize> = data
                 .iter()
-                .map(|(name, _)| {
+                .map(|(name, _, at)| {
+                    self.declare(Kind::Data, *at, node, name, ctx);
                     self.symbol_of(
                         labels::GLOBAL_VARIABLE,
                         name,
@@ -1149,7 +1297,7 @@ impl<'t> Family<'t, '_> {
                 scope = made[0];
             }
         } else {
-            for (name, _) in &data {
+            for (name, _, at) in &data {
                 let field = ctx
                     .prefix
                     .iter()
@@ -1157,6 +1305,7 @@ impl<'t> Family<'t, '_> {
                     .cloned()
                     .collect::<Vec<_>>()
                     .join(".");
+                self.declare(Kind::Data, *at, node, &field, ctx);
                 self.symbol_of(
                     labels::FIELD,
                     &field,
@@ -1215,7 +1364,7 @@ impl<'t> Family<'t, '_> {
                     return;
                 } else if written == made.name {
                     // No member has the name of its class when that has a constructor ([class.mem] p20).
-                    let name = declared(within.node.child_by_field_name("declarator"));
+                    let name = self.first_told(within.node);
                     let mut parts = name.map_or_else(Vec::new, |(n, _)| parts_of(n, self.src).0);
                     parts.pop();
                     if parts.last() == Some(&self.text(written)) {
@@ -1346,6 +1495,7 @@ impl<'t> Family<'t, '_> {
                 }
                 key_parts.extend(parts);
                 let key = key_parts.join("::");
+                self.declare(Kind::Type, name_node, node, &full.join("."), ctx);
                 let symbol = self.symbol_of(
                     labels::TYPE,
                     &full.join("."),
